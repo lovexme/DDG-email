@@ -26,6 +26,30 @@ DDG (duck.com) 邮箱批量注册 + 接码池。注册 DDG 账号，通过 Cloud
 | `.env.example` | 环境变量模板（复制为 .env 并填写） |
 | `duck-mail-pool-webui.service` | systemd unit 示例 |
 
+## 界面预览
+
+**01 子号邮箱池**（提号 / 定时产号 / 生成地址 / 批量导入 / 反向别名）
+
+![子号邮箱池](screenshots/01-addr-pool.png)
+
+**02 DDG 母号**（批量注册 / 母号台账）
+
+![DDG 母号](screenshots/02-accounts.png)
+
+**03 主账号邮箱**（绑定邮箱方案 / Outlook 号池 / +tag 分裂）
+
+![主账号邮箱](screenshots/03-mailbox.png)
+
+**04 任务中心**（注册 / 产号 / +tag 任务进度与日志）
+
+![任务中心](screenshots/04-tasks.png)
+
+**05 配置**（邮箱方案 / 自动供给 / 代理池）
+
+![配置](screenshots/05-config.png)
+
+> 截图已打码（统计数据/真实地址/域名已模糊处理）。
+
 ## 部署
 
 ```bash
