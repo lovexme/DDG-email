@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""本地 SOCKS5 链式转发器: 127.0.0.1:1099 → 一跳代理 → 住宅代理 → 目标
+
+用法: python3 chain_proxy.py [--listen-port 1099] [--hop1 127.0.0.1:1080]
+依赖: --hop1 是本地可用的 SOCKS5 出口；住宅代理凭据从环境变量读取（见 .env.example）。
+"""
+import socket
+import struct
+import threading
+import argparse
+import selectors
+import os
+
+# ── 链式配置 ──
+HOP1 = ("127.0.0.1", int(os.getenv("DDG_CHAIN_HOP1_PORT", "1080")))   # 第一跳: 本地 SOCKS5 出口
+_UP_HOST = os.getenv("DDG_CHAIN_UP_HOST", "YOUR_UPSTREAM_PROXY_HOST")
+_UP_PORT = int(os.getenv("DDG_CHAIN_UP_PORT", "6666"))
+UP = (_UP_HOST, _UP_PORT)                    # 第二跳: 住宅代理
+UP_USER = os.getenv("DDG_CHAIN_UP_USER", "")
+UP_PASS = os.getenv("DDG_CHAIN_UP_PASS", "")
+
+def recv_exact(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise ConnectionError("连接中断")
+        b += c
+    return b
+
+def socks5_handshake(s, host, port, user=None, pwd=None):
+    """完成 SOCKS5 协商+CONNECT。"""
+    if user:
+        s.sendall(b"\x05\x01\x02")
+    else:
+        s.sendall(b"\x05\x01\x00")
+    resp = recv_exact(s, 2)
+    if resp[1] == 0x02:
+        u, p = user.encode(), pwd.encode()
+        s.sendall(bytes([0x01, len(u)]) + u + bytes([len(p)]) + p)
+        ar = recv_exact(s, 2)
+        if ar[1] != 0x00:
+            raise ConnectionError(f"认证失败 {ar.hex()}")
+    elif resp[1] != 0x00:
+        raise ConnectionError(f"方法被拒 {resp.hex()}")
+    if isinstance(host, str):
+        host = host.encode()
+    req = b"\x05\x01\x00\x03" + bytes([len(host)]) + host + struct.pack(">H", port)
+    s.sendall(req)
+    rep = recv_exact(s, 4)
+    if rep[1] != 0x00:
+        raise ConnectionError(f"CONNECT失败 状态={rep[1]}")
+    atyp = rep[3]
+    if atyp == 0x01:
+        recv_exact(s, 6)
+    elif atyp == 0x03:
+        ln = recv_exact(s, 1)[0]
+        recv_exact(s, ln + 2)
+    elif atyp == 0x04:
+        recv_exact(s, 18)
+
+def _pump(src, dst):
+    """单向搬运: src → dst。对端 EOF 或错误时 shutdown 写端。"""
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                return
+            dst.sendall(data)
+    except OSError:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def pipe(a, b):
+    """双向转发（双线程泵，避免 selectors 单线程 sendall 死锁）。"""
+    t1 = threading.Thread(target=_pump, args=(a, b), daemon=True)
+    t2 = threading.Thread(target=_pump, args=(b, a), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+def handle(client):
+    try:
+        # 客户端→第一跳协商（本转发器无认证, 读目标信息）
+        buf = b""
+        while len(buf) < 2:
+            c = client.recv(2 - len(buf))
+            if not c:
+                return
+            buf += c
+        nmethods = buf[1]
+        while len(buf) < 2 + nmethods:
+            c = client.recv(2 + nmethods - len(buf))
+            if not c:
+                return
+            buf += c
+        # 无认证
+        client.sendall(b"\x05\x00")
+        # 读 CONNECT 请求
+        hdr = b""
+        while len(hdr) < 4:
+            c = client.recv(4 - len(hdr))
+            if not c:
+                return
+            hdr += c
+        atyp = hdr[3]
+        if atyp == 0x01:
+            addrb = recv_exact(client, 4); host = socket.inet_ntoa(addrb)
+            port = struct.unpack(">H", recv_exact(client, 2))[0]
+        elif atyp == 0x03:
+            ln = recv_exact(client, 1)[0]
+            host = recv_exact(client, ln).decode()
+            port = struct.unpack(">H", recv_exact(client, 2))[0]
+        elif atyp == 0x04:
+            addrb = recv_exact(client, 16); host = socket.inet_ntop(socket.AF_INET6, addrb)
+            port = struct.unpack(">H", recv_exact(client, 2))[0]
+        else:
+            return
+
+        # 第一跳: 本地出口 → 住宅代理服务器
+        up = socket.create_connection(HOP1, timeout=20)
+        socks5_handshake(up, UP[0], UP[1])
+        # 第二跳: 住宅代理认证 → 目标
+        socks5_handshake(up, host, port, UP_USER, UP_PASS)
+        client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        pipe(client, up)
+        up.close()
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--listen-port", type=int, default=1099)
+    ap.add_argument("--hop1", default="127.0.0.1:1080")
+    args = ap.parse_args()
+    global HOP1
+    h, p = args.hop1.split(":")
+    HOP1 = (h, int(p))
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", args.listen_port))
+    srv.listen(64)
+    print(f"链式 SOCKS5 监听 127.0.0.1:{args.listen_port}  (跳板 {HOP1[0]}:{HOP1[1]} → 住宅代理)", flush=True)
+    while True:
+        c, _ = srv.accept()
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+if __name__ == "__main__":
+    main()

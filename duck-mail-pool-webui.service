@@ -1,0 +1,15 @@
+[Unit]
+Description=DDG Mail Pool WebUI
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/DDG-email
+EnvironmentFile=/opt/DDG-email/.env
+ExecStart=/usr/bin/python3 /opt/DDG-email/duck_webui.py --host :: --port 5910 --no-browser
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+# 运行数据/凭据/临时文件绝不入库
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
+*.log
+duck_webui.json
+.env
+__pycache__/
+*.pyc
+backups/
+samples_train/
+*.txt

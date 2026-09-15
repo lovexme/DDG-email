@@ -1,0 +1,1816 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+duck_pool.py — DuckDuckGo Email Protection 邮箱池自动化
+=========================================================
+自动注册 DDG Email Protection 账号（CF Worker / fmail 集群做绑定邮箱）+ 生成 @duck.com 私密地址池。
+
+流程（每账号）:
+  1. dry_run 预检 user/email
+  2. POST /api/auth/signup  → 触发 rc 鸭子 captcha
+  3. 下载 9 张 tile → vision(YOUR_VISION_MODEL) 视觉识别鸭子 → 提交 ca/cp → status=created
+  4. 轮询收件箱拿确认邮件 → 提取 OTP passphrase
+  5. GET /api/email/verify?otp=..&user=.. → token
+  6. GET /api/email/dashboard → access_token（长期）
+  7. POST /api/email/addresses 批量生成私密地址 → 存 SQLite
+
+关键事实:
+  - 每日每账号私密地址上限 30 个
+  - 一个转发邮箱只能绑一个 DDG 账号
+  - signup 必须浏览器 UA（Android UA → signup_ua_blocked）
+  - dry_run 与 signup 必须在同一出口 IP 连续执行（换 IP → signup_timing_notfound）
+
+用法:
+  python3 duck_pool.py register [--count N] [--proxy URL]      # 注册 N 个账号（默认1）
+  python3 duck_pool.py addresses --user <username> [--count N] # 给某账号生成 N 个地址（默认5）
+  python3 duck_pool.py accounts                                 # 列出账号
+  python3 duck_pool.py list [--limit N] [--unused]              # 列出地址池
+  python3 duck_pool.py export [--path out.csv]                  # 导出未用地址 CSV
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import sqlite3
+import string
+import sys
+import threading
+import time
+import urllib.request
+import urllib.parse
+import yaml
+from datetime import datetime
+from typing import Optional
+
+# ---------- 日志 ----------
+
+logger = logging.getLogger("duck_pool")
+
+
+def setup_logging(level: int = logging.INFO) -> None:
+    if logger.handlers:
+        return
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S"))
+    logger.addHandler(handler)
+    logger.setLevel(level)
+
+
+# ---------- 常量 ----------
+
+BASE = "https://quack.duckduckgo.com"
+API_AUTH = BASE + "/api/auth"
+API_EMAIL = BASE + "/api/email"
+PROXY_DEFAULT = "http://127.0.0.1:7890"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+FM_BASE = "https://fmail.men"
+FM_DOMAINS = [
+    "emailxo.pro", "mail-temp.pro", "emailab.xyz", "mail-temp.shop",
+    "canicasbrawl.com", "deislerlive.com", "exolinker.com", "gootsijs.com",
+]
+VISION_BASE = os.getenv("DDG_VISION_BASE", "http://YOUR_VISION_GATEWAY:3000/v1")
+VISION_MODEL = os.getenv("DDG_VISION_MODEL", "YOUR_VISION_MODEL")
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
+
+# Cloudflare 域名邮箱（自建 worker，比 fmail 公共站稳定）
+CF_API_URL = os.getenv("DDG_CF_API_URL", "https://YOUR-CF-EMAIL-WORKER.YOUR-WORKERS-DEV.workers.dev")
+CF_ADMIN_TOKEN = os.getenv("DDG_CF_ADMIN_TOKEN", "")
+CF_DOMAIN = os.getenv("DDG_CF_DOMAIN", "REPLACE_WITH_CF_DOMAIN")
+CF_PROXY = os.getenv("DDG_CF_PROXY", "socks5h://127.0.0.1:1080")
+CF_SMTP_SUBJECT = "Confirm your forwarding address"
+
+# Temp-Mail 反代（创建走 VM 反代住宅 IP，收信走 hy2 1084 池）
+TEMPMAIL_PROXY_BASE = "http://127.0.0.1:1094"
+TEMPMAIL_SOCKS5 = "socks5h://127.0.0.1:1084"
+
+# Outlook 号池（绑定邮箱方案：邮箱----密码----client_id----refresh_token）
+OUTLOOK_IMAP_SERVERS = ["outlook.live.com", "outlook.office365.com"]
+OUTLOOK_TOKEN_ENDPOINTS = [
+    "https://login.microsoftonline.com/consumers/oauth2/v2.0/token",
+    "https://login.live.com/oauth20_token.srf",
+    "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+]
+OUTLOOK_IMAP_SCOPE = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
+OUTLOOK_GRAPH_SCOPE = "https://graph.microsoft.com/.default"
+
+# 注册状态机参数
+ATTEMPT_MAX_RETRY = 3          # 半成品最大恢复次数
+ATTEMPT_HALF_LIFE_SEC = 3600   # 半成品超过 1 小时直接放弃（OTP 可能过期）
+DAILY_ADDR_LIMIT = 20          # 单母号每日子号上限（实测 2026-09 封顶 20）
+
+# 验证码样本收集（本地训鸭子二分类模型用）
+SAMPLE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
+
+# tid 判定知识库：跨挑战累积投票，tile 复用直接命中，准确率随样本增长
+_TID_KB_PATH = os.path.join(SAMPLE_DIR, "tid_kb.json")
+_TID_KB_LOCK = threading.Lock()
+
+
+# ---------- 配置读取（vision key 缓存） ----------
+
+_vision_key_cache: Optional[str] = None
+_vision_key_lock = threading.Lock()
+
+
+def _vision_key() -> str:
+    global _vision_key_cache
+    if _vision_key_cache:
+        return _vision_key_cache
+    with _vision_key_lock:
+        if _vision_key_cache:
+            return _vision_key_cache
+        with open(os.path.expanduser("~/.hermes/config.yaml")) as f:
+            cfg = yaml.safe_load(f)
+        for p in cfg.get("custom_providers", []):
+            if p.get("name") == "vision":
+                _vision_key_cache = p.get("api_key", "")
+                return _vision_key_cache
+        raise RuntimeError("config.yaml 中未找到 vision provider")
+
+
+# ---------- 网络层（curl_cffi，支持 http / socks5h 代理） ----------
+
+class _HTTP:
+    """统一请求封装。优先 curl_cffi（支持 socks5h），回退 urllib。"""
+
+    def __init__(self, proxy: str):
+        self.proxy = proxy
+        self._cc = None
+        try:
+            import curl_cffi.requests as cr
+            self._cc = cr.Session()
+            if proxy:
+                self._cc.proxies = {
+                    "http": proxy.replace("socks5://", "socks5h://"),
+                    "https": proxy.replace("socks5://", "socks5h://"),
+                }
+        except Exception:
+            self._cc = None
+        self._opener = None
+        if self._cc is None:
+            self._opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+
+    def close(self):
+        try:
+            if self._cc is not None:
+                self._cc.close()
+        except Exception:
+            pass
+
+    def req(self, url: str, method: str = "GET", body: object = None,
+            headers: Optional[dict] = None, timeout: int = 30) -> tuple[int, dict]:
+        h = {"User-Agent": UA, "Accept": "application/json"}
+        if headers:
+            h.update(headers)
+        if self._cc is not None:
+            try:
+                if body is not None and not isinstance(body, bytes):
+                    body = body.encode()
+                r = self._cc.request(method, url, data=body, headers=h, timeout=timeout)
+                raw = r.content
+                try:
+                    return r.status_code, json.loads(raw.decode("utf-8"))
+                except Exception:
+                    return r.status_code, {"raw": raw.decode("utf-8", "ignore")[:500]}
+            except Exception as e:
+                return 0, {"err": str(e)[:300]}
+        # urllib 回退
+        data = body if isinstance(body, bytes) or body is None else body.encode()
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                try:
+                    return resp.status, json.loads(raw.decode("utf-8"))
+                except Exception:
+                    return resp.status, {"raw": raw.decode("utf-8", "ignore")[:500]}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "ignore")
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"raw": raw[:500]}
+        except Exception as e:
+            return 0, {"err": str(e)[:300]}
+
+    def get_bin(self, url: str, timeout: int = 30) -> bytes:
+        if self._cc is not None:
+            r = self._cc.get(url, headers={"User-Agent": UA}, timeout=timeout)
+            return r.content
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with self._opener.open(req, timeout=timeout) as resp:
+            return resp.read()
+
+
+# ---------- 数据库（线程级连接复用 + WAL） ----------
+
+_conn_local = threading.local()
+
+
+def _db() -> sqlite3.Connection:
+    """线程级连接复用。若连接已被调用方关闭（如 webui 旧代码的 conn.close()），
+    自动重建——防御性设计，不要求调用方配合。"""
+    conn: Optional[sqlite3.Connection] = getattr(_conn_local, 'conn', None)
+    if conn is not None:
+        try:
+            conn.execute("SELECT 1")   # 健康检查（连接被 close 会抛异常）
+        except Exception:
+            conn = None
+    if conn is None:
+        conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except Exception:
+            pass
+        _conn_local.conn = conn
+        _init_schema(conn)
+    return conn
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS accounts(
+        username TEXT PRIMARY KEY, email TEXT, access_token TEXT,
+        personal_duck TEXT, created_at TEXT, status TEXT DEFAULT '')""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS addresses(
+        address TEXT PRIMARY KEY, username TEXT, created_at TEXT,
+        used_for TEXT, remark TEXT)""")
+    # 轻量迁移：子号元数据列（tags 逗号分隔；remark 已存在用作 note）
+    try:
+        acols = [r[1] for r in conn.execute("PRAGMA table_info(addresses)").fetchall()]
+        if "tags" not in acols:
+            conn.execute("ALTER TABLE addresses ADD COLUMN tags TEXT DEFAULT ''")
+    except Exception:
+        pass
+    conn.execute("""CREATE TABLE IF NOT EXISTS attempts(
+        username TEXT PRIMARY KEY, email TEXT, stage TEXT, proxy TEXT,
+        mail_source TEXT, retry_count INTEGER DEFAULT 0,
+        created_at TEXT, updated_at TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS outlook_accounts(
+        email TEXT PRIMARY KEY, password TEXT, client_id TEXT,
+        refresh_token TEXT, status TEXT DEFAULT 'available',
+        imported_at REAL, last_used_at REAL, fail_reason TEXT,
+        health_status TEXT DEFAULT '', health_checked_at REAL, health_reason TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS bind_mailboxes(
+        email TEXT PRIMARY KEY, source TEXT NOT NULL, credential TEXT DEFAULT '',
+        created_at TEXT, health_status TEXT DEFAULT '', health_checked_at REAL,
+        health_reason TEXT DEFAULT '')""")
+    # 轻量迁移：主号邮箱 Token 测活状态（与业务占用 status 分离）
+    try:
+        ocols = [r[1] for r in conn.execute("PRAGMA table_info(outlook_accounts)").fetchall()]
+        for col, ddl in (("health_status", "TEXT DEFAULT ''"),
+                         ("health_checked_at", "REAL"),
+                         ("health_reason", "TEXT")):
+            if col not in ocols:
+                conn.execute(f"ALTER TABLE outlook_accounts ADD COLUMN {col} {ddl}")
+    except Exception:
+        pass
+    # 迁移旧绑定：从历史 accounts/attempts 回填来源；老 Temp-Mail 没保存 token，标为不可恢复而不误当可用。
+    try:
+        rows = conn.execute("SELECT a.email, COALESCE((SELECT t.mail_source FROM attempts t WHERE t.username=a.username ORDER BY t.updated_at DESC LIMIT 1), '') FROM accounts a").fetchall()
+        for email, source in rows:
+            email = (email or "").lower()
+            is_outlook = conn.execute("SELECT 1 FROM outlook_accounts WHERE email=?", (email,)).fetchone()
+            source = "outlook" if is_outlook else (source or ("cf" if email.endswith("@" + CF_DOMAIN) else "fmail"))
+            conn.execute("INSERT OR IGNORE INTO bind_mailboxes(email,source,credential,created_at,health_status,health_reason) VALUES(?,?,?,?,?,?)",
+                         (email, source, "", "", "unknown" if source == "tempmail" else "", "历史 Temp-Mail 未保存 token" if source == "tempmail" else ""))
+        # 旧表曾按 attempts 回填，Outlook +tag 可能被旧 attempt 覆盖为 fmail；以主号库基底邮箱为准纠正。
+        conn.execute("""UPDATE bind_mailboxes AS b SET source='outlook'
+                      WHERE EXISTS (
+                        SELECT 1 FROM outlook_accounts o
+                        WHERE lower(o.email) = lower(b.email)
+                           OR lower(o.email) = lower(
+                             substr(b.email, 1, instr(b.email, '+') - 1) || substr(b.email, instr(b.email, '@'))
+                           )
+                      )""")
+    except Exception:
+        pass
+    # 轻量迁移：老库补 status 列（accounts.status 供测活标记用）
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()]
+        if "status" not in cols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT ''")
+        # 母号子号冷却：额度满/403 后标记到次日，产号跳过（避免定时产号全池白试）
+        if "addr_cooldown_until" not in cols:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN addr_cooldown_until REAL DEFAULT 0")
+    except Exception:
+        pass
+    conn.commit()
+
+
+# ---------- 注册状态机（防半成品账号 + 重试上限 + 超时放弃） ----------
+
+def attempt_record(username: str, email: str, stage: str,
+                   proxy: str = "", mail_source: str = "cf") -> None:
+    """记录注册阶段。stage: signup_created / verified / wait_mail / done / failed。"""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    conn = _db()
+    # 先查当前 retry_count
+    row = conn.execute("SELECT retry_count FROM attempts WHERE username=?", (username,)).fetchone()
+    cur_retry = (row[0] or 0) if row else 0
+    # 只有从 "半成品" 阶段迁移时才 +1（signup_created/verified/wait_mail → recovering）
+    # 其他场景保持不变
+    conn.execute(
+        "INSERT INTO attempts(username,email,stage,proxy,mail_source,retry_count,"
+        "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(username) DO UPDATE SET "
+        "stage=excluded.stage, proxy=excluded.proxy, updated_at=excluded.updated_at, "
+        "retry_count=CASE "
+        "  WHEN excluded.stage='recovering' THEN retry_count + 1 "
+        "  ELSE retry_count END",
+        (username, email, stage, proxy, mail_source, cur_retry, now, now))
+    conn.commit()
+
+
+def attempt_find_recoverable() -> Optional[tuple]:
+    """原子认领一个可恢复的半成品账号（24h 内且未超重试上限）。
+
+    BEGIN IMMEDIATE + stage 更新为 recovering，防并发进程捞到同一行。
+    返回 (username, email, mail_source)。
+    """
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+    cutoff = time.strftime("%Y-%m-%d %H:%M:%S",
+                           time.localtime(time.time() - ATTEMPT_HALF_LIFE_SEC))
+    conn = _db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT username,email,mail_source,retry_count FROM attempts "
+            "WHERE stage IN ('signup_created','verified','wait_mail') "
+            "AND updated_at > ? AND (retry_count IS NULL OR retry_count < ?) "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (cutoff, ATTEMPT_MAX_RETRY)).fetchone()
+        if not row:
+            conn.rollback()
+            return None
+        conn.execute(
+            "UPDATE attempts SET stage='recovering', updated_at=?, "
+            "retry_count = COALESCE(retry_count, 0) + 1 "
+            "WHERE username=? AND stage IN ('signup_created','verified','wait_mail')",
+            (now_s, row[0]))
+        conn.commit()
+        return (row[0], row[1], row[2] or "cf")
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+
+
+def bind_mailbox_upsert(email: str, source: str, credential: str = "") -> None:
+    """持久化绑定主邮箱的来源与收信凭据。fmail/CF 无私密凭据时 credential 为空。"""
+    conn = _db()
+    conn.execute(
+        "INSERT INTO bind_mailboxes(email,source,credential,created_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(email) DO UPDATE SET source=excluded.source, "
+        "credential=CASE WHEN excluded.credential!='' THEN excluded.credential ELSE bind_mailboxes.credential END",
+        (email.lower(), source, credential, time.strftime("%Y-%m-%d %H:%M:%S")))
+    conn.commit()
+
+
+def db_add_account(username: str, email: str, at: str) -> None:
+    conn = _db()
+    conn.execute(
+        "INSERT INTO accounts(username,email,access_token,personal_duck,created_at) "
+        "VALUES(?,?,?,?,?) "
+        "ON CONFLICT(username) DO UPDATE SET email=excluded.email, "
+        "access_token=excluded.access_token, personal_duck=excluded.personal_duck",
+        (username, email, at, f"{username}@duck.com",
+         time.strftime("%Y-%m-%d %H:%M:%S")))
+    conn.commit()
+
+
+def db_add_address(address: str, username: str, used_for: str = "") -> bool:
+    """登记地址；返回是否实际插入（False = 已存在，被忽略）。
+
+    used_for 传 'claimed:...'（现场生成占用，不可被提号 API 提取）
+    或留空（库存，可被提取）。
+    """
+    conn = _db()
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO addresses(address,username,created_at,used_for) VALUES(?,?,?,?)",
+        (address, username, time.strftime("%Y-%m-%d %H:%M:%S"), used_for))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list[tuple[str, str]]:
+    """原子提取 count 个未用地址并标记为已使用。
+
+    用事务 + WHERE used_for IS NULL 条件更新保证不超卖。
+    返回 [(address, username), ...]，数量可能少于 count（库存不足）。
+    """
+    conn = _db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT address, username FROM addresses "
+            "WHERE used_for IS NULL OR used_for='' "
+            "ORDER BY created_at ASC LIMIT ?", (count,)).fetchall()
+        if not rows:
+            conn.rollback()
+            return []
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        batch = time.strftime("%Y%m%d%H%M%S")
+        extracted: list[tuple[str, str]] = []
+        for addr, uname in rows:
+            cur = conn.execute(
+                "UPDATE addresses SET used_for=?, remark=? "
+                "WHERE address=? AND (used_for IS NULL OR used_for='')",
+                (f"{used_for_prefix}:{now}", batch, addr))
+            if cur.rowcount > 0:
+                extracted.append((addr, uname))
+        conn.commit()
+        return extracted
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
+
+def db_mark_used(address: str, used_for: str) -> None:
+    conn = _db()
+    conn.execute("UPDATE addresses SET used_for=? WHERE address=?", (used_for, address))
+    conn.commit()
+
+
+# ---------- 子号元数据 + 批量导入统计 + 反向别名（Qwacky/Duckmail 借鉴） ----------
+
+def normalize_alias(text: str) -> str:
+    """归一化子号别名：去空格/转小写/剥 @duck.com 后缀。返回规范化别名或 ''。"""
+    s = (text or "").strip().lower()
+    if s.endswith("@duck.com"):
+        s = s[:-len("@duck.com")]
+    # 只保留合法字符（Qwacky: ^[a-z0-9._-]{1,64}$）
+    import re
+    if re.fullmatch(r"[a-z0-9._-]{1,64}", s):
+        return s
+    return ""
+
+
+def import_addresses_stats(text: str) -> dict:
+    """批量导入三分类统计（只统计不入库）：{count, duplicates, invalid, valid, items}。
+    参考 Qwacky 导入逻辑：按 [\\r\\n,;]+ 分隔 → 归一化 → 库内去重 → 报告。"""
+    import re as _re
+    conn = _db()
+    existing = {r[0] for r in conn.execute("SELECT address FROM addresses")}
+    seen: set = set()
+    count = duplicates = invalid = 0
+    valid_items: list[str] = []
+    for raw in _re.split(r"[\r\n,;]+", text or ""):
+        raw = (raw or "").strip()
+        if not raw:
+            continue
+        norm = normalize_alias(raw)
+        if not norm:
+            invalid += 1
+            continue
+        full = f"{norm}@duck.com"
+        count += 1
+        if full in seen or full in existing:
+            duplicates += 1
+            continue
+        seen.add(full)
+        valid_items.append(full)
+    return {"count": count, "valid": len(valid_items), "duplicates": duplicates,
+            "invalid": invalid, "items": valid_items}
+
+
+def import_addresses_commit(text: str, username: str = "") -> dict:
+    """批量导入子号并入库（带 username 关联）。返回三分类统计。"""
+    st = import_addresses_stats(text)
+    conn = _db()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    inserted = 0
+    for full in st["items"]:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO addresses(address, username, created_at, used_for, remark) "
+            "VALUES(?,?,?,?,?)",
+            (full, username, now, "", ""))
+        inserted += cur.rowcount
+    conn.commit()
+    st["inserted"] = inserted
+    return st
+
+
+def set_address_meta(address: str, tags: str = "", note: str = "") -> None:
+    """保存子号元数据：tags（逗号分隔字符串）+ note（remark 列）。"""
+    conn = _db()
+    conn.execute(
+        "UPDATE addresses SET tags=?, remark=? WHERE address=?",
+        (tags or "", note or "", address))
+    conn.commit()
+
+
+def reverse_alias(recipient: str, duck_user: str) -> str:
+    """DDG 反向别名：recipient 首个 @ 换成 _at_ + _duckuser@duck.com。
+    例: hoge@gmail.com + my-duck → hoge_at_gmail.com_my-duck@duck.com"""
+    r = (recipient or "").strip().lower()
+    u = (duck_user or "").strip().lower()
+    if "@" not in r or not u:
+        raise ValueError("recipient 需含 @，duck_user 不能为空")
+    return r.replace("@", "_at_", 1) + f"_{u}@duck.com"
+
+
+def db_accounts() -> list[tuple]:
+    conn = _db()
+    rows = conn.execute(
+        "SELECT username,email,personal_duck,created_at FROM accounts "
+        "ORDER BY created_at DESC").fetchall()
+    return rows
+
+
+def db_addresses(limit: int = 50, unused: bool = False) -> list[tuple]:
+    conn = _db()
+    sql = "SELECT address,username,created_at,used_for FROM addresses"
+    if unused:
+        sql += " WHERE used_for IS NULL OR used_for=''"
+    sql += " ORDER BY created_at DESC LIMIT ?"
+    rows = conn.execute(sql, (limit,)).fetchall()
+    return rows
+
+
+def db_unused_count() -> int:
+    conn = _db()
+    n = conn.execute(
+        "SELECT count(*) FROM addresses WHERE used_for IS NULL OR used_for=''").fetchone()[0]
+    return n
+
+
+# ---------- DDG API ----------
+
+def gen_username() -> str:
+    return "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+
+
+def gen_fmail_email() -> tuple[str, str, str]:
+    host = random.choice(FM_DOMAINS)
+    user = "u" + "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    return f"{user}@{host}", user, host
+
+
+def api_dry_run(http: _HTTP, user: str, email: str) -> tuple[int, dict]:
+    body = urllib.parse.urlencode({
+        "user": user, "email": email,
+        "disable_secure_reply": "1", "dry_run": "1",
+    }).encode()
+    return http.req(f"{API_AUTH}/signup", "POST", body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+
+def api_signup(http: _HTTP, user: str, email: str,
+               ca: str = "", cp: str = "") -> tuple[int, dict]:
+    fields = {"user": user, "email": email, "disable_secure_reply": "1"}
+    if ca and cp:
+        fields["ca"] = ca
+        fields["cp"] = cp
+    body = urllib.parse.urlencode(fields).encode()
+    return http.req(f"{API_AUTH}/signup", "POST", body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+
+def api_verify(http: _HTTP, user: str, otp: str) -> tuple[int, dict]:
+    url = f"{API_EMAIL}/verify?otp={urllib.parse.quote(otp)}&user={user}"
+    return http.req(url, "GET")
+
+
+def api_dashboard(http: _HTTP, token: str) -> tuple[int, dict]:
+    return http.req(f"{API_EMAIL}/dashboard", "GET",
+                    headers={"Authorization": f"Bearer {token}"})
+
+
+def api_generate_address(http: _HTTP, at: str) -> tuple[int, dict]:
+    return http.req(f"{API_EMAIL}/addresses", "POST", b"{}",
+                    headers={"Authorization": f"Bearer {at}"})
+
+
+# ---------- captcha 视觉识别（vision YOUR_VISION_MODEL） ----------
+
+def save_captcha_samples(cp: str, tiles: list[str], imgs: list[bytes],
+                         label_map: dict) -> None:
+    """把一轮验证码的 9 张 tile 落盘，供本地训练鸭子二分类模型。
+
+    labels: {tid: 1(有鸭子)/0(没有)}（vision 判定，挑战通过后由
+    mark_captcha_ok() 确认为真值）。目录名用 cp 的 md5（cp 本身 296 字符
+    超文件系统 255 限制），完整 cp 存 labels.json 里。
+    """
+    try:
+        d = os.path.join(SAMPLE_DIR, hashlib.md5(cp.encode()).hexdigest())
+        os.makedirs(os.path.join(d, "tiles"), exist_ok=True)
+        for tid, img in zip(tiles, imgs):
+            p = os.path.join(d, "tiles", f"{tid}.jpg")
+            if not os.path.exists(p):
+                with open(p, "wb") as f:
+                    f.write(img)
+        meta = {"cp": cp, "labels": label_map, "verified_ok": False,
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        with open(os.path.join(d, "labels.json"), "w") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        logger.warning(f"样本落盘失败: {e}")
+
+
+def mark_captcha_ok(cp: str) -> None:
+    """挑战通过（DDG 接受了 vision 答案）→ 该批次标签视为真值。"""
+    try:
+        d = os.path.join(SAMPLE_DIR, hashlib.md5(cp.encode()).hexdigest())
+        p = os.path.join(d, "labels.json")
+        if not os.path.exists(p):
+            return
+        meta = json.load(open(p))
+        meta["verified_ok"] = True
+        with open(p, "w") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+        # 真值回灌知识库：这些 tid 的判定被 DDG 验证过
+        with _TID_KB_LOCK:
+            kb = _load_tid_kb()
+            for tid, lab in (meta.get("labels") or {}).items():
+                e = kb.setdefault(tid, {"yes": 0, "no": 0})
+                e["yes" if lab else "no"] += 5          # 真值权重高
+                e["v_yes" if lab else "v_no"] = e.get("v_yes" if lab else "v_no", 0) + 1
+            _save_tid_kb(kb)
+    except Exception:
+        pass
+
+
+def _load_tid_kb() -> dict:
+    try:
+        return json.load(open(_TID_KB_PATH))
+    except Exception:
+        return {}
+
+
+def _save_tid_kb(kb: dict) -> None:
+    tmp = _TID_KB_PATH + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(kb, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _TID_KB_PATH)
+    except Exception:
+        pass
+
+
+def _tid_kb_vote(tid: str) -> Optional[int]:
+    """知识库投票：真值票（挑战通过）≥2 直接采用；否则未验证票 ≥8 且占比 ≥80%。"""
+    e = _load_tid_kb().get(tid)
+    if not e:
+        return None
+    vy, vn = e.get("v_yes", 0), e.get("v_no", 0)
+    if vy + vn >= 2:          # 已被 DDG 验证过的真值优先
+        return 1 if vy >= vn else 0
+    yes, no = e.get("yes", 0), e.get("no", 0)
+    total = yes + no
+    if total < 8:             # 未验证票需要足够多才敢用（防单次误判污染）
+        return None
+    if yes / total >= 0.8:
+        return 1
+    if no / total >= 0.8:
+        return 0
+    return None
+
+
+def _tid_kb_record(tid: str, lab: int) -> None:
+    with _TID_KB_LOCK:
+        kb = _load_tid_kb()
+        e = kb.setdefault(tid, {"yes": 0, "no": 0})
+        e["yes" if lab else "no"] += 1
+        _save_tid_kb(kb)
+
+
+def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str = VISION_MODEL) -> str:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": question},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+        ]}],
+        "max_tokens": 100, "temperature": 0.0,
+    }
+    last_err = ""
+    for attempt in range(5):
+        try:
+            _, d = http.req(
+                f"{VISION_BASE}/chat/completions", "POST",
+                json.dumps(payload).encode(),
+                headers={"Authorization": f"Bearer {_vision_key()}",
+                         "Content-Type": "application/json"},
+                timeout=120)
+            content = d.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+            if content:
+                return content
+            last_err = f"空响应: {json.dumps(d)[:150]}"
+            # 限流 → 长退避后重试（自建网关 QPS 低，5 并发会打爆）
+            if "rate exceeds" in last_err.lower() or "limit" in last_err.lower():
+                time.sleep(5 * (attempt + 1))
+                continue
+        except Exception as e:
+            last_err = str(e)[:150]
+        time.sleep(1.5 * (attempt + 1))
+    # fallback 视觉模型
+    for fb in ("YOUR_VISION_MODEL_FALLBACK",):
+        try:
+            fb_payload = dict(payload, model=fb)
+            _, d = http.req(
+                f"{VISION_BASE}/chat/completions", "POST",
+                json.dumps(fb_payload).encode(),
+                headers={"Authorization": f"Bearer {_vision_key()}",
+                         "Content-Type": "application/json"},
+                timeout=120)
+            content = d.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+            if content:
+                return content
+            if "rate exceeds" in str(d).lower():
+                time.sleep(5)
+        except Exception:
+            continue
+    raise RuntimeError(f"vision 识别失败(主5次+fallback): {last_err}")
+
+
+def _parse_duck_ans(ans: str) -> int:
+    """容错解析视觉模型输出：1/0、有/没有、是/否、yes/no 等。"""
+    a = ans.strip().lower()
+    if a.startswith(("1", "有", "yes", "是")):
+        return 1
+    if a.startswith(("0", "没有", "没", "no", "否", "不含", "无", "不")):
+        return 0
+    if "有鸭子" in a and not any(x in a for x in ("没有", "不含", "无鸭", "不是")):
+        return 1
+    if any(x in a for x in ("没有鸭子", "无鸭子", "不含鸭子")):
+        return 0
+    return -1   # 无法解析 → 视为识别失败，由上层决定
+
+DUCK_QUESTION = ("图中是否有鸭子图案？任何形式的鸭子都算：真实鸭、橡皮鸭、卡通鸭、"
+                 "鸭头/鸭身局部、鸭形图案或吉祥物；鹅、天鹅、鸡不算。"
+                 "请只回答：1 或 0（1=有鸭子，0=没有）。")
+
+
+def solve_captcha(http: _HTTP, cp: str) -> str:
+    """下载 9 张 tile，流水线识别（恒定 3 并发，完成一个立刻补下一个）。
+
+    每张 tile 用 vision 问 5 次取多数；tiles 用主 http 串行下载（保持与
+    signup 同连接同 IP，避免挑战会话被 IP 漂移打断）。
+    """
+    tiles = cp.split("-")
+    import concurrent.futures
+    # tiles 用主 http 串行下载：与 signup 同一连接/同 IP（独立 session 会换住宅 IP，
+    # 导致后续 ca 提交被 DDG 判会话异常 timing_notfound）
+    imgs = [http.get_bin(f"{BASE}/assets/anomaly/images/challenge/{tid}.jpg")
+            for tid in tiles]
+
+    def _judge(i: int) -> tuple[int, str]:
+        tid = tiles[i]
+        kb_ans = _tid_kb_vote(tid)
+        if kb_ans is not None:
+            logger.debug(f"    tile{i+1}: KB命中({kb_ans})")
+            labels[tid] = kb_ans
+            return i, ("有鸭子" if kb_ans else "没有鸭子")
+        img_b64 = base64.b64encode(imgs[i]).decode()
+        votes = []
+        # 经验结论：主模型识图够准，同模型双票即可（温度0=结果稳定）
+        for _ in range(2):
+            ans = _vision_ask(vision_http, img_b64, DUCK_QUESTION,
+                            model="YOUR_VISION_MODEL").strip()
+            vv = _parse_duck_ans(ans)
+            if vv >= 0:
+                votes.append(vv)
+            else:
+                logger.warning(f"    tile{i+1} YOUR_VISION_MODEL_NAME 无法解析: {ans[:40]}")
+        final = 1 if sum(votes) >= 2 else 0
+        _tid_kb_record(tid, final)   # 累积到知识库
+        logger.debug(f"    tile{i+1}: {votes} → {'有鸭子' if final else '没有鸭子'}")
+        labels[tid] = final
+        return i, ("有鸭子" if final else "没有鸭子")
+
+    labels: dict[str, int] = {}
+    vision_http = _HTTP("")   # vision 是内网自建网关，直连；只有 DDG 请求走住宅链
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futures: dict[concurrent.futures.Future, int] = {}
+        # 先启动 3 个
+        for i in range(min(3, len(tiles))):
+            futures[ex.submit(_judge, i)] = i
+        next_idx = 3
+        while futures:
+            done, _ = concurrent.futures.wait(
+                futures.keys(),
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                fut.result()   # 只等完成；答案稍后按 tiles 顺序重建
+                del futures[fut]
+                # 补一个新的进来，保持 3 并发
+                if next_idx < len(tiles):
+                    nf = ex.submit(_judge, next_idx)
+                    futures[nf] = next_idx
+                    next_idx += 1
+    save_captcha_samples(cp, tiles, imgs, labels)
+    # ca 必须按 cp 原始顺序（并发完成顺序 ≠ tile 顺序，DDG 按序校验）
+    return "-".join(tid for tid in tiles if labels.get(tid) == 1)
+
+
+# ---------- CF 域名邮箱（创建 + 收信） ----------
+
+def _cf_session(proxy: str = CF_PROXY):
+    """访问自有 Worker API 用 requests。"""
+    import requests
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": UA,
+        "Content-Type": "application/json",
+        "x-admin-auth": CF_ADMIN_TOKEN,
+    })
+    if proxy:
+        s.proxies = {"http": proxy, "https": proxy}
+    return s
+
+
+def cf_create_email(proxy: str = CF_PROXY) -> str:
+    """POST /admin/new_address 创建邮箱，返回 email 地址。"""
+    import requests
+    s = _cf_session(proxy)
+    local = "duk" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+    r = s.post(
+        f"{CF_API_URL}/admin/new_address",
+        data=json.dumps({"enablePrefix": True, "name": local, "domain": CF_DOMAIN}),
+        timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"CF new_address 失败 {r.status_code}: {r.text[:200]}")
+    d = r.json()
+    email = d.get("address") or d.get("email") or ""
+    if not email:
+        raise RuntimeError(f"CF new_address 响应缺地址: {d}")
+    return email
+
+
+def _decode_mail_raw(raw) -> str:
+    """CF worker 存的 raw 是 quoted-printable 编码，解码后提取 OTP 才可靠。"""
+    import quopri
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "ignore")
+    try:
+        return quopri.decodestring(raw.encode()).decode("utf-8", "ignore")
+    except Exception:
+        return str(raw)
+
+
+def cf_wait_confirm_mail(email: str, proxy: str = CF_PROXY,
+                         timeout: int = 300) -> str:
+    """轮询 /admin/mails 等 DDG 确认邮件，指数退避，返回 OTP。
+
+    注意：worker 返回的 subject 字段解析坏（'Reply-To: To: From:'），
+    不能依赖 subject 匹配——对所有新邮件 decode + extract_otp 即可。
+    """
+    import requests
+    s = _cf_session(proxy)
+    deadline = time.time() + timeout
+    seen: set[str] = set()
+    poll_interval = 3.0   # 起始间隔
+    max_interval = 15.0   # 最大间隔
+    while time.time() < deadline:
+        try:
+            r = s.get(
+                f"{CF_API_URL}/admin/mails",
+                params={"limit": 20, "offset": 0, "address": email},
+                timeout=15)
+            if r.status_code == 200:
+                d = r.json()
+                if not isinstance(d, dict):
+                    time.sleep(poll_interval)
+                    poll_interval = min(max_interval, poll_interval * 1.3)
+                    continue
+                mails = d.get("results") or d.get("mails") or []
+                if not isinstance(mails, list):
+                    time.sleep(poll_interval)
+                    poll_interval = min(max_interval, poll_interval * 1.3)
+                    continue
+                for m in sorted(mails,
+                                key=lambda x: x.get("id", 0) if isinstance(x, dict) else 0,
+                                reverse=True):
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id", ""))
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    raw = _decode_mail_raw(str(m.get("raw") or ""))
+                    otp = extract_otp(raw)
+                    if otp:
+                        return otp
+        except Exception as e:
+            logger.debug(f"    [cf] 轮询异常: {e}")
+        time.sleep(poll_interval)
+        poll_interval = min(max_interval, poll_interval * 1.3)
+    raise TimeoutError(f"CF 确认邮件超时 {timeout}s: {email}")
+
+
+# ---------- fmail 收信 ----------
+
+def fmail_check(http: _HTTP, user: str, host: str, want_subject: str,
+                timeout: int = 180) -> Optional[dict]:
+    deadline = time.time() + timeout
+    poll_interval = 4.0
+    max_interval = 12.0
+    while time.time() < deadline:
+        code, d = http.req(f"{FM_BASE}/api/inbox/{user}?domain={host}", "GET")
+        if code == 200:
+            for m in (d.get("emails") or []):
+                if want_subject in (m.get("subject") or ""):
+                    tok = m.get("token")
+                    c2, m2 = http.req(f"{FM_BASE}/api/email/{tok}", "GET")
+                    if c2 == 200:
+                        return m2
+        time.sleep(poll_interval)
+        poll_interval = min(max_interval, poll_interval * 1.2)
+    return None
+
+
+# DDG 确认信链接格式（2026-09-15 实测变体，兼容新旧）：
+#   旧: verify?otp=xxx&user=xxx
+#   新: https://duckduckgo.com/email/login?otp=xxx&amp;user=xxx  (HTML 实体 &amp;)
+OTP_RE = re.compile(r"(?:verify\?|/email/login\?)otp=([a-z0-9-]+)", re.I)
+
+
+def extract_otp(mail: object) -> str:
+    """从邮件提取 OTP。支持 dict（{body_text/body_html/raw}）或 str（完整邮件文本）。
+
+    CF worker 的 raw 是 quoted-printable 编码的字符串 → 需先解码再提取。
+    对纯字符串先直接匹配，匹配失败再试 QP 解码（避免误解码 =XX 序列）。
+    """
+    def _try_extract(text: str) -> Optional[str]:
+        import html as _html
+        # HTML 正文中 &amp; 等实体会干扰 &user= 类后续解析，先统一 unescape
+        text = _html.unescape(text)
+        m = OTP_RE.search(text)
+        if m:
+            return m.group(1)
+        # 备用：one-time passphrase 文本行
+        m2 = re.search(r"passphrase:\s*\n?\s*([a-z]+ [a-z]+ [a-z]+ [a-z]+)", text, re.I)
+        if m2:
+            return m2.group(1).replace(" ", "-")
+        return None
+
+    if isinstance(mail, str):
+        # 先直接匹配；失败再试 QP 解码（CF raw 场景）
+        result = _try_extract(mail)
+        if result:
+            return result
+        decoded = _decode_mail_raw(mail)
+        result = _try_extract(decoded)
+        if result:
+            return result
+    elif isinstance(mail, dict):
+        # 依次尝试各字段，任一命中即返回
+        for k in ("body_text", "body_html"):
+            v = mail.get(k)
+            if v:
+                result = _try_extract(v)
+                if result:
+                    return result
+        # raw 字段是 QP 编码，必须先解码
+        raw = mail.get("raw")
+        if raw:
+            decoded = _decode_mail_raw(raw)
+            result = _try_extract(decoded)
+            if result:
+                return result
+    else:
+        text = str(mail)
+        result = _try_extract(text)
+        if result:
+            return result
+        result = _try_extract(_decode_mail_raw(text))
+        if result:
+            return result
+
+    body_preview = (mail if isinstance(mail, str) else str(mail))[:300]
+    raise RuntimeError(f"邮件中未找到 OTP: {body_preview}")
+
+
+# ---------- Outlook 号池（绑定邮箱方案） ----------
+
+def outlook_import_accounts(lines: list[str]) -> dict:
+    """导入 outlook 4 段号（email----password----client_id----refresh_token）。
+
+    已存在的号：refresh_token 变化才更新；否则跳过。
+    """
+    conn = _db()
+    inserted = updated = skipped = 0
+    now = time.time()
+    for line in lines:
+        line = (line or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("----")
+        if len(parts) != 4:
+            continue
+        email, password, client_id, refresh = (p.strip() for p in parts)
+        email = email.lower()
+        if not email or "@" not in email or not client_id or len(refresh) < 20:
+            continue
+        row = conn.execute(
+            "SELECT refresh_token FROM outlook_accounts WHERE email=?",
+            (email,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO outlook_accounts(email,password,client_id,refresh_token,"
+                "status,imported_at) VALUES(?,?,?,?,'available',?)",
+                (email, password, client_id, refresh, now))
+            inserted += 1
+        elif row[0] != refresh:
+            conn.execute(
+                "UPDATE outlook_accounts SET password=?, client_id=?, refresh_token=?,"
+                "status='available', imported_at=?, fail_reason=NULL WHERE email=?",
+                (password, client_id, refresh, now, email))
+            updated += 1
+        else:
+            skipped += 1
+    conn.commit()
+    return {"inserted": inserted, "updated": updated, "skipped": skipped}
+
+
+def outlook_count(status: str = "") -> int:
+    conn = _db()
+    if status:
+        return conn.execute(
+            "SELECT count(*) FROM outlook_accounts WHERE status=?",
+            (status,)).fetchone()[0]
+    return conn.execute("SELECT count(*) FROM outlook_accounts").fetchone()[0]
+
+
+def outlook_pick_account() -> dict:
+    """轮换取一个可用 outlook 号。并发安全：BEGIN IMMEDIATE 认领。"""
+    conn = _db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT email,password,client_id,refresh_token FROM outlook_accounts "
+            "WHERE status='available' ORDER BY last_used_at IS NOT NULL, "
+            "last_used_at ASC LIMIT 1").fetchone()
+        if not row:
+            conn.rollback()
+            raise RuntimeError("Outlook 号池为空，先导入 outlook 号")
+        email, password, client_id, refresh = row
+        conn.execute(
+            "UPDATE outlook_accounts SET status='in_use', last_used_at=? "
+            "WHERE email=?", (time.time(), email))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"email": email, "password": password or "",
+            "client_id": client_id, "refresh_token": refresh}
+
+
+def outlook_release(email: str, ok: bool = True, reason: str = "") -> None:
+    """用完释放：成功→回 available；失败→标记 failed。"""
+    conn = _db()
+    if ok:
+        conn.execute(
+            "UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+            "WHERE email=?", (email,))
+    else:
+        conn.execute(
+            "UPDATE outlook_accounts SET status='failed', fail_reason=? "
+            "WHERE email=?", (reason[:200] or "unknown", email))
+    conn.commit()
+
+
+def outlook_list(limit: int = 50, offset: int = 0) -> list[dict]:
+    conn = _db()
+    rows = conn.execute(
+        "SELECT email,status,imported_at,last_used_at,fail_reason,"
+        "COALESCE(health_status,''),health_checked_at,COALESCE(health_reason,'') "
+        "FROM outlook_accounts ORDER BY imported_at DESC LIMIT ? OFFSET ?",
+        (limit, offset)).fetchall()
+    return [{"email": r[0], "status": r[1], "imported_at": r[2],
+             "last_used_at": r[3], "fail_reason": r[4], "health_status": r[5],
+             "health_checked_at": r[6], "health_reason": r[7]} for r in rows]
+
+
+def outlook_check_tokens(emails: list[str]) -> dict:
+    """只验证 Outlook refresh_token 能否换取 Graph access token，不读邮件、不改业务占用状态。"""
+    conn = _db()
+    emails = list(dict.fromkeys(e.lower().strip() for e in emails if e and e.strip()))[:100]
+    result = {}
+    for email in emails:
+        row = conn.execute("SELECT client_id,refresh_token FROM outlook_accounts WHERE email=?", (email,)).fetchone()
+        if not row:
+            result[email] = {"status": "missing", "reason": "主号不存在"}
+            continue
+        try:
+            _outlook_refresh_access_token(row[1], row[0], OUTLOOK_GRAPH_SCOPE)
+            status, reason = "ok", ""
+        except Exception as e:
+            status, reason = "failed", str(e)[:200]
+        conn.execute("UPDATE outlook_accounts SET health_status=?, health_checked_at=?, health_reason=? WHERE email=?",
+                     (status, time.time(), reason or None, email))
+        result[email] = {"status": status, "reason": reason}
+    conn.commit()
+    return result
+
+
+def outlook_delete_cascade(emails: list[str]) -> dict:
+    """仅删除已确认 Token 失效的主号及其绑定 DDG 母号、子号和 attempts 残留。"""
+    conn = _db()
+    emails = list(dict.fromkeys(e.lower().strip() for e in emails if e and e.strip()))[:100]
+    if not emails:
+        return {"outlook": 0, "accounts": 0, "addresses": 0, "attempts": 0}
+    ph = ",".join("?" * len(emails))
+    bad = {r[0] for r in conn.execute(
+        f"SELECT email FROM outlook_accounts WHERE email IN ({ph}) AND health_status='failed'", emails).fetchall()}
+    if bad != set(emails):
+        raise ValueError("只能清理已 Token 测活明确失效的勾选主号")
+    with conn:
+        users = [r[0] for r in conn.execute(f"SELECT username FROM accounts WHERE email IN ({ph})", emails).fetchall()]
+        attempts = conn.execute(f"DELETE FROM attempts WHERE email IN ({ph})", emails).rowcount
+        accounts = conn.execute(f"DELETE FROM accounts WHERE email IN ({ph})", emails).rowcount
+        addresses = 0
+        if users:
+            uph = ",".join("?" * len(users))
+            addresses = conn.execute(f"DELETE FROM addresses WHERE username IN ({uph})", users).rowcount
+        outlook = conn.execute(f"DELETE FROM outlook_accounts WHERE email IN ({ph})", emails).rowcount
+        conn.execute(f"DELETE FROM bind_mailboxes WHERE email IN ({ph})", emails)
+    return {"outlook": outlook, "accounts": accounts, "addresses": addresses, "attempts": attempts}
+
+
+def outlook_delete(email: str) -> bool:
+    conn = _db()
+    cur = conn.execute("DELETE FROM outlook_accounts WHERE email=?", (email,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def outlook_reset_failed() -> int:
+    conn = _db()
+    cur = conn.execute(
+        "UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+        "WHERE status='failed'")
+    conn.commit()
+    return cur.rowcount
+
+
+# ---------- Outlook 收信（绑定邮箱收 DDG 确认信） ----------
+
+def _outlook_refresh_access_token(refresh_token: str, client_id: str,
+                                  scope: str) -> dict:
+    """多 token 端点换 access_token（consumers 优先 → live → common）。
+
+    consumer Outlook 号在 common 端点换出的 token 可能 scope 不对/无效，
+    必须按 GPT 面板同款顺序试。
+    """
+    import urllib.request
+    last_error = ""
+    for endpoint in OUTLOOK_TOKEN_ENDPOINTS:
+        try:
+            body = urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+                "scope": scope,
+            }).encode()
+            req = urllib.request.Request(endpoint, data=body)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode())
+            if data.get("access_token"):
+                return data
+            last_error = f"no access_token from {endpoint}"
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", errors="replace")[:200]
+            last_error = f"HTTP {e.code} {endpoint}: {text}"
+            if e.code in (400, 401, 403):
+                continue
+            raise
+        except Exception as e:
+            last_error = f"{endpoint}: {e}"
+            continue
+    raise RuntimeError(f"Outlook token 获取失败 (scope={scope}): {last_error}")
+
+
+def outlook_wait_confirm_mail(email: str, password: str, client_id: str,
+                              refresh_token: str, timeout: int = 300) -> str:
+    """轮询 outlook 收件箱，提取 DDG 确认 OTP（verify?otp=）。
+
+    Graph API 优先（这批接码号 IMAP 常未开启，"authenticated but not connected"），
+    IMAP XOAUTH2 / 密码兜底。返回 OTP 字符串。
+    """
+    last_err: Exception | None = None
+    if client_id and refresh_token:
+        try:
+            return _outlook_wait_graph(email, client_id, refresh_token, timeout)
+        except TimeoutError:
+            raise
+        except Exception as e:
+            last_err = e
+            logger.warning(f"    [outlook] Graph 通道失败，转 IMAP: {e}")
+    try:
+        return _outlook_wait_imap(email, password, client_id, refresh_token, timeout)
+    except Exception as e:
+        if last_err is not None:
+            logger.warning(f"    [outlook] IMAP 也失败: {e}（Graph 先前错误: {last_err}）")
+        raise
+
+
+def _outlook_wait_graph(email: str, client_id: str, refresh_token: str,
+                        timeout: int = 300) -> str:
+    """Graph API 轮询收 DDG 确认信（不需要 IMAP 服务开启）。"""
+    import urllib.request
+    from email.utils import parsedate_to_datetime
+
+    deadline = time.time() + timeout
+    data = _outlook_refresh_access_token(refresh_token, client_id, OUTLOOK_GRAPH_SCOPE)
+    access_token = data["access_token"]
+    cached_refresh = data.get("refresh_token", refresh_token)
+    token_refreshed = False
+    seen: set = set()
+    poll_interval = 4.0
+    max_interval = 12.0
+
+    # Graph 文件夹：inbox / junkemail（DDG 确认信可能进垃圾箱）
+    folders = ["inbox", "junkemail"]
+
+    while time.time() < deadline:
+        for folder in folders:
+            try:
+                params = urllib.parse.urlencode({
+                    "$top": "15", "$orderby": "receivedDateTime DESC",
+                    "$select": "id,subject,from,toRecipients,body,bodyPreview,receivedDateTime",
+                })
+                req = urllib.request.Request(
+                    f"https://graph.microsoft.com/v1.0/me/mailFolders/{folder}/messages?{params}",
+                    headers={"Authorization": f"Bearer {access_token}"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    d = json.loads(resp.read().decode())
+                messages = d.get("value") or []
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and not token_refreshed:
+                    try:
+                        data = _outlook_refresh_access_token(
+                            cached_refresh, client_id, OUTLOOK_GRAPH_SCOPE)
+                        access_token = data["access_token"]
+                        if data.get("refresh_token"):
+                            cached_refresh = data["refresh_token"]
+                        token_refreshed = True
+                        continue
+                    except Exception as e2:
+                        logger.warning(f"    [outlook] Graph token 刷新失败: {e2}")
+                        raise RuntimeError(f"Graph 无权限: HTTP {e.code}") from e2
+                elif e.code in (400, 401, 403):
+                    raise RuntimeError(f"Graph API 无权限: HTTP {e.code}")
+                logger.debug(f"    [outlook] Graph {folder} HTTP {e.code}")
+                continue
+            except Exception as e:
+                logger.debug(f"    [outlook] Graph {folder} 请求异常: {e}")
+                continue
+
+            for msg in messages:
+                mid = msg.get("id", "")
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                received = msg.get("receivedDateTime", "")
+                try:
+                    dt = parsedate_to_datetime(received) if received else None
+                    if dt is None:
+                        dt = datetime.fromisoformat(received.replace("Z", "+00:00"))
+                    msg_ts = dt.timestamp()
+                except Exception:
+                    msg_ts = 0
+                body_content = ""
+                body_obj = msg.get("body") or {}
+                if body_obj:
+                    body_content = body_obj.get("content", "")
+                if not body_content:
+                    body_content = msg.get("bodyPreview", "")
+                otp = extract_otp(body_content)
+                if otp:
+                    logger.info(f"    [outlook] Graph OTP={otp} folder={folder}")
+                    return otp
+        token_refreshed = False
+        time.sleep(poll_interval)
+        poll_interval = min(max_interval, poll_interval * 1.2)
+    raise TimeoutError(f"Outlook Graph 确认邮件超时 {timeout}s: {email}")
+
+
+def _outlook_wait_imap(email: str, password: str, client_id: str,
+                       refresh_token: str, timeout: int = 300) -> str:
+    """IMAP 轮询 outlook 收件箱，提取 DDG 确认 OTP。
+
+    XOAUTH2 优先（有 client_id+refresh_token），密码兜底；多服务器轮询。
+    """
+    import imaplib
+    import email as _email
+
+    deadline = time.time() + timeout
+    seen: set = set()
+    use_xoauth2 = bool(client_id and refresh_token)
+    use_password = bool(password)
+    if not use_xoauth2 and not use_password:
+        raise RuntimeError("Outlook 号无可用 IMAP 凭据（无 password 且无 refresh_token）")
+
+    cached_token = ""
+    cached_refresh = refresh_token
+    cached_at = 0.0
+    poll_interval = 3.0
+    max_interval = 15.0
+
+    while time.time() < deadline:
+        M = None
+        try:
+            # ── 刷新 access_token（XOAUTH2） ──
+            if use_xoauth2 and (not cached_token or time.time() - cached_at > 2900):
+                try:
+                    data = _outlook_refresh_access_token(
+                        cached_refresh, client_id, OUTLOOK_IMAP_SCOPE)
+                    cached_token = data["access_token"]
+                    cached_at = time.time()
+                    if data.get("refresh_token"):
+                        cached_refresh = data["refresh_token"]
+                except Exception as e:
+                    logger.warning(f"    [outlook] XOAUTH2 token 失败: {e}，改用密码")
+                    use_xoauth2 = False
+                    cached_token = ""
+
+            # ── 连接 IMAP ──
+            last_err = None
+            for host in OUTLOOK_IMAP_SERVERS:
+                if M:
+                    break
+                if use_xoauth2 and cached_token:
+                    try:
+                        M = imaplib.IMAP4_SSL(host, 993, timeout=30)
+                        auth_str = (f"user={email}\x01auth=Bearer {cached_token}\x01\x01")
+                        M.authenticate("XOAUTH2", lambda x: auth_str.encode())
+                    except Exception as e:
+                        last_err = e
+                        try:
+                            M.logout()
+                        except Exception:
+                            pass
+                        M = None
+                if not M and use_password:
+                    try:
+                        M = imaplib.IMAP4_SSL(host, 993, timeout=30)
+                        M.login(email, password)
+                    except Exception as e:
+                        last_err = e
+                        try:
+                            M.logout()
+                        except Exception:
+                            pass
+                        M = None
+            if not M:
+                raise RuntimeError(f"IMAP 连接失败: {last_err}")
+
+            # ── 扫文件夹 ──
+            folders = ["INBOX", "Junk", "Junk Email", "Spam"]
+            try:
+                typ, listing = M.list()
+                names_lower = {}
+                for raw in listing or []:
+                    s = raw.decode(errors="ignore") if isinstance(raw, bytes) else str(raw)
+                    m = re.search(r'"([^"]+)"\s*$', s) or re.search(r"\s(\S+)\s*$", s)
+                    if m:
+                        nm = m.group(1).strip('"')
+                        names_lower[nm.lower()] = nm
+                picked = []
+                for cand in folders:
+                    real = names_lower.get(cand.lower())
+                    if real and real not in picked:
+                        picked.append(real)
+                for k, v in names_lower.items():
+                    if any(x in k for x in ("junk", "spam", "bulk")) and v not in picked:
+                        picked.append(v)
+                if "INBOX" not in picked:
+                    picked.insert(0, "INBOX")
+                folders = picked or folders
+            except Exception:
+                pass
+
+            for folder in folders:
+                try:
+                    typ, _ = M.select(f'"{folder}"', readonly=True)
+                    if typ != "OK":
+                        continue
+                    typ, data = M.search(None, "ALL")
+                    ids = data[0].split() if data and data[0] else []
+                except Exception:
+                    continue
+                for mid in reversed(ids[-8:]):
+                    key = (folder, mid)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    try:
+                        typ, raw = M.fetch(mid, "(BODY.PEEK[])")
+                        msg = _email.message_from_bytes(raw[0][1])
+                    except Exception:
+                        continue
+                    body = ""
+                    for part in msg.walk():
+                        if part.get_content_type() in ("text/plain", "text/html"):
+                            try:
+                                payload = part.get_payload(decode=True) or b""
+                                body += payload.decode(
+                                    part.get_content_charset() or "utf-8",
+                                    errors="replace") + "\n"
+                            except Exception:
+                                continue
+                    otp = extract_otp(body)
+                    if otp:
+                        try:
+                            M.logout()
+                        except Exception:
+                            pass
+                        return otp
+        except Exception as e:
+            logger.warning(f"    [outlook] 轮询异常: {e}")
+            if M:
+                try:
+                    M.logout()
+                except Exception:
+                    pass
+        time.sleep(poll_interval)
+        poll_interval = min(max_interval, poll_interval * 1.3)
+    raise TimeoutError(f"Outlook 确认邮件超时 {timeout}s: {email}")
+
+
+# ---------- Temp-Mail 收信（绑定邮箱方案） ----------
+
+def tempmail_create_mailbox() -> tuple[str, str]:
+    """走反代创建 Temp-Mail，返回 (email, email_token) 以便后续持续收信。"""
+    import requests
+    r = requests.get(f"{TEMPMAIL_PROXY_BASE}/create", timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f"Temp-Mail 反代创建失败 {r.status_code}: {r.text[:200]}")
+    d = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    email = d.get("email") or d.get("address") or (r.text.strip() if "@" in r.text else "")
+    token = d.get("token") or d.get("email_token") or ""
+    if not email or "@" not in email or not token:
+        raise RuntimeError(f"Temp-Mail 创建响应缺地址或收信 token: {r.text[:200]}")
+    return email, token
+
+
+def tempmail_create_email() -> str:
+    """兼容旧调用：仅返回地址。新绑定主邮箱流程必须用 tempmail_create_mailbox。"""
+    return tempmail_create_mailbox()[0]
+
+
+def tempmail_wait_confirm_mail(email: str, timeout: int = 300) -> str:
+    """轮询反代收信接口，提取 DDG 确认 OTP。"""
+    import requests
+    s = requests.Session()
+    s.proxies = {"http": TEMPMAIL_SOCKS5, "https": TEMPMAIL_SOCKS5}
+    deadline = time.time() + timeout
+    seen: set = set()
+    poll_interval = 4.0
+    max_interval = 15.0
+    while time.time() < deadline:
+        try:
+            r = s.get(f"{TEMPMAIL_PROXY_BASE}/inbox/{email}", timeout=20)
+            if r.status_code == 200:
+                d = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                mails = d.get("messages") or d.get("results") or d.get("emails") or []
+                for m in mails:
+                    mid = m.get("id") or m.get("_id") or ""
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    body = (m.get("body_text") or m.get("bodyHtml") or m.get("body_html")
+                            or m.get("raw") or m.get("body") or "")
+                    otp = extract_otp(body)
+                    if otp:
+                        return otp
+        except Exception as e:
+            logger.warning(f"    [tempmail] 轮询异常: {e}")
+        time.sleep(poll_interval)
+        poll_interval = min(max_interval, poll_interval * 1.3)
+    raise TimeoutError(f"Temp-Mail 确认邮件超时 {timeout}s: {email}")
+
+
+# ---------- 注册单账号 ----------
+
+def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
+                 recover: bool = True) -> dict:
+    http = _HTTP(proxy)
+    # 收信用独立 session，避免 cookie 污染 DDG 注册会话
+    mail_http = _HTTP(proxy)
+
+    log = logger.info if verbose else (lambda *a: None)
+    user = email = ""
+    mail_credential = ""
+    rec = None
+    try:
+        # ── 恢复半成品：signup 已创建但未验证的账号（不换号重开） ──
+        # 批量任务传 recover=False：起批时已清理半成品，运行中不再消耗名额
+        if recover:
+            rec = attempt_find_recoverable()
+            if rec:
+                user, email, mail_source = rec[0], rec[1], rec[2] or mail_source
+                log(f"[恢复] 继续半成品注册 user={user} email={email}")
+                if mail_source == "outlook":
+                    row = _db().execute(
+                        "SELECT password,client_id,refresh_token FROM outlook_accounts "
+                        "WHERE email=?", (email,)).fetchone()
+                    if not row:
+                        raise RuntimeError(f"恢复失败: outlook 号 {email} 不在池中")
+                    outlook_acc = {"email": email, "password": row[0] or "",
+                                   "client_id": row[1], "refresh_token": row[2]}
+                elif mail_source == "tempmail":
+                    row = _db().execute("SELECT credential FROM bind_mailboxes WHERE email=?", (email,)).fetchone()
+                    mail_credential = (row[0] if row else "") or ""
+                    if not mail_credential:
+                        raise RuntimeError(f"恢复失败: Temp-Mail 收信 token 缺失: {email}")
+        if rec is None:
+            if mail_source == "cf":
+                email = cf_create_email()
+                log(f"[0/6] CF 邮箱: {email}")
+            elif mail_source == "outlook":
+                outlook_acc = outlook_pick_account()
+                email = outlook_acc["email"]
+                log(f"[0/6] Outlook 绑定邮箱: {email}")
+            elif mail_source == "tempmail":
+                email, mail_credential = tempmail_create_mailbox()
+                # signup 后若中断，attempt 恢复仍需要此 token 才能继续收确认信。
+                bind_mailbox_upsert(email, "tempmail", mail_credential)
+                log(f"[0/6] Temp-Mail 邮箱: {email}")
+            else:
+                email, fmail_user, fmail_host = gen_fmail_email()
+                log(f"[0/6] fmail 邮箱: {email}")
+            user = gen_username()
+
+            log(f"[1/6] 预检 user={user} email={email}")
+            code, d = api_dry_run(http, user, email)
+            if code == 0:   # 网络层错误（代理断连/抖动）→ 重建 session 重试一次
+                log("    dry_run 网络错误，重建会话重试")
+                try:
+                    http.close()
+                except Exception:
+                    pass
+                http = _HTTP(proxy)
+                code, d = api_dry_run(http, user, email)
+            if code != 200 or d.get("status") != "valid":
+                raise RuntimeError(f"dry_run 失败 {code}: {d}")
+
+            time.sleep(3)   # 人工节奏：dry_run 到 signup 间隔，防 timing_block
+
+            log("[2/6] signup")
+            code, d = api_signup(http, user, email)
+            if code == 200 and d.get("status") == "created":
+                log("    (无挑战，直接创建)")
+            elif code == 401 and d.get("error") == "rc":
+                cp = d.get("c", {}).get("cp", "")
+                ar = int(d.get("c", {}).get("ar") or 3)
+                log(f"    触发鸭子验证码，开始识别 ({len(cp.split('-'))} tiles, ar={ar})")
+                ok = False
+                # 答案被拒时 DDG 会给新 cp，按实时 ar 收敛重试（不固定 +1 盲跑）
+                attempt = 0
+                while attempt < min(ar + 1, 4):
+                    attempt += 1
+                    ca = solve_captcha(http, cp)
+                    log(f"    答案({attempt}): {ca}")
+                    if not ca:
+                        # 全判无鸭/识别失败 → 裸 signup 会触发 timing_notfound，直接放弃换外层重试
+                        raise RuntimeError("验证码识别结果为空（全判无鸭/无法解析）")
+                    code, d = api_signup(http, user, email, ca=ca, cp=cp)
+                    if code == 200 and d.get("status") == "created":
+                        mark_captcha_ok(cp)   # 答案被 DDG 接受 → 这轮样本标为真值
+                        ok = True
+                        log("    挑战通过，账号创建成功")
+                        break
+                    if code == 401 and (d.get("error") in ("icr",) or "cp" in (d.get("c") or {})):
+                        new_cp = d.get("c", {}).get("cp", "")
+                        new_ar = d.get("c", {}).get("ar")
+                        log(f"    答案被拒(401 {attempt})，剩余 ar={new_ar}")
+                        if new_ar is not None:
+                            try:
+                                if int(new_ar) <= 0:
+                                    raise RuntimeError(f"挑战次数耗尽 ar={new_ar}")
+                            except ValueError:
+                                pass
+                        if new_cp:
+                            cp = new_cp     # 换新挑战（或同一挑战重新答）
+                        continue            # ar 次数内继续重试
+                    raise RuntimeError(f"挑战提交失败 {code}: {d}")
+                if not ok:
+                    raise RuntimeError(f"挑战提交失败(重试耗尽): {d}")
+            else:
+                raise RuntimeError(f"signup 失败 {code}: {d}")
+            # 记录已创建（可恢复点）
+            attempt_record(user, email, "signup_created", proxy, mail_source)
+
+        log("[3/6] 等确认邮件")
+        if mail_source == "cf":
+            otp = cf_wait_confirm_mail(email)
+        elif mail_source == "outlook":
+            try:
+                otp = outlook_wait_confirm_mail(
+                    email, outlook_acc["password"], outlook_acc["client_id"],
+                    outlook_acc["refresh_token"])
+            except Exception:
+                # 收信失败：号标记失败，避免下次再轮到这个废号
+                outlook_release(email, ok=False, reason="收信失败")
+                raise
+        elif mail_source == "tempmail":
+            otp = tempmail_wait_confirm_mail(email)
+        else:
+            fmail_user = email.split("@")[0]
+            fmail_host = email.split("@")[-1]
+            mail = fmail_check(mail_http, fmail_user, fmail_host,
+                               "Confirm your forwarding address")
+            if not mail:
+                raise RuntimeError("等待确认邮件超时")
+            otp = extract_otp(mail)
+        log(f"    OTP: {otp}")
+
+        log("[4/6] verify")
+        code, d = api_verify(http, user, otp)
+        if code != 200 or not d.get("token"):
+            raise RuntimeError(f"verify 失败 {code}: {d}")
+        token = d["token"]
+        attempt_record(user, email, "verified", proxy, mail_source)
+
+        log("[5/6] dashboard 拿 access_token")
+        code, d = api_dashboard(http, token)
+        if code != 200:
+            raise RuntimeError(f"dashboard 失败 {code}: {d}")
+        at = d.get("user", {}).get("access_token", "")
+        if not at:
+            raise RuntimeError(f"access_token 为空: {d}")
+
+        log("[6/6] 存库")
+        # 绑定主邮箱持久化：按来源保存收信恢复所需的凭据。
+        bind_mailbox_upsert(email, mail_source, mail_credential)
+        db_add_account(user, email, at)
+        attempt_record(user, email, "done", proxy, mail_source)
+        if mail_source == "outlook":
+            # 绑定邮箱已绑该 DDG 账号，一个邮箱只能绑一个 → 标 done 不再复用
+            outlook_release(email, ok=False, reason="已绑定(注册成功)")
+            conn = _db()
+            conn.execute(
+                "UPDATE outlook_accounts SET status='done', fail_reason=NULL "
+                "WHERE email=?", (email,))
+            conn.commit()
+        log(f"✅ 注册成功: {user}@duck.com (绑定 {email})")
+        return {"user": user, "email": email, "access_token": at,
+                "recovered": bool(rec)}
+    except Exception as e:
+        if user:
+            # 等信超时等可恢复错误 → wait_mail；确定性失败 → failed
+            # failed 前检查：若已被并发进程完成（done）则绝不覆盖
+            conn = _db()
+            st = conn.execute("SELECT stage FROM attempts WHERE username=?", (user,)).fetchone()
+            if st and st[0] == "done":
+                raise
+            if isinstance(e, TimeoutError) or "超时" in str(e) or "timeout" in str(e).lower():
+                attempt_record(user, email, "wait_mail", proxy, mail_source)
+            else:
+                attempt_record(user, email, "failed", proxy, mail_source)
+        raise
+
+
+# ---------- 命令实现 ----------
+
+def cmd_register(args) -> None:
+    n = args.count or 1
+    mail_source = args.mail_source or "cf"
+    proxies = args.proxies or [
+        "socks5h://127.0.0.1:1081", "socks5h://127.0.0.1:1084",
+        "socks5h://127.0.0.1:1085", "socks5h://127.0.0.1:1088",
+        "socks5h://127.0.0.1:1082", "socks5h://127.0.0.1:1090",
+        "socks5h://127.0.0.1:1086", "socks5h://127.0.0.1:1080",
+        "socks5h://127.0.0.1:1091", "http://127.0.0.1:7890",
+    ]
+    ok = 0
+    for i in range(n):
+        last_err = ""
+        for attempt in range(3):
+            px = proxies[(i * 3 + attempt) % len(proxies)]
+            logger.info(f"\n===== 注册账号 {i+1}/{n}  出口={px}  邮箱={mail_source} =====")
+            try:
+                register_one(px, mail_source=mail_source)
+                ok += 1
+                break
+            except Exception as e:
+                last_err = str(e)
+                logger.warning(f"[!] 出口失败: {e} (换出口重试)")
+                time.sleep(5)
+        else:
+            logger.error(f"[!] 账号 {i+1} 三次出口均失败: {last_err}")
+        if i < n - 1:
+            time.sleep(3)
+    logger.info(f"\n完成: 成功 {ok}/{n}")
+
+
+def cmd_addresses(args) -> None:
+    conn = _db()
+    row = conn.execute(
+        "SELECT access_token FROM accounts WHERE username=?", (args.user,)).fetchone()
+    if not row:
+        logger.error(f"[!] 找不到账号 {args.user}（先 register）")
+        sys.exit(1)
+    http = _HTTP(args.proxy)
+    n = args.count or 5
+    ok = 0
+    for i in range(n):
+        code, d = api_generate_address(http, row[0])
+        if code in (200, 201) and d.get("address"):
+            addr = f"{d['address']}@duck.com"
+            db_add_address(addr, args.user)
+            logger.info(f"  {i+1}. {addr}")
+            ok += 1
+        else:
+            logger.warning(f"  [{i+1}] 失败 {code}: {d}")
+        time.sleep(1)
+    logger.info(f"完成: 新增 {ok} 个（今日剩余额度可能少于 {30 - n}）")
+
+
+def cmd_accounts(args) -> None:
+    rows = db_accounts()
+    if not rows:
+        print("（无账号）")
+        return
+    print(f"共 {len(rows)} 个账号：")
+    for u, e, pd, c in rows:
+        print(f"  {pd:28s} <- {e:30s} ({c})")
+
+
+def cmd_list(args) -> None:
+    rows = db_addresses(args.limit or 50, args.unused)
+    if not rows:
+        print("（暂无地址）")
+        return
+    print(f"共 {len(rows)} 个地址：")
+    for a, u, c, used in rows:
+        tag = used or "未使用"
+        print(f"  {a:32s} {u:16s} {c}  [{tag}]")
+
+
+def cmd_export(args) -> None:
+    rows = db_addresses(10_000, True)
+    path = args.path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "duck_pool_unused.csv")
+    with open(path, "w") as f:
+        for a, u, c, _ in rows:
+            f.write(f"{a}\n")
+    print(f"已导出 {len(rows)} 个未用地址 -> {path}")
+
+
+def main() -> None:
+    setup_logging()
+    p = argparse.ArgumentParser(prog="duck_pool.py",
+                                description="DDG Email Protection 邮箱池自动化")
+    p.add_argument("--proxy", default=PROXY_DEFAULT, help="http 代理，默认 7890")
+    p.add_argument("-v", "--verbose", action="store_true", help="详细日志")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("register", help="注册新 DDG 账号")
+    r.add_argument("--count", type=int, default=1)
+    r.add_argument("--mail-source", choices=["cf", "fmail", "outlook", "tempmail"],
+                   default="cf",
+                   help="绑定邮箱来源：cf=Cloudflare自建(默认)，fmail=公共临时邮箱，outlook=Outlook号池，tempmail=Temp-Mail反代")
+    r.add_argument("--proxies", nargs="*",
+                   help="出口代理列表（轮换），默认 [1080, 1091, 1084, 7890]")
+    r.set_defaults(func=cmd_register)
+
+    a = sub.add_parser("addresses", help="给账号生成私密地址")
+    a.add_argument("--user", required=True)
+    a.add_argument("--count", type=int, default=5)
+    a.set_defaults(func=cmd_addresses)
+
+    s = sub.add_parser("accounts", help="列出账号")
+    s.set_defaults(func=cmd_accounts)
+
+    l_ = sub.add_parser("list", help="列出地址池")
+    l_.add_argument("--limit", type=int, default=50)
+    l_.add_argument("--unused", action="store_true")
+    l_.set_defaults(func=cmd_list)
+
+    e = sub.add_parser("export", help="导出未用地址 CSV")
+    e.add_argument("--path")
+    e.set_defaults(func=cmd_export)
+
+    args = p.parse_args()
+    if args.verbose:
+        setup_logging(logging.DEBUG)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
