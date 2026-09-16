@@ -70,8 +70,10 @@ BASE = "https://quack.duckduckgo.com"
 API_AUTH = BASE + "/api/auth"
 API_EMAIL = BASE + "/api/email"
 PROXY_DEFAULT = "http://127.0.0.1:7890"
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36")
+# DuckDuckGo 官方浏览器 Android UA（2026-09-16 实测：DDG 风控对本 UA 放行，
+# 而 Windows Chrome UA + 无 impersonate 触发 ERR_BN_LIMIT 418）
 FM_BASE = "https://fmail.men"
 FM_DOMAINS = [
     "emailxo.pro", "mail-temp.pro", "emailab.xyz", "mail-temp.shop",
@@ -168,7 +170,15 @@ class _HTTP:
         self._cc = None
         try:
             import curl_cffi.requests as cr
-            self._cc = cr.Session()
+            # 2026-09-16 修复：必须 impersonate（真实 Chrome TLS 指纹），否则 DDG
+            # 风控 dry_run 直接 418 ERR_BN_LIMIT（curl 原生 JA3 指纹 = bot 特征）
+            try:
+                self._cc = cr.Session(impersonate="chrome131")
+            except Exception:
+                try:
+                    self._cc = cr.Session(impersonate="chrome124")
+                except Exception:
+                    self._cc = cr.Session(impersonate="chrome120")
             if proxy:
                 self._cc.proxies = {
                     "http": proxy.replace("socks5://", "socks5h://"),

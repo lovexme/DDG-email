@@ -1176,9 +1176,11 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
     conn = _db()
     done_bases = [r[0] for r in conn.execute(
         "SELECT email FROM outlook_accounts WHERE status='done' AND email NOT LIKE '%+%'").fetchall()]
-    # 已分裂过的基底（accounts 里 +别名邮箱的基底部分）
+    # 今天已裂过的基底（DDG 每基底每日限 1 个注册，明天自动恢复可裂）
+    # 2026-09-16 改：由「从未分裂过」改为「今天未裂过」，已分裂基底次日可再裂
     used = {r[0].split('+')[0] + '@' + r[0].split('@')[1] for r in conn.execute(
-        "SELECT email FROM accounts WHERE email LIKE '%+%' AND email LIKE '%@outlook.com'").fetchall()}
+        "SELECT email FROM accounts WHERE email LIKE '%+%' AND email LIKE '%@outlook.com' "
+        "AND date(created_at) = date('now','localtime')").fetchall()}
     bases = [e for e in done_bases if e not in used]
     if count and count > 0:
         bases = bases[:count]
@@ -1247,15 +1249,17 @@ def _plus_split_one(base: str, tag: str, proxy: str):
 
 @app.get("/api/outlook/plus_stats")
 def api_outlook_plus_stats():
-    """+tag 分裂实时计数：可分裂基底 = done 且从未分裂过（DDG 侧每基底只能裂一次）。"""
+    """+tag 分裂实时计数：今天可分裂 = done 基底 - 今天已裂过的（DDG 每基底每日限 1 个注册）。"""
     conn = _db()
     done_bases = [r[0] for r in conn.execute(
         "SELECT email FROM outlook_accounts WHERE status='done' AND email NOT LIKE '%+%'").fetchall()]
-    used = {r[0].split('+')[0] + '@' + r[0].split('@')[1] for r in conn.execute(
-        "SELECT email FROM accounts WHERE email LIKE '%+%' AND email LIKE '%@outlook.com'").fetchall()}
-    avail = [e for e in done_bases if e not in used]
+    # 今天已裂过的基底（accounts 表 + 别名，created_at 为本地时间；DDG 每日限 1 个/基底）
+    used_today = {r[0].split('+')[0] + '@' + r[0].split('@')[1] for r in conn.execute(
+        "SELECT email FROM accounts WHERE email LIKE '%+%' AND email LIKE '%@outlook.com' "
+        "AND date(created_at) = date('now','localtime')").fetchall()}
+    avail = [e for e in done_bases if e not in used_today]
     return {"ok": True, "done_total": len(done_bases),
-            "split_done": len(used), "split_available": len(avail)}
+            "split_done": len(used_today), "split_available": len(avail)}
 
 
 @app.post("/api/outlook/plus_split")
