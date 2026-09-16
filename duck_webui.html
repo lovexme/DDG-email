@@ -352,13 +352,13 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
   </div>
 
   <div class="sec">
-    <div class="hd"><span class="idx">F-07</span><h2>⚡ +tag 分裂母号</h2><span class="tip">0 = 全部未分裂 done 号</span></div>
+    <div class="hd"><span class="idx">F-07</span><h2>⚡ +tag 分裂母号</h2><span class="tip">0 = 全部未分裂 done 号 · <span class="olkSplitInfo" style="font-weight:600;color:var(--acc)">统计中…</span></span></div>
     <div class="bd">
       <div class="frow">
         <div class="field"><label>数量 <b>olkSplitCount</b></label><input type="number" id="olkSplitCount" class="input-s" min="0" value="0"></div>
         <div class="field"><label>线程 <b>olkSplitWorkers</b>（1–10）</label><input type="number" id="olkSplitWorkers" class="input-s" min="1" max="10" value="5"></div>
         <button class="btn grn" onclick="olkPlusSplit()">⚡ 一键 +tag 分裂母号</button>
-        <div class="note" style="flex:1;min-width:220px">0 = 全部未分裂 done 基底号；每线程独立走住宅出口 · <span id="olkSplitInfo" style="font-weight:600">统计中…</span></div>
+        <div class="note" style="flex:1;min-width:220px">0 = 全部未分裂 done 基底号；每线程独立走住宅出口 · <span class="olkSplitInfo" style="font-weight:600">统计中…</span></div>
       </div>
     </div>
   </div>
@@ -901,11 +901,13 @@ async function loadOlk(){
   olkState.total = d.total;
   const pages = Math.max(1, Math.ceil(d.total / olkState.pageSize));
   if (olkState.page > pages) { olkState.page = pages; return loadOlk(); }
-  // +tag 分裂实时计数（可分裂 = done 且从未分裂过）
+  // +tag 分裂实时计数（可分裂 = done 且从未分裂过）——标题 tip + note 两处同步
   j('/api/outlook/plus_stats').then(sd => {
-    if (sd && sd.ok) $('#olkSplitInfo').textContent =
-      `可分裂 ${sd.split_available}/${sd.done_total}（已分裂 ${sd.split_done}）`;
-  }).catch(() => $('#olkSplitInfo').textContent = '统计失败');
+    if (sd && sd.ok) {
+      const txt = `可分裂 ${sd.split_available}/${sd.done_total}（已分裂 ${sd.split_done}）`;
+      document.querySelectorAll('.olkSplitInfo').forEach(el => el.textContent = txt);
+    }
+  }).catch(() => document.querySelectorAll('.olkSplitInfo').forEach(el => el.textContent = '统计失败'));
   const st = d.stats || {};
   $('#olkInfo').textContent = `总数 ${d.total||0} · 可用 ${st.available||0} · 使用中 ${st.in_use||0} · 失败 ${st.failed||0} · 已用 ${st.done||0}`;
   $('#olkPg').textContent = `${olkState.page}/${pages}`;
