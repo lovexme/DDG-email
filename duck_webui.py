@@ -1245,6 +1245,19 @@ def _plus_split_one(base: str, tag: str, proxy: str):
     return prb.register_one_plus(base, tag, proxy)
 
 
+@app.get("/api/outlook/plus_stats")
+def api_outlook_plus_stats():
+    """+tag 分裂实时计数：可分裂基底 = done 且从未分裂过（DDG 侧每基底只能裂一次）。"""
+    conn = _db()
+    done_bases = [r[0] for r in conn.execute(
+        "SELECT email FROM outlook_accounts WHERE status='done' AND email NOT LIKE '%+%'").fetchall()]
+    used = {r[0].split('+')[0] + '@' + r[0].split('@')[1] for r in conn.execute(
+        "SELECT email FROM accounts WHERE email LIKE '%+%' AND email LIKE '%@outlook.com'").fetchall()}
+    avail = [e for e in done_bases if e not in used]
+    return {"ok": True, "done_total": len(done_bases),
+            "split_done": len(used), "split_available": len(avail)}
+
+
 @app.post("/api/outlook/plus_split")
 def api_outlook_plus_split(req: PlusSplitReq):
     """一键 +tag 分裂母号：对 done 基底号批量生成 +别名 母号。"""
