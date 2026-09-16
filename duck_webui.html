@@ -586,14 +586,21 @@ function fillRegSource(){
   const select = $('#regSource'), hint = $('#regSourceHint');
   if (!CFG) { hint.textContent = '配置加载中…'; return; }
   const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, tempmail:true, fmail:true};
-  const sources = [['cf','CF Worker'], ['outlook','Outlook 号池'], ['tempmail','Temp-Mail'], ['fmail','fmail 临时邮箱']]
-    .filter(([value]) => enabled[value] !== false);
-  select.innerHTML = sources.map(([value, text]) => `<option value="${value}">${text}</option>`).join('');
-  select.disabled = !sources.length;
-  if (!sources.length) { hint.textContent = '请到配置页启用邮箱源'; return; }
+  // 显示全部源，未启用的 disabled + （未启用）后缀（与配置页一致，
+  // 避免"只有一个选择"困惑，2026-09-16 改）
+  const sources = [['cf','CF Worker'], ['outlook','Outlook 号池'], ['tempmail','Temp-Mail'], ['fmail','fmail 临时邮箱']];
+  select.innerHTML = sources.map(([value, text]) =>
+    `<option value="${value}" ${enabled[value] === false ? 'disabled' : ''}>${text}${enabled[value] === false ? '（未启用）' : ''}</option>`).join('');
+  const usable = sources.filter(([value]) => enabled[value] !== false);
+  if (!usable.length) {
+    select.disabled = true;
+    hint.textContent = '请到配置页启用邮箱源';
+    return;
+  }
+  select.disabled = false;
   const current = CFG && CFG.mail_source;
-  select.value = sources.some(([value]) => value === current) ? current : sources[0][0];
-  hint.textContent = '当前邮箱源: ' + sources.find(([value]) => value === select.value)[1];
+  select.value = usable.some(([value]) => value === current) ? current : usable[0][0];
+  hint.textContent = '当前邮箱源: ' + usable.find(([value]) => value === select.value)[1];
 }
 async function saveCfg(){
   const d = await post('/api/config', { config:{
