@@ -115,13 +115,34 @@ _TID_KB_PATH = os.path.join(SAMPLE_DIR, "tid_kb.json")
 _TID_KB_LOCK = threading.Lock()
 
 
-# ---------- 配置读取（vision key 缓存） ----------
+# ---------- 配置读取（vision：面板 duck_webui.json 优先，env/config.yaml 兜底） ----------
+
+_VISION_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_webui.json")
+
+def _vision_cfg() -> dict:
+    """面板视觉网关配置（实时读取，改动即时生效；异常时返回空 = 用 env/默认）。"""
+    try:
+        with open(_VISION_CFG_PATH) as f:
+            v = (json.load(f).get("vision") or {})
+        return {k: str(v.get(k) or "").strip() for k in ("base", "model", "api_key")}
+    except Exception:
+        return {"base": "", "model": "", "api_key": ""}
+
+def _vision_base() -> str:
+    return _vision_cfg()["base"] or VISION_BASE
+
+def _vision_model() -> str:
+    return _vision_cfg()["model"] or VISION_MODEL
 
 _vision_key_cache: Optional[str] = None
 _vision_key_lock = threading.Lock()
 
 
 def _vision_key() -> str:
+    # 面板配置优先（实时）；未填时回退 config.yaml 的 vision provider
+    vk = _vision_cfg()["api_key"]
+    if vk:
+        return vk
     global _vision_key_cache
     if _vision_key_cache:
         return _vision_key_cache
@@ -695,7 +716,8 @@ def _tid_kb_record(tid: str, lab: int) -> None:
         _save_tid_kb(kb)
 
 
-def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str = VISION_MODEL) -> str:
+def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str | None = None) -> str:
+    model = model or _vision_model()
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": [
@@ -708,7 +730,7 @@ def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str = VISION_
     for attempt in range(5):
         try:
             _, d = http.req(
-                f"{VISION_BASE}/chat/completions", "POST",
+                f"{_vision_base()}/chat/completions", "POST",
                 json.dumps(payload).encode(),
                 headers={"Authorization": f"Bearer {_vision_key()}",
                          "Content-Type": "application/json"},
@@ -729,7 +751,7 @@ def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str = VISION_
         try:
             fb_payload = dict(payload, model=fb)
             _, d = http.req(
-                f"{VISION_BASE}/chat/completions", "POST",
+                f"{_vision_base()}/chat/completions", "POST",
                 json.dumps(fb_payload).encode(),
                 headers={"Authorization": f"Bearer {_vision_key()}",
                          "Content-Type": "application/json"},
@@ -787,7 +809,7 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
         # 经验结论：主模型识图够准，同模型双票即可（温度0=结果稳定）
         for _ in range(2):
             ans = _vision_ask(vision_http, img_b64, DUCK_QUESTION,
-                            model="YOUR_VISION_MODEL").strip()
+                            model=_vision_model()).strip()
             vv = _parse_duck_ans(ans)
             if vv >= 0:
                 votes.append(vv)

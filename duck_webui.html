@@ -470,6 +470,19 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     </div>
 
     <div class="sec">
+      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用环境变量/内置默认</span></div>
+      <div class="bd">
+        <div class="frow">
+          <div class="field" style="flex:2;min-width:240px"><label>Base URL <b>cfgVisionBase</b></label><input type="text" id="cfgVisionBase" class="input-m" style="width:100%" placeholder="http://x.x.x.x:3000/v1"></div>
+          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="YOUR_VISION_MODEL"></div>
+        </div>
+        <div class="frow" style="margin-top:12px">
+          <div class="field" style="flex:2;min-width:240px"><label>API Key <b>cfgVisionKey</b></label><input type="password" id="cfgVisionKey" class="input-m" style="width:100%" placeholder="由配置回填"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec">
       <div class="hd"><span class="idx">C-03</span><h2>自动供给</h2><span class="tip">未用水位低于下限时自动产号</span></div>
       <div class="bd">
         <div class="frow">
@@ -570,6 +583,10 @@ async function loadCfg(){
   $('#cfgEnableOutlook').checked = enabled.outlook !== false;
   $('#cfgEnableTempmail').checked = enabled.tempmail !== false;
   $('#cfgEnableFmail').checked = enabled.fmail !== false;
+  const v = (CFG.vision || {});
+  $('#cfgVisionBase').value = v.base || '';
+  $('#cfgVisionModel').value = v.model || '';
+  $('#cfgVisionKey').value = v.api_key || '';
   $('#cfgBadge').textContent = CFG.cf_domain;
   syncCfgMailSourceOptions();
   fillRegSource();
@@ -610,7 +627,9 @@ async function saveCfg(){
     cf_api_url:$('#cfgApi').value.trim(), cf_admin_token:$('#cfgToken').value.trim(),
     cf_domain:$('#cfgDomain').value.trim(), cf_proxy:$('#cfgCfProxy').value.trim(),
     tempmail_proxy_base:$('#cfgTmBase').value.trim() || 'http://127.0.0.1:1094',
-    tempmail_socks5:$('#cfgTmSocks').value.trim() || 'socks5h://127.0.0.1:1084' }});
+    tempmail_socks5:$('#cfgTmSocks').value.trim() || 'socks5h://127.0.0.1:1084',
+    vision:{base:$('#cfgVisionBase').value.trim(), model:$('#cfgVisionModel').value.trim(),
+      api_key:$('#cfgVisionKey').value.trim()} }});
   if (d.ok) { CFG = d.config; syncCfgMailSourceOptions(); fillRegSource(); toast('已保存'); } else toast('保存失败');
 }
 async function loadSupply(){

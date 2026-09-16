@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "prod_interval": 1,        # 产号间隔（小时）
     "prod_count": 30,          # 每次产号数量
     "prod_next_at": 0,         # 下次产号时间戳
+    "vision": {"base": "", "model": "", "api_key": ""},  # 视觉识别网关（留空=使用环境变量/默认）
 }
 
 
