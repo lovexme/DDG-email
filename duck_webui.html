@@ -440,14 +440,15 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
       <div class="hd"><span class="idx">C-01</span><h2>邮箱方案</h2></div>
       <div class="bd">
         <div class="frow" style="gap:16px">
-          <label class="sw"><input type="checkbox" id="cfgEnableCf" checked><i></i>CF Worker</label>
-          <label class="sw"><input type="checkbox" id="cfgEnableOutlook" checked><i></i>Outlook 号池</label>
-          <label class="sw"><input type="checkbox" id="cfgEnableTempmail"><i></i>Temp-Mail</label>
-          <label class="sw"><input type="checkbox" id="cfgEnableFmail"><i></i>fmail 临时邮箱</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableCf" onchange="saveCfg()" checked><i></i>CF Worker</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableOutlook" onchange="saveCfg()" checked><i></i>Outlook 号池</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableTempmail" onchange="saveCfg()"><i></i>Temp-Mail</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableFmail" onchange="saveCfg()"><i></i>fmail 临时邮箱</label>
         </div>
         <div class="frow" style="margin-top:12px">
           <div class="field"><label>默认邮箱源</label>
             <select id="cfgMailSource" class="input-m"><option>CF Worker</option><option>Outlook 号池</option><option disabled>Temp-Mail（未启用）</option><option disabled>fmail 临时邮箱（未启用）</option></select></div>
+          <div style="display:flex;align-items:flex-end"><button class="btn pri" onclick="saveCfg()">保存配置</button></div>
         </div>
       </div>
     </div>
