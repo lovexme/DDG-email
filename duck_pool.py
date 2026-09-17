@@ -556,13 +556,15 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
     用事务 + WHERE used_for IS NULL 条件更新保证不超卖。
     返回 [(address, username), ...]，数量可能少于 count（库存不足）。
     """
+    # 2026-09-17 v4 修复：bad 计算必须在 BEGIN IMMEDIATE 之前！
+    # _bad_binds_from_gpt() 内部会用独立连接写 bind_mailboxes（持久禁用），
+    # 若在 BEGIN IMMEDIATE（已拿 DB 写锁）之后调用，独立连接写同一 DB 会
+    # database is locked（glm 副本实测：5.5s 后 bad_binds 处理失败）。
+    # 先算好排除名单（顺带完成禁用写入），再开事务提号。
+    bad = _bad_binds_from_gpt()
     conn = _db()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        # 2026-09-17：提号排除「坏绑定」而非「全部 +tag」。
-        # _bad_binds_from_gpt() 返回：24h 内 OTP timeout>=3 次的临时坏名单
-        # + 累计>=5 且 24h 内仍在失败的持久禁用名单（bind_mailboxes.health_status='disabled'）。
-        bad = _bad_binds_from_gpt()
         sql = (
             "SELECT a.address, a.username FROM addresses a "
             "JOIN accounts ac ON ac.username = a.username "
