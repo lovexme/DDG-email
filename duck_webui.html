@@ -892,7 +892,7 @@ async function loadBindMailboxes(){
   const label = {cf:'CF 自建域', outlook:'Outlook', tempmail:'Temp-Mail', fmail:'fmail'};
   $('#bindInfo').textContent = `共 ${d.total} 个绑定主邮箱 · Temp-Mail 保存收信 Token · fmail 按地址持续收信`;
   $('#bindBody').innerHTML = (d.items||[]).map(x => {
-    const health = x.health_status === 'ok' ? '<span class="tag ok">正常</span>' : x.health_status === 'failed' ? '<span class="tag err">失效</span>' : x.health_status === 'unknown' ? '<span class="tag warn">待补凭据</span>' : '<span class="muted">未测</span>';
+    const health = x.health_status === 'ok' ? '<span class="tag ok">正常</span>' : x.health_status === 'disabled' ? `<span class="tag err" title="${esc(x.health_reason||'自动禁用')}">已禁用</span>` : x.health_status === 'failed' ? '<span class="tag err">失效</span>' : x.health_status === 'unknown' ? '<span class="tag warn">待补凭据</span>' : '<span class="muted">未测</span>';
     return `<tr><td class="mono">${esc(x.email)}</td><td>${esc(label[x.source]||x.source)}</td><td>${x.mothers}</td><td>${health}</td><td class="muted">${esc(x.health_reason||'')}</td></tr>`;
   }).join('') || '<tr><td colspan="5" class="muted">暂无绑定主邮箱</td></tr>';
 }

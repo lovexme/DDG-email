@@ -439,6 +439,117 @@ def db_add_address(address: str, username: str, used_for: str = "") -> bool:
     return cur.rowcount > 0
 
 
+# 绑定邮箱禁用阈值：累计 OTP 超时次数（5 次未收到码就禁用）
+DISABLE_BIND_THRESHOLD = 5
+# 协作面板（GPT Outlook Register）的 webui.db 路径，用于跨进程读取注册失败记录。
+# 部署时通过环境变量 DDG_GPT_WEBUI_DB 指向真实库；未配置则跳过跨进程禁用。
+GPT_WEBUI_DB = os.getenv("DDG_GPT_WEBUI_DB", "/path/to/gpt-outlook-register/webui/webui.db")
+
+
+def _bad_binds_from_gpt() -> set:
+    """跨进程坏绑定名单：返回本次提号应排除的绑定邮箱集合。
+
+    两层机制（2026-09-17 v3）：
+    1) 持久禁用：全历史累计 OTP timeout >= DISABLE_BIND_THRESHOLD(5) 次、
+       且最近一次失败在 24h 内的绑定邮箱（持续失败才禁用，enable 后自动恢复），
+       写 bind_mailboxes.health_status='disabled'（幂等，只写一次）。
+       写入用**独立连接**——不能复用 _db()，否则 commit 会提交外层提号事务
+       （db_extract_addresses 已 BEGIN IMMEDIATE，同线程 _db() 只有一条连接）。
+    2) 临时保护：24h 内 OTP timeout >= 3 次的绑定邮箱（进程内保护），到期自动恢复评估。
+
+    提取 bind 用 Python 正则（绑定邮箱格式），不在 SQL 里 substr——
+    instr=0 时 substr 从第 5 字符截取会产生伪邮箱，且必须过滤 error 无 bind= 的行。
+    """
+    import sqlite3 as _sq
+    import re as _re
+    bad: set = set()
+    p = GPT_WEBUI_DB
+    if not os.path.exists(p):
+        return bad
+    try:
+        c = _sq.connect(f"file:{p}?mode=ro", uri=True)
+        rows = c.execute(
+            "SELECT error, started_at FROM runs "
+            "WHERE status='failed' AND error LIKE '%OTP timeout%' "
+            "AND error LIKE '%bind=%'").fetchall()
+        c.close()
+        now = time.time()
+        tally: dict = {}   # bind -> [count, max_started_at]
+        for (err, ts) in rows:
+            m = _re.search(r"bind=([\w.+-]+@[\w.-]+)", err or "")
+            if not m:
+                continue
+            b = m.group(1).lower()
+            cur = tally.get(b, [0, 0.0])
+            cur[0] += 1
+            if ts and ts > cur[1]:
+                cur[1] = ts
+            tally[b] = cur
+        # 临时保护：24h 内 >=3 次
+        for b, (cnt, last_ts) in tally.items():
+            if cnt >= 3 and last_ts > now - 86400:
+                bad.add(b)
+        # 持久禁用：累计 >=5 且最近失败在 24h 内（写独立连接，幂等）
+        disable_list = [
+            (b, c_) for (b, (c_, last_ts)) in tally.items()
+            if c_ >= DISABLE_BIND_THRESHOLD and last_ts > now - 86400
+        ]
+        if disable_list:
+            dconn = _sq.connect(DB_PATH, timeout=30)
+            try:
+                dconn.execute("PRAGMA busy_timeout=5000")
+                disabled_cnt = 0
+                for b, c_ in disable_list:
+                    cur = dconn.execute(
+                        "UPDATE bind_mailboxes SET health_status='disabled', "
+                        "health_checked_at=?, health_reason=? "
+                        "WHERE email=? AND (health_status IS NULL OR health_status='' "
+                        "OR health_status!='disabled')",
+                        (now, f"OTP timeout x{c_} auto-disable", b))
+                    disabled_cnt += cur.rowcount
+                    bad.add(b)   # 本轮也排除，避免刚禁用下一次又被提出
+                dconn.commit()
+                if disabled_cnt:
+                    try:
+                        logger.warning(f"[extract] 自动禁用 {disabled_cnt} 个坏绑定邮箱（OTP timeout>={DISABLE_BIND_THRESHOLD} 次且 24h 内仍在失败）")
+                    except Exception:
+                        pass
+            finally:
+                dconn.close()
+    except Exception as e:
+        try:
+            logger.warning(f"[extract] bad_binds 处理失败: {e}")
+        except Exception:
+            pass
+    return bad
+
+
+def list_disabled_binds() -> list[tuple[str, str, str]]:
+    """列出已持久禁用的绑定邮箱：(email, health_reason, health_checked_at 可读)。"""
+    conn = _db()
+    rows = conn.execute(
+        "SELECT email, COALESCE(health_reason,''), datetime(health_checked_at,'unixepoch','localtime') "
+        "FROM bind_mailboxes WHERE health_status='disabled' ORDER BY health_checked_at DESC").fetchall()
+    conn.close()
+    return list(rows)
+
+
+def enable_bind_mailbox(email: str) -> int:
+    """手动解除禁用（用于误杀后恢复）。返回受影响行数。
+
+    恢复语义（v3）：清空 health_status 后，仅当该绑定「又累计 >=5 次失败且
+    最近一次失败在 24h 内」才会被再次自动禁用；如果号已恢复（24h 无新失败）
+    不会被重禁。不需要清 runs 计数。
+    """
+    conn = _db()
+    cur = conn.execute(
+        "UPDATE bind_mailboxes SET health_status='', health_reason='', health_checked_at=NULL "
+        "WHERE email=?", (email,))
+    conn.commit()
+    conn.close()
+    return cur.rowcount
+
+
 def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list[tuple[str, str]]:
     """原子提取 count 个未用地址并标记为已使用。
 
@@ -448,10 +559,23 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
     conn = _db()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        rows = conn.execute(
-            "SELECT address, username FROM addresses "
-            "WHERE used_for IS NULL OR used_for='' "
-            "ORDER BY created_at ASC LIMIT ?", (count,)).fetchall()
+        # 2026-09-17：提号排除「坏绑定」而非「全部 +tag」。
+        # _bad_binds_from_gpt() 返回：24h 内 OTP timeout>=3 次的临时坏名单
+        # + 累计>=5 且 24h 内仍在失败的持久禁用名单（bind_mailboxes.health_status='disabled'）。
+        bad = _bad_binds_from_gpt()
+        sql = (
+            "SELECT a.address, a.username FROM addresses a "
+            "JOIN accounts ac ON ac.username = a.username "
+            "WHERE (a.used_for IS NULL OR a.used_for='') "
+        )
+        params: list = []
+        if bad:
+            ph = ",".join("?" * len(bad))
+            sql += f"AND ac.email NOT IN ({ph}) "
+            params = sorted(bad)
+        sql += "ORDER BY a.created_at ASC LIMIT ?"
+        params.append(count)
+        rows = conn.execute(sql, params).fetchall()
         if not rows:
             conn.rollback()
             return []
