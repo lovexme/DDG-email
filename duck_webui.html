@@ -1007,7 +1007,22 @@ async function doExtract(){
 function copyExtractLink(){
   const n = +$('#extCount').value;
   const link = `${location.origin}/api/extract?count=${n}&token=${encodeURIComponent(CFG.extract_token||'')}`;
-  navigator.clipboard.writeText(link).then(() => toast('提取链接已复制:\n' + link));
+  function fallback(){
+    // clipboard API 不可用/被拒时降级：textarea + execCommand，附带选中反馈
+    const ta = document.createElement('textarea');
+    ta.value = link; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch(e) { ok = false; }
+    document.body.removeChild(ta);
+    if (ok) toast('提取链接已复制:\n' + link);
+    else toast('复制失败，请手动复制:\n' + link);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(link).then(()=>toast('提取链接已复制:\n'+link)).catch(fallback);
+  } else {
+    fallback();
+  }
 }
 async function genAddresses(){
   const d = await post('/api/addresses/generate', { count:+$('#genCount').value });
