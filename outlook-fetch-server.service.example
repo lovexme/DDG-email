@@ -1,0 +1,16 @@
+[Unit]
+Description=Unified Outlook Fetch Server (outlook_fetch_server)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/DDG-email
+# 指向 duck_pool.db 所在路径（按实际部署修改）
+Environment=DUCK_POOL_DB=/path/to/duck_pool/duck_pool.db
+ExecStart=/usr/bin/python3 /opt/DDG-email/outlook_fetch_server.py 2553
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

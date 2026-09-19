@@ -562,6 +562,33 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
     # database is locked（glm 副本实测：5.5s 后 bad_binds 处理失败）。
     # 先算好排除名单（顺带完成禁用写入），再开事务提号。
     bad = _bad_binds_from_gpt()
+    # 2026-09-19 补充：_bad_binds_from_gpt 只按 24h 内失败统计，
+    # 已持久禁用(health_status='disabled')的绑定若无新失败记录会被漏掉再提出；
+    # 且坏 cid(无 Graph mail 权限)的 outlook base 提了必 OTP 超时。一并排除。
+    try:
+        dconn = sqlite3.connect(DB_PATH, timeout=10)
+        for (em,) in dconn.execute(
+                "SELECT email FROM bind_mailboxes WHERE health_status='disabled'").fetchall():
+            if em:
+                bad.add(em.lower())
+        bad_bases = [r[0].lower() for r in dconn.execute(
+            "SELECT email FROM outlook_accounts WHERE client_id LIKE 'dbc8e03a%'").fetchall()]
+        if bad_bases:
+            base_set = set(bad_bases)
+            for (em,) in dconn.execute("SELECT email FROM accounts").fetchall():
+                eml = (em or "").lower()
+                if "@" not in eml:
+                    continue
+                local, dom = eml.split("@", 1)
+                base = f"{local.split('+')[0]}@{dom}"
+                if base in base_set:
+                    bad.add(eml)
+        dconn.close()
+    except Exception as _e:
+        try:
+            logger.warning(f"[extract] 持久禁用/坏cid 排除处理失败: {_e}")
+        except Exception:
+            pass
     conn = _db()
     conn.execute("BEGIN IMMEDIATE")
     try:
