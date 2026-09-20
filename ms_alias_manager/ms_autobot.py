@@ -115,30 +115,31 @@ def _enter_code(page, code: str) -> None:
     time.sleep(10)
 
 
-def _launch(proxy: str = "", email: str = ""):
-    """按账号分配稳定指纹（UA/视口/locale/时区），避免全部账号同一指纹触发风控。"""
+def _launch(proxy: str = "", email: str = "", exit_country: str = ""):
+    """按账号分配真实基线指纹（UA/视口/locale/时区按代理国家联动）+ Xvfb 有头模式。
+
+    有头模式（DISPLAY=:99）消除 headless 的 HeadlessChrome 标记——UA 与真实浏览器一致。
+    指纹用真实 Chromium 基线（vendor=Google Inc.、不伪造版本），只多样化视口/locale/时区。
+    """
     import fingerprint_pool
-    fp = fingerprint_pool.pick_fingerprint(email) if email else {"ua": UA, "viewport": {"width": 1366, "height": 900}, "locale": "en-US", "timezone": ""}
+    fp = fingerprint_pool.pick_fingerprint(email, exit_country) if email else None
     p = sync_playwright().start()
-    browser = p.chromium.launch(headless=True, executable_path=CHROMIUM, args=[
+    browser = p.chromium.launch(headless=False, executable_path=CHROMIUM, args=[
         "--no-sandbox", "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
     ])
-    ctx_kwargs = dict(
-        proxy={"server": proxy or PROXIES[0]},
-        user_agent=fp["ua"],
-        viewport=fp["viewport"],
-        locale=fp["locale"],
-    )
-    if fp.get("timezone"):
-        ctx_kwargs["timezone_id"] = fp["timezone"]
+    ctx_kwargs = dict(proxy={"server": proxy or PROXIES[0]})
+    if fp:
+        ctx_kwargs.update(fingerprint_pool.context_kwargs(fp))
+    else:
+        ctx_kwargs.update({"user_agent": UA, "viewport": {"width": 1366, "height": 900}, "locale": "en-US"})
     ctx = browser.new_context(**ctx_kwargs)
-    # 注入 navigator 硬件画像一致性（UA 与 platform/vendor/concurrency 统一，防风控识别）
-    try:
-        import fingerprint_pool
-        ctx.add_init_script(fingerprint_pool.make_init_script(fp))
-    except Exception:
-        pass
+    # 注入 navigator 硬件一致性（最小注入：统一真实基线）
+    if fp:
+        try:
+            ctx.add_init_script(fingerprint_pool.make_init_script(fp))
+        except Exception:
+            pass
     return p, browser, ctx
 
 
@@ -171,7 +172,16 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             try:
                 page.fill("input[type=password], input[name=passwd]", password, timeout=8000)
                 page.click("input[type=submit], button[type=submit]")
-                time.sleep(6)
+                # 轮询等待页面稳定（有头模式加载慢，固定 sleep 易停在 Almost there 过渡页）
+                for _wp in range(10):
+                    time.sleep(1)
+                    try:
+                        _b = page.inner_text("body")
+                        _u = page.url
+                    except Exception:
+                        _b, _u = "", ""
+                    if "Stay signed in" in _b or "names/manage" in _u or "AddAssocId" in _u or "Almost there" in _b:
+                        break
                 continue
             except Exception:
                 pass

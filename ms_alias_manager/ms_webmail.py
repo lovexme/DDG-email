@@ -233,18 +233,16 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
         p = browser = ctx = None
         try:
             p, browser, ctx = (sync_playwright().start(), None, None)
-            browser = p.chromium.launch(headless=True, executable_path=CHROMIUM, args=[
+            browser = p.chromium.launch(headless=False, executable_path=CHROMIUM, args=[
                 "--no-sandbox", "--disable-dev-shm-usage",
                 "--disable-blink-features=AutomationControlled"])
-            # 按账号分配稳定指纹（UA/视口/locale/时区），避免同一指纹被风控
+            # 按账号分配真实基线指纹（有头模式消除 HeadlessChrome 标记，UA 与真实浏览器一致）
             import fingerprint_pool
             fp = fingerprint_pool.pick_fingerprint(email)
-            ctx_kwargs = dict(proxy={"server": proxy}, user_agent=fp["ua"],
-                              viewport=fp["viewport"], locale=fp["locale"])
-            if fp.get("timezone"):
-                ctx_kwargs["timezone_id"] = fp["timezone"]
+            ctx_kwargs = dict(proxy={"server": proxy})
+            ctx_kwargs.update(fingerprint_pool.context_kwargs(fp))
             ctx = browser.new_context(**ctx_kwargs)
-            # 注入 navigator 硬件画像一致性（防 UA/navigator 不一致被风控）
+            # 注入 navigator 硬件一致性（最小注入）
             try:
                 ctx.add_init_script(fingerprint_pool.make_init_script(fp))
             except Exception:
