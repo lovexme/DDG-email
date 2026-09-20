@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""微软账号别名自动创建核心模块。
+
+封装已验证的完整流程（2026-09-19 实测打通）：
+  登录(邮箱+密码) → [Verify your email 安全验证: 填恢复邮箱 → Send code → 读验证码 → 填码]
+  → Stay signed in → names/manage → Add email → AddAssocId 创建新 outlook 别名
+
+恢复邮箱统一配置在 config.py 的 RECOVERY_EMAIL，
+验证码通过 Graph API 自动读取（调 duck_pool 刷新 token + 查收件箱）。
+
+用法:
+    from ms_autobot import create_alias
+    ok, alias, msg = create_alias("xxx@outlook.com", "pwd", "basexxx")
+"""
+import json
+import random
+import os
+import re
+import string
+import subprocess
+import sys
+import time
+
+from playwright.sync_api import sync_playwright
+
+from config import RECOVERY_EMAIL  # 恢复邮箱单一配置源
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flock_utils  # 跨进程文件锁（恢复邮箱取码串行）
+
+# ── 配置 ──
+PROXIES = ["socks5://127.0.0.1:1083", "socks5://127.0.0.1:1082"]  # 先 1083(上次手动成功), 再 1082
+DEBUG = True
+
+def dbg(*args):
+    if DEBUG:
+        print("[dbg]", *args, flush=True)
+
+
+CHROMIUM = "/usr/bin/chromium"
+# 恢复邮箱统一从 config.py 导入（原硬编码已删除，见 config.py 注释）
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
+# duck_pool 路径（用于读恢复邮箱验证码）
+DUCK_POOL_DIR = "/root/duck_pool"
+READ_CODE_SCRIPT = "/root/ms_alias_manager/read_ms_code.py"  # 独立读码脚本
+
+
+def gen_alias_prefix(base: str) -> str:
+    """根据基底生成新别名前缀（长度<=20 且未被占用概率高）。"""
+    local = base.split("@")[0]
+    if len(local) > 12:
+        local = local[:12]
+    suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+    return f"{local}{suffix}"
+
+
+def _read_code(previous_code: str = "", since: str = "") -> str:
+    """调用独立读码脚本拿最新验证码（跳过与上一次相同的旧码 + 基线时间之后）。"""
+    try:
+        out = subprocess.run(
+            ["python3", READ_CODE_SCRIPT, since],
+            capture_output=True, text=True, timeout=60, cwd=DUCK_POOL_DIR,
+        )
+        m = re.search(r"codes: \[\s*'?(\d+)'?", out.stdout)
+        if m:
+            code = m.group(1)
+            used = _load_used_codes()
+            if code != previous_code and code not in used:
+                return code
+    except Exception:
+        pass
+    return ""
+
+
+USED_CODES_FILE = "/tmp/ms_used_codes.txt"
+
+
+def _get_inbox_latest_ts() -> str:
+    """查恢复邮箱收件箱最新邮件时间（ISO），作为发码前基线。"""
+    try:
+        out = subprocess.run(
+            ["python3", "/root/ms_alias_manager/inbox_latest_ts.py"],
+            capture_output=True, text=True, timeout=45, cwd=DUCK_POOL_DIR,
+        )
+        ts = out.stdout.strip()
+        return ts if "T" in ts else ""
+    except Exception:
+        return ""
+
+
+def _load_used_codes() -> set:
+    try:
+        with open(USED_CODES_FILE) as f:
+            return {l.strip() for l in f if l.strip()}
+    except Exception:
+        return set()
+
+
+def _mark_code_used(code: str) -> None:
+    try:
+        with open(USED_CODES_FILE, "a") as f:
+            f.write(code + "\n")
+    except Exception:
+        pass
+
+
+def _enter_code(page, code: str) -> None:
+    """6 位分离验证码输入框 codeEntry-0..5。"""
+    for i, ch in enumerate(code[:6]):
+        page.fill(f"#codeEntry-{i}", ch)
+        time.sleep(0.25)
+    _mark_code_used(code)
+    time.sleep(10)
+
+
+def _launch(proxy: str = ""):
+    p = sync_playwright().start()
+    browser = p.chromium.launch(headless=True, executable_path=CHROMIUM, args=[
+        "--no-sandbox", "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
+    ])
+    ctx = browser.new_context(proxy={"server": proxy or PROXIES[0]}, user_agent=UA,
+                              viewport={"width": 1366, "height": 900}, locale="en-US")
+    return p, browser, ctx
+
+
+def _handle_login_and_security(page, email: str, password: str) -> bool:
+    """处理登录 + Verify your email / Stay signed in 等安全步骤。返回是否已进入 names/manage。"""
+    last_code = ""
+    for step in range(12):
+        try:
+            body = page.inner_text("body")
+        except Exception:
+            return False
+        url = page.url
+        dbg(f"login-step{step} url={url[:60]} body={body[:80]!r}")
+        # 成功: names/manage 或 aliases 页
+        if "names/manage" in url or "account.live.com/names" in url:
+            dbg(">>> 到 names/manage")
+            return True
+        if "AddAssocId" in url or "Add a username" in body:
+            return True
+        # 登录页
+        if "Email or phone number" in body or "Sign in" in body:
+            try:
+                page.fill("input[type=email], input[name=loginfmt]", email, timeout=8000)
+                page.click("input[type=submit], button[type=submit]")
+                time.sleep(5)
+                continue
+            except Exception:
+                pass
+        if "Enter your password" in body or "passwd" in page.content():
+            try:
+                page.fill("input[type=password], input[name=passwd]", password, timeout=8000)
+                page.click("input[type=submit], button[type=submit]")
+                time.sleep(6)
+                continue
+            except Exception:
+                pass
+        if "Stay signed in" in body:
+            try:
+                b = page.locator('input[type=submit][value="Yes"], button:has-text("Yes")').first
+                if b.count():
+                    b.click()
+                    time.sleep(5)
+                continue
+            except Exception:
+                pass
+        # Verify your email: 优先点 Use your password 绕过验证码（恢复邮箱可能被风控收不到码）
+        if "Verify your email" in body:
+            try:
+                l = page.locator('text="Use your password"').first
+                if l.count():
+                    l.click()
+                    dbg("点击 Use your password（绕过恢复邮箱验证码）")
+                    time.sleep(5)
+                    continue
+            except Exception:
+                pass
+            # 兜底：填恢复邮箱 → Send code（仅当 Use your password 不可用时）
+            # 恢复邮箱取码必须跨进程串行（多平台同时发码→串码→风控）
+            _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not _lk:
+                dbg("恢复邮箱锁超时，跳过本轮")
+                continue
+            try:
+                try:
+                    page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
+                    since = _get_inbox_latest_ts()   # 发码前基线
+                    dbg(f"since={since}")
+                    page.locator('button[type=submit]:has-text("Send code")').first.click()
+                    time.sleep(12)
+                except Exception:
+                    since = ""
+                code = ""
+                for _ in range(14):
+                    code = _read_code(last_code, since)
+                    if code:
+                        last_code = code
+                        break
+                    time.sleep(8)
+                if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+            finally:
+                flock_utils.release_flock(_lk)
+            continue
+        # Enter your code
+        if "Enter your code" in body:
+            _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not _lk:
+                dbg("恢复邮箱锁超时，跳过本轮")
+                continue
+            try:
+                code = ""
+                since = _get_inbox_latest_ts()
+                for _ in range(6):
+                    code = _read_code(last_code, since)
+                    if code:
+                        last_code = code
+                        break
+                    time.sleep(8)
+                if not code:
+                    try:
+                        b = page.locator('button:has-text("Resend code"), a:has-text("Resend code")').first
+                        if b.count():
+                            b.click()
+                            dbg("点击 Resend code")
+                            time.sleep(6)
+                            since = _get_inbox_latest_ts()
+                    except Exception:
+                        pass
+                    for _ in range(10):
+                        code = _read_code(last_code, since)
+                        if code:
+                            last_code = code
+                            break
+                        time.sleep(8)
+                if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+            finally:
+                flock_utils.release_flock(_lk)
+            continue
+        # 微软条款更新页（新账号第一次登录必现）: 点 Next
+        if "updating our terms" in body or "Services Agreement" in body or "tou/accrue" in url:
+            try:
+                b = page.locator('button[type=submit]:has-text("Next"), button:has-text("Next"), input[value="Next"]').first
+                if b.count():
+                    b.click()
+                    dbg("点击 Next（条款页）")
+                    time.sleep(4)
+                    continue
+            except Exception:
+                pass
+        # Almost there（密码后偶发的瞬时转场页）: 不要点按钮！等待自动跳转 Stay signed in
+        # 实测：密码提交后不操作直接到 Stay signed in；点 Send a code 反而打断自动跳转卡死
+        if "Almost there" in body:
+            dbg("Almost there: 等待自动跳转（不点按钮）")
+            jumped = False
+            for _ in range(10):
+                time.sleep(2)
+                try:
+                    b2 = page.inner_text("body")
+                except Exception:
+                    b2 = ""
+                if "Stay signed in" in b2 or "names/manage" in page.url or "AddAssocId" in page.url:
+                    jumped = True
+                    dbg("自动跳转成功")
+                    break
+                if "Almost there" not in b2:
+                    jumped = True
+                    break
+            if jumped:
+                continue
+            # 等待超时仍停留 → 兜底：点击发码到恢复邮箱（新恢复邮箱能收到）
+            # 恢复邮箱取码必须跨进程串行（多平台同时发码→串码→风控）
+            dbg("Almost there 超时，兜底发码到恢复邮箱")
+            _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not _lk:
+                dbg("恢复邮箱锁超时，跳过本轮")
+                continue
+            try:
+                try:
+                    b = page.locator('button:has-text("Send a code"), button[type=submit]').first
+                    if b.count():
+                        b.click()
+                        time.sleep(10)
+                except Exception:
+                    pass
+                since = _get_inbox_latest_ts()
+                code = ""
+                for _ in range(10):
+                    code = _read_code(last_code, since)
+                    if code:
+                        last_code = code
+                        break
+                    time.sleep(8)
+                if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+            finally:
+                flock_utils.release_flock(_lk)
+            continue
+        # protect your account 安全页（基线在发码前取！）
+        if "protect your account" in body:
+            _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not _lk:
+                dbg("恢复邮箱锁超时，跳过本轮")
+                continue
+            try:
+                try:
+                    page.locator('button[type=submit]:has-text("Add email")').first.click()
+                    time.sleep(6)
+                    inp = page.locator("input:visible:not([type=submit]):not([type=hidden])").first
+                    inp.fill(RECOVERY_EMAIL, timeout=10000)
+                    since = _get_inbox_latest_ts()   # 发码前基线
+                    page.locator('button:has-text("Next")').first.click()
+                    time.sleep(12)
+                except Exception:
+                    since = ""
+                code = ""
+                for _ in range(14):
+                    code = _read_code(last_code, since)
+                    if code:
+                        last_code = code
+                        break
+                    time.sleep(8)
+                if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+            finally:
+                flock_utils.release_flock(_lk)
+            continue
+        time.sleep(4)
+    return False
+
+
+def _create_alias_on_page(page, prefix: str) -> tuple[bool, str]:
+    """在 Add a username 页面创建别名。返回 (成功, 完整别名或错误)。"""
+    for attempt in range(6):
+        try:
+            body = page.inner_text("body")
+        except Exception:
+            return False, "页面异常"
+        url = page.url
+        dbg(f"alias-attempt{attempt} url={url[:60]} body={body[:80]!r}")
+        url_l = page.url.lower()
+        # 成功判定：回到 names Manage 页（URL 可能带 %2F 编码 + noteid 参数）
+        if ("names" in url_l and "manage" in url_l.replace("%2f", "/")) or "noteid=" in url_l:
+            if f"{prefix}@outlook.com" in body:
+                return True, f"{prefix}@outlook.com"
+            # noteid=Note_Associat 表示别名操作完成
+            if "associat" in url_l or "alias" in url_l:
+                return True, f"{prefix}@outlook.com"
+        if "names/manage" in page.url and "Account username" in body:
+            if f"{prefix}@outlook.com" in body:
+                return True, f"{prefix}@outlook.com"
+            # 尝试再点 Add email 创建更多
+            try:
+                dbg("点 Add email")
+                page.locator('button:has-text("Add email"), a:has-text("Add email")').first.click()
+                time.sleep(8)
+                continue
+            except Exception:
+                return False, "已在 manage 页但未找到新别名"
+        if "AddAssocId" in page.url or "Add a username" in body:
+            # 选"创建新邮箱" radio
+            try:
+                page.check("#idLiveOption", timeout=8000)
+                dbg("radio checked")
+            except Exception as e:
+                dbg(f"radio err {e}")
+            time.sleep(2)
+            # 填前缀输入框（AddAssocId 表单里可见 text 输入）
+            filled = False
+            try:
+                inp = page.locator('input[type=text]:not([type=hidden]):visible').first
+                inp.fill(prefix, timeout=10000)
+                filled = True
+                dbg(f"prefix filled: {prefix}")
+            except Exception as e:
+                dbg(f"prefix err {e}")
+            if not filled:
+                return False, "找不到前缀输入框"
+            time.sleep(1)
+            try:
+                page.locator('button[type=submit], input[type=submit]').first.click()
+                dbg("submit clicked")
+                time.sleep(12)
+                continue
+            except Exception as e:
+                dbg(f"submit err {e}")
+                return False, f"提交失败: {str(e)[:80]}"
+        # 中途又被安全验证拦截（创建别名也可能触发）
+        if "Enter your code" in body or "Verify your email" in body:
+            dbg("中途安全验证")
+            code = ""
+            for _ in range(14):
+                code = _read_code()
+                if code:
+                    dbg(f"mid code {code}")
+                    break
+                time.sleep(8)
+            if code:
+                try:
+                    _enter_code(page, code)
+                except Exception:
+                    pass
+            continue
+        time.sleep(4)
+    return False, "重试耗尽"
+
+
+def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420) -> tuple[bool, str, str]:
+    """为一个微软账号创建 1 个别名。自动切换代理直到连通。
+
+    Returns: (ok, alias_or_err, detail)
+    """
+    prefix = prefix or gen_alias_prefix(email)
+    last_err = ""
+    for proxy in PROXIES:
+        p = browser = ctx = None
+        try:
+            p, browser, ctx = _launch(proxy)
+            page = ctx.new_page()
+            page.goto("https://account.live.com/names/manage", timeout=60000)
+            time.sleep(5)
+
+            if not _handle_login_and_security(page, email, password):
+                if not _handle_login_and_security(page, email, password):
+                    try:
+                        body = page.inner_text("body")[:120]
+                    except Exception:
+                        body = ""
+                    raise RuntimeError(f"登录/安全验证未完成({proxy}): {body}")
+
+            ok, result = _create_alias_on_page(page, prefix)
+            return ok, result, result
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {str(e)[:150]}"
+        finally:
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
+            try:
+                if p:
+                    p.stop()
+            except Exception:
+                pass
+    return False, "", last_err or "所有代理均失败"
+
+
+if __name__ == "__main__":
+    # 测试: python3 ms_autobot.py "邮箱" "密码"
+    email = sys.argv[1] if len(sys.argv) > 1 else "shhxdo6759@outlook.com"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
+    ok, alias, msg = create_alias(email, pwd)
+    print(f"RESULT ok={ok} alias={alias}")
+    print(f"DETAIL {msg}")

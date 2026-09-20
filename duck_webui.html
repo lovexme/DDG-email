@@ -224,7 +224,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="tstat"><b id="stAddr">-</b><span>地址总数</span></div>
     <div class="tstat"><b id="stFree" style="color:var(--acc)">-</b><span>未用</span></div>
   </div>
-  <div class="dom"><i></i>当前域名 <b>YOUR_CF_DOMAIN</b><em>5s 轮询</em></div>
+  <div class="dom"><i></i>当前域名 <b>rs-hub.com</b><em>5s 轮询</em></div>
 </header>
 <div class="shell">
 <aside class="side" ondblclick="closeSidebar()">
@@ -236,7 +236,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <li><button class="tab" data-p="tasks"><span class="no">04</span>任务</button></li>
     <li><button class="tab" data-p="config"><span class="no">05</span>配置</button></li>
   </ul>
-  <div class="foot">DUCK MAIL POOL<br>出口 1099 · 住宅链<br>绑定域 YOUR_CF_DOMAIN</div>
+  <div class="foot">DUCK MAIL POOL<br>出口 1099 · 住宅链<br>绑定域 rs-hub.com</div>
 </aside>
 <main class="main">
 <!-- ===== 页 1：子号邮箱池 ===== -->
@@ -298,7 +298,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="hd"><span class="idx">F-05</span><h2>反向别名生成</h2><span class="tip">duck 私有地址 → 转发收件人</span></div>
     <div class="bd">
       <div class="frow">
-        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@YOUR_CF_DOMAIN"></div>
+        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@rs-hub.com"></div>
         <div class="field"><label>duck 用户名 <b>aliasDuckUser</b></label><input type="text" id="aliasDuckUser" class="input-m" value="duckabc12345"></div>
         <button class="btn" onclick="genAlias()">生成</button>
         <div class="muted" style="flex:1;min-width:220px;margin-top:6px" id="aliasResult"></div>
@@ -352,7 +352,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
   </div>
 
   <div class="sec">
-    <div class="hd"><span class="idx">F-07</span><h2>⚡ +tag 分裂母号</h2><span class="tip">0 = 全部未分裂 done 号 · <span class="olkSplitInfo" style="font-weight:600;color:var(--acc)">统计中…</span></span></div>
+    <div class="hd"><span class="idx">F-07</span><h2>⚡ +tag 分裂母号</h2><span class="tip">0 = 全部未分裂 done 号 · <span class="olkSplitInfo" style="font-weight:600;color:var(--acc)">今天可分裂统计中…</span></span></div>
     <div class="bd">
       <div class="frow">
         <div class="field"><label>数量 <b>olkSplitCount</b></label><input type="number" id="olkSplitCount" class="input-s" min="0" value="0"></div>
@@ -360,6 +360,21 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <button class="btn grn" onclick="olkPlusSplit()">⚡ 一键 +tag 分裂母号</button>
         <div class="note" style="flex:1;min-width:220px">0 = 全部未分裂 done 基底号（今日未裂的可再裂）；每线程独立走住宅出口 · <span class="olkSplitInfo" style="font-weight:600">统计中…</span></div>
       </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">F-08</span><h2>🔑 生成正式别名（绕过 +tag 溯源限流）</h2><span class="tip">微软账号别名 = 全新邮箱字符串，DDG 不识别同源；收信进同一收件箱 · <span class="olkAliasInfo" style="font-weight:600;color:var(--acc)">可分裂统计中…</span></span></div>
+    <div class="bd">
+      <div class="frow">
+        <div class="field"><label>数量 <b>olkAliasCount</b></label><input type="number" id="olkAliasCount" class="input-s" min="1" max="100" value="10"></div>
+        <div class="field"><label>线程 <b>olkAliasWorkers</b>（1–3）</label><input type="number" id="olkAliasWorkers" class="input-s" min="1" max="3" value="1"></div>
+        <div class="field"><label>指定基底（可选）</label><input type="text" id="olkAliasBase" class="input-s" placeholder="留空=自动选" style="min-width:220px"></div>
+        <button class="btn grn" onclick="olkAliasGen()">🔑 生成正式别名</button>
+        <button class="btn" onclick="olkAliasRefresh()">刷新列表</button>
+        <div class="note" style="flex:1;min-width:200px">自动选 done + 有真实密码 + 未满10个别名上限的基底；<b>请勿与 8897 批量同时跑</b>（共用恢复邮箱读码会串）</div>
+      </div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th>基底邮箱</th><th>别名邮箱</th><th>状态</th><th>创建时间</th></tr></thead><tbody id="olkAliasBody"><tr><td colspan="4" style="text-align:center;color:#888">加载中…</td></tr></tbody></table></div>
     </div>
   </div>
 
@@ -471,11 +486,11 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     </div>
 
     <div class="sec">
-      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用环境变量/内置默认</span></div>
+      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用代码内置默认（mmge）</span></div>
       <div class="bd">
         <div class="frow">
           <div class="field" style="flex:2;min-width:240px"><label>Base URL <b>cfgVisionBase</b></label><input type="text" id="cfgVisionBase" class="input-m" style="width:100%" placeholder="http://x.x.x.x:3000/v1"></div>
-          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="YOUR_VISION_MODEL"></div>
+          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="agnes-3.0-flash"></div>
         </div>
         <div class="frow" style="margin-top:12px">
           <div class="field" style="flex:2;min-width:240px"><label>API Key <b>cfgVisionKey</b></label><input type="password" id="cfgVisionKey" class="input-m" style="width:100%" placeholder="由配置回填"></div>
@@ -595,7 +610,7 @@ async function loadCfg(){
 // 配置页默认源下拉：禁用未启用方案对应的 option，避免「默认源名不副实」
 function syncCfgMailSourceOptions(){
   const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, tempmail:true, fmail:true};
-  const map = {cf:'CF Worker 临时邮箱 (YOUR_CF_DOMAIN)', outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
+  const map = {cf:'CF Worker 临时邮箱 (rs-hub.com)', outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
   const sel = $('#cfgMailSource');
   sel.innerHTML = Object.keys(map).map(k => `<option value="${k}" ${enabled[k] === false ? 'disabled' : ''}>${map[k]}</option>`).join('');
   if (CFG && CFG.mail_source && enabled[CFG.mail_source] !== false) sel.value = CFG.mail_source;
@@ -909,6 +924,7 @@ async function loadOlk(){
     }
   }).catch(() => document.querySelectorAll('.olkSplitInfo').forEach(el => el.textContent = '统计失败'));
   const st = d.stats || {};
+
   $('#olkInfo').textContent = `总数 ${d.total||0} · 可用 ${st.available||0} · 使用中 ${st.in_use||0} · 失败 ${st.failed||0} · 已用 ${st.done||0}`;
   $('#olkPg').textContent = `${olkState.page}/${pages}`;
   $('#olkPages').innerHTML = pageBtns(olkState.page, pages, 'olkGoTo');
@@ -990,6 +1006,41 @@ async function olkDeleteSel(){
     olkState.checked.delete(e);
   }
   toast(`已删除 ${okc}/${sel.length}`); loadOlk();
+}
+
+// ── 生成正式别名（F-08，顶层作用域供内联 onclick 调用）──
+async function olkAliasGen() {
+  const count = parseInt(document.getElementById('olkAliasCount').value || '10', 10);
+  const workers = parseInt(document.getElementById('olkAliasWorkers').value || '1', 10);
+  const base = (document.getElementById('olkAliasBase').value || '').trim();
+  if (!confirm(`确认生成 ${count} 个微软正式别名？（线程 ${workers}）\n每个账号 2-5 分钟，后台运行可停止`)) return;
+  const d = await post('/api/outlook/alias_gen', { count, workers, base_email: base });
+  if (d && d.ok) {
+    toast('✅ 别名生成任务已启动: ' + d.task_id + '\n去「任务」页查看进度');
+    setTimeout(olkAliasRefresh, 3000);
+  } else {
+    toast('❌ 启动失败: ' + JSON.stringify(d));
+  }
+}
+
+// 刷新别名列表
+async function olkAliasRefresh() {
+  const tb = document.getElementById('olkAliasBody');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">加载中…</td></tr>';
+  try {
+    const d = await j('/api/outlook/aliases?limit=100');
+    if (!d || !d.ok) { tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c33">加载失败</td></tr>'; return; }
+    const items = d.items || [];
+    if (!items.length) { tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">暂无别名，点击上方「生成正式别名」开始</td></tr>'; return; }
+    tb.innerHTML = items.map(it => {
+      const st = it.status === 'ready' ? '<span style="color:var(--grn)">可用</span>'
+                : it.status === 'used' ? '<span style="color:#c90">已用</span>' : `<span style="color:#888">${it.status}</span>`;
+      return `<tr><td>${esc(it.base_email)}</td><td style="font-family:monospace">${esc(it.alias_email)}</td><td>${st}</td><td>${esc(it.created_at || '')}</td></tr>`;
+    }).join('');
+  } catch (e) {
+    tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c33">加载失败: ' + esc(String(e)) + '</td></tr>';
+  }
 }
 
 async function doExtract(){
@@ -1098,6 +1149,20 @@ async function refreshStats(){
 }
 setInterval(() => { refreshStats(); loadSupply(); loadProd(); loadProxies(); const tp = document.getElementById('pg-tasks'); if (tp && tp.classList.contains('on')) loadTasks(); }, 5000);
 loadCfg(); loadAccts(); loadAddr(); loadSupply(); loadProd(); loadProxies(); refreshStats();
+
+// ── F-08 别名：页面加载时只执行一次的定时器与统计（loadOlk 翻页/切 tab 不再重复注册）──
+clearInterval(window.__olkAliasTimer);
+window.__olkAliasTimer = setInterval(olkAliasRefresh, 30000);
+setTimeout(olkAliasRefresh, 1500);
+// 可分裂统计（周期维度：基数/本周可建/共计/已建/冻结/封顶）
+  j('/api/outlook/alias_stats').then(sd => {
+    if (sd && sd.ok !== false) {
+      const txt = `基数 ${sd.gen_available} · 周天可建 ${sd.week_remain} · 共计可建 ${sd.cap_total} · 已建 ${sd.alias_total}` +
+                  ` · 每周单建满${sd.weekly_per_account}冻结 ${sd.week_frozen} 个（7天后重置）` +
+                  ` · 累计满${sd.max_per_account}不可建 ${sd.full_limit} 个`;
+      document.querySelectorAll('.olkAliasInfo').forEach(el => el.textContent = txt);
+    }
+  }).catch(() => document.querySelectorAll('.olkAliasInfo').forEach(el => el.textContent = '统计失败'));
 
 </script>
 </body>

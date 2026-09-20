@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """DDG 邮箱池 WebUI —— CF 生成绑定邮箱 → 多线程注册 DDG 账号 → 批量生成 @duck.com 地址 → 接码池。
 
-独立端口 5910。核心逻辑复用同目录 duck_pool.py。
+独立端口 5910。核心逻辑复用 /root/duck_pool/duck_pool.py。
 
 功能：
   - 账号池：列表 / 多线程注册（选出口代理数）
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -31,10 +32,10 @@ from pydantic import BaseModel, Field
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "duck_webui.json")
 
-# 脚本所在目录优先
+# 脚本所在目录优先（防止旧版 /root/duck_pool 遮蔽新版代码），再回退旧路径
 sys.path.insert(0, ROOT)
-if ROOT not in sys.path:
-    sys.path.append(ROOT)
+if os.path.isdir("/root/duck_pool") and ROOT != "/root/duck_pool":
+    sys.path.append("/root/duck_pool")
 import duck_pool
 from duck_pool import _HTTP, api_generate_address, _db, db_add_address, db_unused_count, db_extract_addresses
 
@@ -42,9 +43,9 @@ app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
 
 # ── 配置（可前端修改） ──
 DEFAULT_CONFIG = {
-    "cf_api_url": os.getenv("DDG_CF_API_URL", "https://YOUR-CF-EMAIL-WORKER.YOUR-WORKERS-DEV.workers.dev"),
-    "cf_admin_token": os.getenv("DDG_CF_ADMIN_TOKEN", ""),
-    "cf_domain": os.getenv("DDG_CF_DOMAIN", "REPLACE_WITH_CF_DOMAIN"),
+    "cf_api_url": "https://cf-temp-mail-101122.101122xyz.workers.dev",
+    "cf_admin_token": "cfadmin",
+    "cf_domain": "rs-hub.com",
     "cf_proxy": "socks5h://127.0.0.1:1080",
     "proxies": ["socks5://127.0.0.1:1080", "socks5://127.0.0.1:1081",
                 "socks5://127.0.0.1:1082", "socks5://127.0.0.1:1084",
@@ -55,7 +56,7 @@ DEFAULT_CONFIG = {
     "mail_sources_enabled": {"cf": True, "outlook": True, "tempmail": True, "fmail": True},
     "tempmail_proxy_base": "http://127.0.0.1:1094",
     "tempmail_socks5": "socks5h://127.0.0.1:1084",
-    "extract_token": os.getenv("DDG_EXTRACT_TOKEN", "REPLACE_WITH_EXTRACT_TOKEN"),   # 提号 API 访问令牌
+    "extract_token": "[REDACTED_POOL_TOKEN]",   # 提号 API 访问令牌（部署时替换）
     "auto_supply": False,      # 自动供给开关：池子水位低时自动补货（注册账号+生成地址）
     "supply_min": 20,          # 未用地址低于此值触发补货
     "supply_target": 50,       # 补货目标水位
@@ -64,7 +65,7 @@ DEFAULT_CONFIG = {
     "prod_interval": 1,        # 产号间隔（小时）
     "prod_count": 30,          # 每次产号数量
     "prod_next_at": 0,         # 下次产号时间戳
-    "vision": {"base": "", "model": "", "api_key": ""},  # 视觉识别网关（留空=使用环境变量/默认）
+    "vision": {"base": "", "model": "", "api_key": ""},  # 视觉识别网关（留空=代码内置默认）
 }
 
 
@@ -201,6 +202,56 @@ class Task:
 TASKS: dict[str, Task] = {}
 TASKS_LOCK = threading.Lock()
 EXTRACT_LOCK = threading.Lock()   # 提号并发限流锁（防止瞬时打爆 DB）
+# SQLite lease is the authoritative cross-process lock; historical process-local
+# locks do not coordinate with standalone batch/8897 workers.
+
+
+def _reserve_alias_pending(base: str, prefix: str) -> tuple[bool, str]:
+    """Atomically enforce 10-total/2-per-rolling-week and reserve one alias."""
+    from datetime import datetime, timedelta
+    alias = f"{prefix}@outlook.com"
+    now = datetime.now()
+    created_at = now.strftime("%Y-%m-%d %H:%M:%S")
+    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = _db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        total = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (base,)).fetchone()[0]
+        weekly = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND created_at>=?",
+                              (base, week_ago)).fetchone()[0]
+        if total >= 10:
+            conn.rollback()
+            return False, "累计别名额度已满(10/10)"
+        if weekly >= 2:
+            conn.rollback()
+            return False, "7天滚动别名额度已满(2/2)"
+        cur = conn.execute("INSERT OR IGNORE INTO outlook_aliases(base_email,alias_email,status,created_at) "
+                           "VALUES(?,?, 'pending', ?)", (base, alias, created_at))
+        if cur.rowcount != 1:
+            conn.rollback()
+            return False, "别名预留冲突，未创建"
+        conn.commit()
+        return True, alias
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
+
+def _set_alias_creation_state(base: str, alias: str, state: str) -> None:
+    conn = _db()
+    try:
+        if state == "delete":
+            conn.execute("DELETE FROM outlook_aliases WHERE base_email=? AND alias_email=? AND status='pending'",
+                         (base, alias))
+        else:
+            conn.execute("UPDATE outlook_aliases SET status=? WHERE base_email=? AND alias_email=? AND status='pending'",
+                         (state, base, alias))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _register_one_wrapper(task: Task, proxy: str, mail_source: str):
@@ -990,7 +1041,7 @@ def _api_inbox_impl(address: str):
     cfg = load_config()
     meta = conn.execute("SELECT source, credential FROM bind_mailboxes WHERE email=?", (bind_email,)).fetchone()
     # 老数据按 accounts/attempts 与域名回退判断；新注册一律有 bind_mailboxes 记录。
-    source = (meta[0] if meta else "") or ("cf" if dom == (cfg.get("cf_domain") or "") else "")
+    source = (meta[0] if meta else "") or ("cf" if dom in ("rs-hub.com", "101122.xyz") else "")
     credential = meta[1] if meta else ""
     if not source:
         ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()
@@ -1000,7 +1051,7 @@ def _api_inbox_impl(address: str):
         import requests
         s = requests.Session()
         s.headers.update({"User-Agent": duck_pool.UA, "Content-Type": "application/json",
-                          "x-admin-auth": cfg.get("cf_admin_token", "")})
+                          "x-admin-auth": cfg.get("cf_admin_token", "cfadmin")})
         s.proxies = {"http": cfg.get("cf_proxy"), "https": cfg.get("cf_proxy")}
         r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
                   params={"limit": 20, "offset": 0, "address": bind_email}, timeout=15)
@@ -1242,7 +1293,7 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
 def _plus_split_one(base: str, tag: str, proxy: str):
     """单个基底号 +tag 分裂（内联，复用 duck_pool 注册链路 + plus_register_batch 收信）。"""
     import sys as _sys
-    _sys.path.insert(0, ROOT)
+    _sys.path.insert(0, "/root/duck_pool")
     import plus_register_batch as prb
     return prb.register_one_plus(base, tag, proxy)
 
@@ -1268,6 +1319,332 @@ def api_outlook_plus_split(req: PlusSplitReq):
     task = Task("plus_split", "Outlook +tag 分裂母号", 0)
     _start_task(task, _plus_split_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099")
     return {"ok": True, "task_id": task.id, "total": task.total}
+
+
+class AliasGenReq(BaseModel):
+    count: int = 10        # 生成的别名个数（不超过可用基底数）
+    workers: int = 2       # 并发（微软创建别名有风控，建议 1-3）
+    proxy: str = "socks5h://127.0.0.1:1099"
+    base_email: str = ""   # 指定基底（留空 = 自动选 done + 有密码 + 未满别名上限的）
+
+
+def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_email: str):
+    """批量生成微软正式别名（存 outlook_aliases 表，供注册 DDG 使用，绕过 +tag 溯源限流）。"""
+    import random as _random
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    workers = min(max(int(workers), 1), 3)
+    conn = _db()
+    if base_email:
+        bases = [r[0] for r in conn.execute(
+            "SELECT email FROM outlook_accounts WHERE email=?", (base_email,)).fetchall()]
+    else:
+        # done 基底 + 有真实密码 + 未满 10 个别名上限；排除已用完的
+        # 排除已绑定「旧恢复邮箱(已风控)」或已知密码失效的账号，避免卡验证码
+        bases = [r[0] for r in conn.execute("""
+            SELECT o.email FROM outlook_accounts o
+            WHERE o.status='done' AND o.email NOT LIKE '%+%'
+              AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
+              AND (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email) < 10
+              AND o.email NOT IN (
+                  'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
+                  'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
+                  'ddsuq7769@outlook.com')
+            ORDER BY (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email) ASC
+        """).fetchall()]
+    conn.close()
+    if count and count > 0:
+        bases = bases[:count]
+    _random.shuffle(bases)
+    task.total = len(bases)
+    task.add_log(f"开始生成微软别名 {len(bases)} 个（{workers} 线程，proxy={proxy}）")
+    if not bases:
+        task.add_log("[!] 没有可用的 done 基底号（需要 done + 有真实密码 + 别名未满10）")
+        task.status = "done"
+        return
+
+    # 单飞锁：微软同一账号不能并发创建别名；不同账号可并行（但共用恢复邮箱读码，加全局锁更稳）
+    # create_alias 统一走模块级 _ALIAS_CREATE_LOCK（见 _do_one 内），进程内全局串行；
+    # 旧实现在此函数体内 new Lock()，是任务级局部锁，两个任务互不互斥，已废弃。
+
+    def _do_one(base: str, idx: int) -> None:
+        t0 = time.time()
+        try:
+            import sys as _sys
+            _sys.path.insert(0, "/root/ms_alias_manager")
+            from ms_autobot import create_alias, gen_alias_prefix
+            conn = _db()
+            row = conn.execute("SELECT password FROM outlook_accounts WHERE email=?", (base,)).fetchone()
+            conn.close()
+            if not row or not row[0] or row[0] == "x":
+                task.add_log(f"[!] [{idx}/{len(bases)}] {base} 无密码，跳过")
+                task.bump(fail=1, done=1)
+                return
+            lease_id = duck_pool.acquire_lease("alias_create", base, f"webui:{task.id}:{idx}", ttl=900)
+            if not lease_id:
+                task.add_log(f"[!] [{idx}/{len(bases)}] {base} 创建租约被其他进程占用，跳过")
+                task.bump(fail=1, done=1)
+                return
+            reserved_alias = ""
+            try:
+                prefix = gen_alias_prefix(base)
+                reserved, detail = _reserve_alias_pending(base, prefix)
+                if not reserved:
+                    task.add_log(f"[!] [{idx}/{len(bases)}] {base} 跳过: {detail}")
+                    task.bump(fail=1, done=1)
+                    return
+                reserved_alias = detail
+                ok, alias, msg = create_alias(base, row[0], prefix=prefix)
+                dt = time.time() - t0
+                if ok and alias == reserved_alias:
+                    _set_alias_creation_state(base, reserved_alias, "ready")
+                    task.add_log(f"✅ [{idx}/{len(bases)}] {base} -> {alias} ({dt:.0f}s)")
+                    task.bump(ok=1, done=1)
+                else:
+                    _set_alias_creation_state(base, reserved_alias, "failed")
+                    task.add_log(f"[!] [{idx}/{len(bases)}] {base} 失败 ({dt:.0f}s): {msg[:100]}")
+                    task.bump(fail=1, done=1)
+            finally:
+                duck_pool.release_lease(lease_id)
+        except Exception as e:
+            task.add_log(f"[!] [{idx}/{len(bases)}] {base} 异常: {type(e).__name__}: {str(e)[:100]}")
+            task.bump(fail=1, done=1)
+
+    _idx = 0
+    _idx_lock = threading.Lock()
+
+    def _next_idx() -> int:
+        nonlocal _idx
+        with _idx_lock:
+            _idx += 1
+            return _idx
+
+    def _worker(base: str) -> None:
+        if task.stop_event.is_set():
+            return
+        _do_one(base, _next_idx())
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_worker, base) for base in bases]
+        for fut in as_completed(futs):
+            if task.stop_event.is_set():
+                task.add_log("[!] 任务已停止")
+                break
+            fut.result()
+    task.status = "done"
+    task.add_log("== 别名生成完成 ==")
+
+
+@app.post("/api/outlook/alias_gen")
+def api_outlook_alias_gen(req: AliasGenReq):
+    """生成微软正式别名（存 outlook_aliases，供 DDG 注册绕过 +tag 溯源限流）。"""
+    # single-flight 拒重：alias_gen 任务互不互斥（create_alias 走恢复邮箱读码，并发必互抢串码）
+    with TASKS_LOCK:
+        running = [t for t in TASKS.values()
+                   if t.kind == "alias_gen" and t.status == "running"]
+    if running:
+        raise HTTPException(409, f"已有别名生成任务在跑（task={running[0].id}），请等它完成或先停止")
+    task = Task("alias_gen", "Outlook 生成正式别名", 0)
+    _start_task(task, _alias_gen_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099", req.base_email or "")
+    return {"ok": True, "task_id": task.id, "total": task.total}
+
+
+class AliasRegisterReq(BaseModel):
+    count: int = Field(1, ge=1, le=50, description="本次认领并注册的 ready 别名个数")
+    workers: int = Field(1, ge=1, le=3, description="并发线程数（1-3，建议 1）")
+    proxy: str = Field("socks5h://127.0.0.1:1099", description="动态代理（必须住宅链）")
+
+
+def _get_plus_register_batch():
+    """惰性加载 plus_register_batch（不能在模块顶层 import：它 import 时会初始化
+    日志文件；且作为消费端仅任务运行时需要，避免 webui 启动期无谓依赖）。"""
+    global _PRB_MOD
+    try:
+        return _PRB_MOD
+    except NameError:
+        pass
+    import importlib
+    _PRB_MOD = importlib.import_module("plus_register_batch")
+    return _PRB_MOD
+
+
+def _alias_register_one(alias_id: int, base_email: str, alias_email: str, proxy: str) -> tuple:
+    """原子认领单个别名 → register_one_alias 注册 DDG → 成功置 used / 失败回滚 ready。
+
+    认领用 BEGIN IMMEDIATE 事务内 UPDATE ... WHERE status='ready'（受影响行数=1 才算抢到），
+    防止两个 worker 认领同一条 ready 别名。返回 (alias_email, ok, detail)。
+    """
+    # 原子认领：仅当仍是 ready 才置 in_use（第一个 UPDATE 抢到，第二个影响 0 行）
+    conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE outlook_aliases SET status='in_use' WHERE id=? AND status='ready'",
+            (alias_id,))
+        if cur.rowcount != 1:
+            conn.rollback()
+            return alias_email, False, "认领失败（已被其他任务认领）"
+        conn.commit()
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return alias_email, False, f"认领异常: {type(e).__name__}: {str(e)[:100]}"
+    finally:
+        conn.close()
+
+    try:
+        ok, detail = _get_plus_register_batch().register_one_alias(
+            base_email, proxy, alias_email=alias_email, wait_s=300)
+    except Exception as e:
+        ok, detail = False, f"register_one_alias 异常: {type(e).__name__}: {str(e)[:150]}"
+
+    # 收尾置状态：成功 → used（register_one_alias 内部也会标记一次，此处兜底）；
+    # 失败 → 回滚 ready 供下次重试。UPDATE ... WHERE status='in_use' 保持认领者语义。
+    conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
+    try:
+        new_status = "used" if ok else "ready"
+        conn.execute("UPDATE outlook_aliases SET status=? WHERE id=? AND status='in_use'",
+                     (new_status, alias_id))
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return alias_email, ok, detail
+
+
+def _alias_register_worker(task: Task, count: int, workers: int, proxy: str):
+    """消费 ready 别名：批量注册 DDG 母号（别名注册消费端，补 ready→used 闭环）。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    workers = min(max(int(workers), 1), 3)
+    conn = _db()
+    rows = conn.execute(
+        "SELECT id, base_email, alias_email FROM outlook_aliases "
+        "WHERE status='ready' ORDER BY id LIMIT ?", (count,)).fetchall()
+    conn.close()
+    if not rows:
+        task.add_log("[!] 没有可用的 ready 别名（先跑「生成正式别名」或同步 8897 别名）")
+        task.status = "done"
+        return
+    task.total = len(rows)
+    task.add_log(f"开始用 {len(rows)} 个 ready 别名注册 DDG 母号（{workers} 线程，proxy={proxy}）")
+
+    def _do_one(row):
+        alias_id, base_email, alias_email = row
+        t0 = time.time()
+        if task.stop_event.is_set():
+            return
+        a_email, ok, detail = _alias_register_one(alias_id, base_email, alias_email, proxy)
+        dt = time.time() - t0
+        if ok:
+            task.add_log(f"✅ [{a_email}] {base_email} 成功 ({dt:.0f}s): {detail}")
+            task.bump(ok=1, done=1)
+        else:
+            task.add_log(f"[!] [{a_email}] {base_email} 失败 ({dt:.0f}s): {detail}")
+            task.bump(fail=1, done=1)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_do_one, r) for r in rows]
+        for fut in as_completed(futs):
+            fut.result()
+    task.status = "done"
+    ok_n, fail_n, _ = task.snapshot()
+    task.add_log(f"📊 完成: 成功 {ok_n} / 失败 {fail_n} / 总数 {task.total}")
+
+
+@app.post("/api/outlook/alias_register")
+def api_outlook_alias_register(req: AliasRegisterReq):
+    """消费 ready 别名注册 DDG 母号：原子认领 → register_one_alias → 成功 used / 失败回滚。"""
+    # single-flight 拒重：注册流程含 create_alias 兜底（同进程串行锁）+ 收信读码，并发任务必互抢
+    with TASKS_LOCK:
+        running = [t for t in TASKS.values()
+                   if t.kind == "alias_register" and t.status == "running"]
+    if running:
+        raise HTTPException(409, f"已有别名注册任务在跑（task={running[0].id}），请等它完成或先停止")
+    task = Task("alias_register", "Outlook 别名注册 DDG 母号", 0)
+    _start_task(task, _alias_register_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099")
+    return {"ok": True, "task_id": task.id, "total": task.total}
+
+
+@app.get("/api/outlook/alias_stats")
+def api_outlook_alias_stats():
+    """可生成正式别名的基底统计：done + 有真实密码 + 未满10别名上限（排除已知卡号）。"""
+    import datetime as _dt
+    conn = _db()
+    # 「所有合格基底」= done + 有密码 + 排除已知卡号（含累计满10，供 full_limit/week_remain 统计）
+    all_bases = [r[0] for r in conn.execute("""
+        SELECT o.email FROM outlook_accounts o
+        WHERE o.status='done' AND o.email NOT LIKE '%+%'
+          AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
+          AND o.email NOT IN (
+              'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
+              'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
+              'ddsuq7769@outlook.com')
+    """).fetchall()]
+    # 「当前可创建」= 未满10（与 _alias_gen_worker 自动筛选一致，用于 gen_available）
+    create_bases = [b for b in all_bases if conn.execute(
+        "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (b,)).fetchone()[0] < 10]
+    # 已有别名总数（ready+used）
+    total_aliases = conn.execute("SELECT COUNT(*) FROM outlook_aliases").fetchone()[0]
+    ready_aliases = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE status='ready'").fetchone()[0]
+    used_aliases = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE status='used'").fetchone()[0]
+    # 每基底已建别名分布（前5）
+    dist = conn.execute("""
+        SELECT COALESCE((SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email),0) cnt, COUNT(*)
+        FROM outlook_accounts o
+        WHERE o.status='done' AND o.email NOT LIKE '%+%'
+          AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
+        GROUP BY cnt ORDER BY cnt
+    """).fetchall()
+    # ── 周期维度：每周每账号 2 个（7 天滚动），累计 10 个封顶 ──
+    week_ago = (_dt.datetime.now() - _dt.timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    week_built = 0          # 本周已建（含满10账号）
+    week_frozen = 0         # 本周已建满 2 的基底数（冻结，7 天后重置）
+    full_limit = 0          # 累计满 10 不可建
+    week_remain = 0         # 本周还可建（= 未满10基底 × 2 − 本周已建，截断到 0）
+    for b in all_bases:
+        n_all = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (b,)).fetchone()[0]
+        n_week = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND created_at >= ?", (b, week_ago)).fetchone()[0]
+        week_built += n_week
+        if n_week >= 2:
+            week_frozen += 1
+        if n_all >= 10:
+            full_limit += 1
+            continue          # 满10不可再建，不占 week_remain
+        week_remain += max(0, 2 - min(n_week, 2))
+    conn.close()
+    return {"ok": True,
+            "gen_available": len(create_bases),   # 当前还能生成别名的基底数（基数）
+            "alias_total": total_aliases,
+            "alias_ready": ready_aliases,
+            "alias_used": used_aliases,
+            "max_per_account": 10,                # 每账号累计上限
+            "weekly_per_account": 2,              # 每账号每周(7天滚动)上限
+            "week_built": week_built,             # 本周已建
+            "week_remain": week_remain,           # 本周还可建
+            "week_frozen": week_frozen,           # 本周已冻结(满2)的基底数
+            "full_limit": full_limit,             # 累计满10不可建的基底数
+            "cap_total": len(all_bases) * 10,     # 共计可建（全部合格基数×上限）
+            "dist": [{"aliases": r[0], "accounts": r[1]} for r in dist]}
+
+
+@app.get("/api/outlook/aliases")
+def api_outlook_aliases(limit: int = 100, base: str = ""):
+    """已生成的正式别名列表。"""
+    conn = _db()
+    if base:
+        rows = conn.execute("SELECT id, base_email, alias_email, status, created_at FROM outlook_aliases WHERE base_email=? ORDER BY id DESC LIMIT ?",
+                            (base, limit)).fetchall()
+    else:
+        rows = conn.execute("SELECT id, base_email, alias_email, status, created_at FROM outlook_aliases ORDER BY id DESC LIMIT ?",
+                            (limit,)).fetchall()
+    conn.close()
+    items = [{"id": r[0], "base_email": r[1], "alias_email": r[2],
+              "status": r[3], "created_at": r[4]} for r in rows]
+    return {"ok": True, "items": items}
 
 
 @app.get("/api/extract")

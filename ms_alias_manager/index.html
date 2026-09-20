@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微软邮箱别名管理器</title>
+<style>
+:root{
+  --bg:#0f1420; --card:#171e2e; --card2:#1c2540; --border:#2a3554;
+  --text:#e8edf7; --muted:#8b96ad; --primary:#4f8cff; --primary-h:#3d79ef;
+  --ok:#34c77b; --warn:#f5b84f; --danger:#f26d6d; --run:#4f8cff;
+  --radius:12px;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg);color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  font-size:14px;line-height:1.6;padding:24px 16px 80px;
+}
+.wrap{max-width:1100px;margin:0 auto}
+header{margin-bottom:22px}
+header h1{font-size:22px;font-weight:700;letter-spacing:.5px;display:flex;align-items:center;gap:10px}
+header h1 .logo{display:inline-flex;width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#4f8cff,#7d5fff);align-items:center;justify-content:center;font-size:16px}
+header .sub{color:var(--muted);font-size:13px;margin-top:4px}
+header .sub code{font-family:var(--mono);background:var(--card2);border:1px solid var(--border);border-radius:5px;padding:1px 6px;font-size:12px;color:#a9c4ff}
+
+.card{
+  background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  padding:18px 20px;margin-bottom:18px;
+}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+.card-head h2{font-size:16px;font-weight:600}
+.hint{color:var(--muted);font-size:13px;margin-bottom:12px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.spacer{flex:1}
+.muted{color:var(--muted)}
+.mono{font-family:var(--mono)}
+
+textarea{
+  width:100%;min-height:130px;resize:vertical;
+  background:#0d1220;border:1px solid var(--border);border-radius:8px;
+  color:var(--text);padding:12px 14px;font-family:var(--mono);font-size:13px;outline:none;
+}
+textarea:focus{border-color:var(--primary)}
+textarea::placeholder{color:#5a6580}
+
+.btn{
+  appearance:none;border:1px solid var(--border);background:var(--card2);color:var(--text);
+  border-radius:8px;padding:8px 16px;font-size:13px;cursor:pointer;transition:.15s;
+  display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+}
+.btn:hover:not(:disabled){border-color:#3c4a75;background:#223050}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-primary{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
+.btn-primary:hover:not(:disabled){background:var(--primary-h);border-color:var(--primary-h)}
+.btn-danger{background:transparent;border-color:#6b3a44;color:#ff9aa5}
+.btn-danger:hover:not(:disabled){background:#3a2027;border-color:#8a4652}
+.btn-sm{padding:4px 10px;font-size:12px;border-radius:6px}
+
+.msg{margin-top:10px;font-size:13px;border-radius:8px;padding:8px 12px;display:none}
+.msg.show{display:block}
+.msg.ok{background:rgba(52,199,123,.12);border:1px solid rgba(52,199,123,.4);color:#7fe0ae}
+.msg.err{background:rgba(242,109,109,.12);border:1px solid rgba(242,109,109,.4);color:#ffa2a2}
+
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:middle}
+th{color:var(--muted);font-weight:500;font-size:12px;white-space:nowrap;background:rgba(255,255,255,.02)}
+tbody tr:hover{background:rgba(79,140,255,.05)}
+td.wrap-cell{word-break:break-all}
+.empty td{text-align:center;color:var(--muted);padding:26px 10px}
+.table-scroll{overflow-x:auto}
+
+.badge{display:inline-flex;align-items:center;gap:6px;border-radius:20px;padding:2px 10px;font-size:12px;border:1px solid;white-space:nowrap}
+.badge .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.st-pending{color:#aab4c8;border-color:#3a4664;background:rgba(170,180,200,.08)}
+.st-running{color:#7fb0ff;border-color:#33548f;background:rgba(79,140,255,.12)}
+.st-done{color:#6fe3a5;border-color:#2c6b4b;background:rgba(52,199,123,.12)}
+.st-failed{color:#ff9aa5;border-color:#7a3a44;background:rgba(242,109,109,.12)}
+.err-tip{display:block;color:#ff9aa5;font-size:11px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.stats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.stat{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:6px 14px;font-size:12px;color:var(--muted)}
+.stat b{color:var(--text);font-size:15px;margin-left:4px;font-family:var(--mono)}
+
+.task-status{margin-top:12px;background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-size:13px}
+.task-status.running{border-color:#33548f}
+.progress{height:8px;background:#0d1220;border-radius:6px;overflow:hidden;margin:8px 0}
+.progress .bar{height:100%;background:linear-gradient(90deg,#4f8cff,#7d5fff);border-radius:6px;transition:width .4s}
+.counts{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px}
+.counts b{font-family:var(--mono)}
+.counts .c-ok b{color:var(--ok)}
+.counts .c-fail b{color:var(--danger)}
+.counts .c-done b{color:#7fb0ff}
+
+.task-list{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.task-item{
+  display:flex;gap:12px;align-items:center;flex-wrap:wrap;cursor:pointer;
+  background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:12px;
+}
+.task-item:hover{border-color:#3c4a75}
+.task-item.active{border-color:var(--primary);background:rgba(79,140,255,.08)}
+.task-item .tid{font-family:var(--mono);color:var(--muted)}
+.task-item .tprog{font-family:var(--mono);color:var(--text)}
+.task-item .ttime{margin-left:auto;color:var(--muted)}
+
+pre.log{
+  background:#0b101c;border:1px solid var(--border);border-radius:8px;
+  padding:12px 14px;font-family:var(--mono);font-size:12px;line-height:1.55;
+  max-height:320px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#c6d4f0;
+}
+pre.log:empty::before{content:"暂无任务日志";color:#5a6580}
+
+#toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:99;max-width:340px}
+.toast{
+  background:#1f2a44;border:1px solid var(--border);border-left:4px solid var(--primary);
+  color:var(--text);border-radius:8px;padding:10px 14px;font-size:13px;
+  box-shadow:0 6px 20px rgba(0,0,0,.4);animation:slidein .25s ease;word-break:break-all;
+}
+.toast.ok{border-left-color:var(--ok)}
+.toast.err{border-left-color:var(--danger)}
+.toast.out{opacity:0;transform:translateX(20px);transition:.3s}
+@keyframes slidein{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:none}}
+
+#globalError{
+  display:none;background:rgba(242,109,109,.15);border:1px solid rgba(242,109,109,.5);
+  color:#ffb3b3;border-radius:10px;padding:10px 16px;margin-bottom:16px;font-size:13px;
+}
+#globalError.show{display:block}
+
+footer{margin-top:8px;text-align:center;color:#5a6580;font-size:12px}
+@media (max-width:640px){
+  body{padding:14px 10px 60px}
+  .card{padding:14px}
+  th,td{padding:7px 6px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="globalError"></div>
+
+  <header>
+    <h1><span class="logo">📮</span>微软邮箱别名管理器</h1>
+    <div class="sub">后端 FastAPI 服务 · 监听端口 <code>8897</code> · 页面通过相对路径调用 API · 账号列表每 30 秒自动刷新</div>
+  </header>
+
+  <!-- 导入账号 -->
+  <section class="card">
+    <div class="card-head"><h2>导入账号</h2></div>
+    <p class="hint">每行一个账号，格式：<b>邮箱|密码</b>，例如 <code class="mono">someone@outlook.com|Passw0rd!</code>（重复邮箱自动跳过）</p>
+    <textarea id="importText" placeholder="someone@outlook.com|Passw0rd!&#10;another@hotmail.com|Passw0rd!&#10;..."></textarea>
+    <div class="row" style="margin-top:10px">
+      <button id="importBtn" class="btn btn-primary">📥 导入账号</button>
+      <button id="importClearBtn" class="btn">清空输入框</button>
+    </div>
+    <div id="importMsg" class="msg"></div>
+  </section>
+
+  <!-- 批量操作 -->
+  <section class="card">
+    <div class="card-head"><h2>批量创建别名</h2></div>
+    <p class="hint">对全部「待处理」账号在后台批量创建 Outlook 别名，进度实时显示。</p>
+    <div class="row">
+      <button id="batchBtn" class="btn btn-primary">▶ 给全部待处理账号创建别名</button>
+    </div>
+    <div id="taskStatus" class="task-status muted">当前没有运行中的批量任务</div>
+  </section>
+
+  <!-- 账号列表 -->
+  <section class="card">
+    <div class="card-head">
+      <h2>账号列表</h2>
+      <div class="row">
+        <span class="muted" id="accountsUpdated"></span>
+        <button id="accountsRefreshBtn" class="btn btn-sm">🔄 立即刷新</button>
+      </div>
+    </div>
+    <div class="stats" id="accountStats"></div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>邮箱</th>
+            <th>密码</th>
+            <th>状态</th>
+            <th>已建别名数</th>
+            <th style="width:180px">操作</th>
+          </tr>
+        </thead>
+        <tbody id="accountsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 任务日志 -->
+  <section class="card">
+    <div class="card-head">
+      <h2>任务日志</h2>
+      <span class="muted" id="taskCount"></span>
+    </div>
+    <p class="hint">点击某条任务可查看其日志；运行中的任务自动选中并轮询刷新。</p>
+    <div id="taskList" class="task-list"></div>
+    <pre id="taskLog" class="log">暂无任务日志</pre>
+  </section>
+
+  <!-- 别名列表 -->
+  <section class="card">
+    <div class="card-head">
+      <h2>别名列表</h2>
+      <div class="row">
+        <span class="muted" id="aliasTotal"></span>
+        <button id="aliasesRefreshBtn" class="btn btn-sm">🔄 立即刷新</button>
+      </div>
+    </div>
+    <p class="hint">显示最近 200 条别名记录。</p>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:50px">#</th>
+            <th>邮箱</th>
+            <th>别名邮箱</th>
+            <th>创建时间</th>
+          </tr>
+        </thead>
+        <tbody id="aliasesBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>微软邮箱别名管理器 · 原生 HTML/CSS/JS · 无外部依赖</footer>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+"use strict";
+/* ================= 工具函数 ================= */
+function $(sel){ return document.querySelector(sel); }
+
+function esc(v){
+  return String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+
+function fmtTime(t){
+  if(!t) return '-';
+  var s = String(t).replace('T',' ');
+  return s.length > 19 ? s.slice(0,19) : s;
+}
+
+function toast(msg, type){
+  var box = $('#toasts');
+  var el = document.createElement('div');
+  el.className = 'toast ' + (type || 'info');
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(function(){
+    el.classList.add('out');
+    setTimeout(function(){ el.remove(); }, 320);
+  }, 4200);
+}
+
+function showGlobalError(msg){
+  var b = $('#globalError');
+  b.textContent = '⚠ ' + msg;
+  b.classList.add('show');
+}
+function hideGlobalError(){
+  var b = $('#globalError');
+  b.textContent = '';
+  b.classList.remove('show');
+}
+
+/* 统一 fetch 封装：任何失败都以页面内提示展示，避免白屏 */
+function api(url, options){
+  options = options || {};
+  var opt = Object.assign({ headers: { 'Content-Type': 'application/json' } }, options);
+  return fetch(url, opt).then(function(resp){
+    return resp.json().catch(function(){ return null; }).then(function(data){
+      if(!resp.ok){
+        var msg = (data && data.error) ? data.error : ('HTTP ' + resp.status);
+        showGlobalError('请求失败 [' + url + ']：' + msg);
+        throw new Error(msg);
+      }
+      hideGlobalError();
+      return data;
+    });
+  }, function(err){
+    showGlobalError('网络错误：无法连接后端服务（' + url + '），请确认服务在端口 8897 正常运行。');
+    throw err;
+  });
+}
+
+/* ================= 状态徽章 ================= */
+var STATUS_MAP = {
+  'pending':   { label:'待处理', cls:'st-pending' },
+  'waiting':   { label:'待处理', cls:'st-pending' },
+  'running':   { label:'运行中', cls:'st-running' },
+  'processing':{ label:'运行中', cls:'st-running' },
+  'done':      { label:'完成',   cls:'st-done' },
+  'ok':        { label:'完成',   cls:'st-done' },
+  'success':   { label:'完成',   cls:'st-done' },
+  'completed': { label:'完成',   cls:'st-done' },
+  'finished':  { label:'完成',   cls:'st-done' },
+  'failed':    { label:'失败',   cls:'st-failed' },
+  'error':     { label:'失败',   cls:'st-failed' },
+  'stopped':   { label:'已停止', cls:'st-pending' },
+  'cancelled': { label:'已停止', cls:'st-pending' }
+};
+function badge(status){
+  var key = String(status || '').toLowerCase();
+  var m = STATUS_MAP[key] || { label: String(status || '未知'), cls: 'st-pending' };
+  return '<span class="badge ' + m.cls + '"><span class="dot"></span>' + esc(m.label) + '</span>';
+}
+
+/* ================= 导入账号 ================= */
+function setImportMsg(text, type){
+  var el = $('#importMsg');
+  el.textContent = text;
+  el.className = 'msg show ' + (type === 'ok' ? 'ok' : 'err');
+}
+
+function importAccounts(){
+  var btn = $('#importBtn');
+  var text = $('#importText').value.trim();
+  if(!text){
+    setImportMsg('请先输入账号数据，每行格式：邮箱|密码', 'err');
+    return;
+  }
+  btn.disabled = true;
+  api('/api/accounts/import', { method:'POST', body: JSON.stringify({ text: text }) })
+    .then(function(d){
+      if(d && d.ok){
+        setImportMsg('导入完成：成功导入 ' + (d.imported || 0) + ' 个账号，跳过 ' + (d.skipped || 0) + ' 个（重复）', 'ok');
+        $('#importText').value = '';
+        toast('导入成功：' + (d.imported || 0) + ' 个账号', 'ok');
+        loadAccounts();
+      } else {
+        setImportMsg('导入失败：' + ((d && d.error) || '未知错误'), 'err');
+      }
+    })
+    .catch(function(){ setImportMsg('导入失败：网络或服务异常，请检查后端是否运行在端口 8897。', 'err'); })
+    .finally(function(){ btn.disabled = false; });
+}
+
+/* ================= 账号列表 ================= */
+var accounts = [];
+
+function renderAccounts(){
+  var tbody = $('#accountsBody');
+  if(!accounts.length){
+    tbody.innerHTML = '<tr class="empty"><td colspan="5">暂无账号，请先在上方导入（格式：邮箱|密码，每行一个）</td></tr>';
+    $('#accountStats').innerHTML = '';
+    return;
+  }
+  var cnt = { pending:0, running:0, done:0, failed:0 };
+  accounts.forEach(function(a){
+    var k = String(a.status || '').toLowerCase();
+    if(k === 'pending' || k === 'waiting') cnt.pending++;
+    else if(k === 'running' || k === 'processing') cnt.running++;
+    else if(k === 'done' || k === 'ok' || k === 'success' || k === 'completed' || k === 'finished') cnt.done++;
+    else if(k === 'failed' || k === 'error') cnt.failed++;
+  });
+  $('#accountStats').innerHTML =
+    '<span class="stat">共<b>' + accounts.length + '</b></span>' +
+    '<span class="stat">待处理<b>' + cnt.pending + '</b></span>' +
+    '<span class="stat">运行中<b>' + cnt.running + '</b></span>' +
+    '<span class="stat">完成<b>' + cnt.done + '</b></span>' +
+    '<span class="stat">失败<b>' + cnt.failed + '</b></span>';
+
+  tbody.innerHTML = accounts.map(function(a){
+    var email = a.email || '';
+    var errLine = a.last_error
+      ? '<span class="err-tip" title="' + esc(a.last_error) + '">错误：' + esc(a.last_error) + '</span>'
+      : '';
+    return '<tr>' +
+      '<td class="wrap-cell mono" title="' + esc(email) + '">' + esc(email) + '</td>' +
+      '<td class="mono" title="密码已隐藏">****</td>' +
+      '<td>' + badge(a.status) + errLine + '</td>' +
+      '<td class="mono">' + esc(a.aliases_count === undefined ? 0 : a.aliases_count) + '</td>' +
+      '<td>' +
+        '<button class="btn btn-sm btn-primary" data-action="alias" data-email="' + esc(email) + '">创建别名</button> ' +
+        '<button class="btn btn-sm btn-danger" data-action="del" data-email="' + esc(email) + '">删除</button>' +
+      '</td>' +
+    '</tr>';
+  }).join('');
+}
+
+function loadAccounts(){
+  return api('/api/accounts').then(function(d){
+    accounts = Array.isArray(d.items) ? d.items : [];
+    renderAccounts();
+    $('#accountsUpdated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN');
+  }).catch(function(){ /* 全局横幅已提示 */ });
+}
+
+/* 事件委托：创建别名 / 删除 */
+$('#accountsBody').addEventListener('click', function(ev){
+  var btn = ev.target.closest('button[data-action]');
+  if(!btn) return;
+  var email = btn.getAttribute('data-email');
+  var action = btn.getAttribute('data-action');
+  if(action === 'alias'){ createAlias(email, btn); }
+  else if(action === 'del'){ deleteAccount(email, btn); }
+});
+
+function createAlias(email, btn){
+  if(btn) btn.disabled = true;
+  api('/api/accounts/' + encodeURIComponent(email) + '/alias', { method:'POST' })
+    .then(function(d){
+      if(d && d.ok){
+        toast('别名创建成功：' + (d.alias || ''), 'ok');
+      } else {
+        toast('创建失败 [' + email + ']：' + ((d && d.error) || '未知错误'), 'err');
+      }
+    })
+    .catch(function(){ toast('创建失败 [' + email + ']：网络或服务异常', 'err'); })
+    .finally(function(){
+      if(btn) btn.disabled = false;
+      loadAccounts();
+      loadAliases();
+    });
+}
+
+function deleteAccount(email, btn){
+  if(!window.confirm('确认删除账号 ' + email + ' ？该操作不可恢复。')) return;
+  if(btn) btn.disabled = true;
+  api('/api/accounts/' + encodeURIComponent(email), { method:'DELETE' })
+    .then(function(){
+      toast('已删除账号：' + email, 'ok');
+      loadAccounts();
+      loadAliases();
+    })
+    .catch(function(){ toast('删除失败 [' + email + ']：网络或服务异常', 'err'); })
+    .finally(function(){ if(btn) btn.disabled = false; });
+}
+
+/* ================= 批量任务 ================= */
+var tasks = [];
+var selectedTaskId = null;
+
+function startBatch(){
+  var btn = $('#batchBtn');
+  btn.disabled = true;
+  api('/api/accounts/alias_all', { method:'POST', body: JSON.stringify({}) })
+    .then(function(d){
+      if(d && d.ok){
+        toast('批量任务已启动：共 ' + (d.total || 0) + ' 个账号（任务 ' + (d.task_id || '') + '）', 'ok');
+        selectedTaskId = d.task_id || null;
+        loadTasks();
+      } else {
+        toast('启动失败：' + ((d && d.error) || '未知错误'), 'err');
+      }
+    })
+    .catch(function(){ toast('启动失败：网络或服务异常', 'err'); })
+    .finally(function(){ btn.disabled = false; });
+}
+
+function stopTask(taskId){
+  api('/api/tasks/' + encodeURIComponent(taskId) + '/stop', { method:'POST' })
+    .then(function(){
+      toast('已发送停止指令：' + taskId, 'ok');
+      loadTasks();
+    })
+    .catch(function(){ toast('停止失败：网络或服务异常', 'err'); });
+}
+
+function findActiveTask(){
+  for(var i = 0; i < tasks.length; i++){
+    var s = String(tasks[i].status || '').toLowerCase();
+    if(s === 'running' || s === 'processing') return tasks[i];
+  }
+  return null;
+}
+
+function renderTaskStatus(){
+  var box = $('#taskStatus');
+  var t = findActiveTask();
+  if(!t){
+    box.className = 'task-status muted';
+    box.innerHTML = '当前没有运行中的批量任务';
+    return;
+  }
+  box.className = 'task-status running';
+  var total = Number(t.total || 0), done = Number(t.done || 0);
+  var pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
+  box.innerHTML =
+    '<div class="row"><b>任务进行中</b>' + badge(t.status) +
+      '<span class="spacer"></span>' +
+      '<button class="btn btn-sm btn-danger" data-action="stop" data-task="' + esc(t.id || '') + '">■ 停止任务</button>' +
+    '</div>' +
+    '<div class="progress"><div class="bar" style="width:' + pct + '%"></div></div>' +
+    '<div class="counts">' +
+      '<span>进度 <b>' + done + '</b>/<b>' + total + '</b>（' + pct + '%）</span>' +
+      '<span class="c-ok">成功 <b>' + Number(t.ok || 0) + '</b></span>' +
+      '<span class="c-fail">失败 <b>' + Number(t.fail || 0) + '</b></span>' +
+      '<span class="tid mono">ID: ' + esc(t.id || '') + '</span>' +
+    '</div>';
+}
+
+$('#taskStatus').addEventListener('click', function(ev){
+  var btn = ev.target.closest('button[data-action="stop"]');
+  if(btn) stopTask(btn.getAttribute('data-task'));
+});
+
+function pickDisplayTask(){
+  var active = findActiveTask();
+  if(active) return active;
+  if(selectedTaskId){
+    for(var i = 0; i < tasks.length; i++){
+      if(tasks[i].id === selectedTaskId) return tasks[i];
+    }
+  }
+  return tasks.length ? tasks[0] : null;
+}
+
+function taskKindLabel(kind){
+  var k = String(kind || '');
+  if(k === 'alias_all' || k === 'alias-all') return '批量创建别名';
+  if(k === 'alias') return '创建别名';
+  return k || '-';
+}
+
+function renderTasks(){
+  $('#taskCount').textContent = tasks.length ? ('共 ' + tasks.length + ' 个任务') : '';
+  var list = $('#taskList');
+  if(!tasks.length){
+    list.innerHTML = '<div class="muted" style="font-size:12px">暂无任务记录</div>';
+    $('#taskLog').textContent = '暂无任务日志';
+    return;
+  }
+  list.innerHTML = tasks.slice(0, 8).map(function(t){
+    var isActive = !!findActiveTask() && t === findActiveTask();
+    return '<div class="task-item' + (t === pickDisplayTask() ? ' active' : '') + '" data-task="' + esc(t.id || '') + '">' +
+      '<span class="tid">#' + esc(String(t.id || '').slice(0, 12)) + '</span>' +
+      '<span>' + esc(taskKindLabel(t.kind)) + '</span>' +
+      badge(t.status) +
+      '<span class="tprog">' + Number(t.done || 0) + '/' + Number(t.total || 0) +
+        ' · 成功 <b style="color:var(--ok)">' + Number(t.ok || 0) + '</b>' +
+        ' · 失败 <b style="color:var(--danger)">' + Number(t.fail || 0) + '</b></span>' +
+      '<span class="ttime">' + esc(fmtTime(t.created_at)) + '</span>' +
+    '</div>';
+  }).join('');
+
+  var cur = pickDisplayTask();
+  var logEl = $('#taskLog');
+  if(cur){
+    var log = cur.log;
+    if(Array.isArray(log)) log = log.join('\n');
+    log = String(log == null ? '' : log);
+    var lines = log.split('\n');
+    if(lines.length > 400) log = '…（仅显示最后 400 行）\n' + lines.slice(-400).join('\n');
+    if(!log.trim()) log = '（该任务暂无日志输出）';
+    logEl.textContent = '任务 ' + (cur.id || '') + ' · ' + taskKindLabel(cur.kind) + ' · 状态: ' + (cur.status || '-') + '\n' +
+      '----------------------------------------\n' + log;
+  } else {
+    logEl.textContent = '暂无任务日志';
+  }
+}
+
+$('#taskList').addEventListener('click', function(ev){
+  var item = ev.target.closest('.task-item[data-task]');
+  if(!item) return;
+  selectedTaskId = item.getAttribute('data-task');
+  renderTasks();
+});
+
+function loadTasks(){
+  return api('/api/tasks').then(function(d){
+    tasks = Array.isArray(d.items) ? d.items : [];
+    renderTaskStatus();
+    renderTasks();
+  }).catch(function(){ /* 全局横幅已提示 */ });
+}
+
+/* ================= 别名列表 ================= */
+function loadAliases(){
+  return api('/api/aliases').then(function(d){
+    var items = Array.isArray(d.items) ? d.items : [];
+    var total = items.length;
+    items = items.slice().sort(function(a, b){
+      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    }).slice(0, 200);
+    $('#aliasTotal').textContent = '共 ' + total + ' 条记录';
+    var tbody = $('#aliasesBody');
+    if(!items.length){
+      tbody.innerHTML = '<tr class="empty"><td colspan="4">暂无别名记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.map(function(a, i){
+      return '<tr>' +
+        '<td class="mono muted">' + (i + 1) + '</td>' +
+        '<td class="wrap-cell mono" title="' + esc(a.email) + '">' + esc(a.email) + '</td>' +
+        '<td class="wrap-cell mono" title="' + esc(a.alias_email) + '">' + esc(a.alias_email) + '</td>' +
+        '<td class="mono muted">' + esc(fmtTime(a.created_at)) + '</td>' +
+      '</tr>';
+    }).join('');
+  }).catch(function(){ /* 全局横幅已提示 */ });
+}
+
+/* ================= 事件绑定与轮询 ================= */
+$('#importBtn').addEventListener('click', importAccounts);
+$('#importClearBtn').addEventListener('click', function(){
+  $('#importText').value = '';
+  var el = $('#importMsg');
+  el.className = 'msg';
+  el.textContent = '';
+});
+$('#batchBtn').addEventListener('click', startBatch);
+$('#accountsRefreshBtn').addEventListener('click', function(){ loadAccounts(); loadTasks(); });
+$('#aliasesRefreshBtn').addEventListener('click', loadAliases);
+
+function whenVisible(fn){ if(!document.hidden) fn(); }
+
+/* 账号列表：每 30 秒自动刷新 */
+setInterval(function(){ whenVisible(loadAccounts); }, 30000);
+/* 任务状态/日志：每 3 秒轮询 */
+setInterval(function(){ whenVisible(loadTasks); }, 3000);
+/* 别名列表：每 20 秒刷新 */
+setInterval(function(){ whenVisible(loadAliases); }, 20000);
+
+/* 初始化加载 */
+loadAccounts();
+loadTasks();
+loadAliases();
+</script>
+</body>
+</html>
