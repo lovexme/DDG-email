@@ -277,7 +277,7 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
 
 if __name__ == "__main__":
     email = sys.argv[1] if len(sys.argv) > 1 else "ddsuq7769@outlook.com"
-    pwd = sys.argv[2] if len(sys.argv) > 2 else "qfaijsko6487593"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
     dom = sys.argv[3] if len(sys.argv) > 3 else "duckduckgo.com"
     ok, otp, detail = fetch_otp_web(email, pwd, dom, wait_s=45)
     print(f"RESULT ok={ok} otp={otp}")

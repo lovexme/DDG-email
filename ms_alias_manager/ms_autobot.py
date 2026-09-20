@@ -482,7 +482,7 @@ def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420
 if __name__ == "__main__":
     # 测试: python3 ms_autobot.py "邮箱" "密码"
     email = sys.argv[1] if len(sys.argv) > 1 else "shhxdo6759@outlook.com"
-    pwd = sys.argv[2] if len(sys.argv) > 2 else "rwgj1211"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
     ok, alias, msg = create_alias(email, pwd)
     print(f"RESULT ok={ok} alias={alias}")
     print(f"DETAIL {msg}")
