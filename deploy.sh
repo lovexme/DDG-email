@@ -15,11 +15,14 @@ if [ ! -f .env ]; then
   exit 0
 fi
 
-if grep -qE 'REPLACE_WITH_|YOUR_|YOUR-CF|YOUR-VISION' .env; then
-  echo "!! .env 中仍有未替换的占位符（REPLACE_WITH_*/YOUR_*），拒绝启动。"
-  echo "!! 请编辑 .env 填完所有配置项后重试。"
-  exit 1
-fi
+while IFS='=' read -r key template_value; do
+  case "$key" in ''|\#*) continue ;; esac
+  value=$(grep -E "^${key}=" .env | tail -n 1 | cut -d= -f2-)
+  if [ -z "$value" ] || printf '%s' "$value" | grep -qE 'REPLACE_WITH_|YOUR_|YOUR-CF|YOUR-VISION|\[REDACTED_'; then
+    echo "!! .env 的必填项 ${key} 未填写或仍为占位符，拒绝启动。"
+    exit 1
+  fi
+done < <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' .env.example)
 
 echo "==> [2/4] 安装 Python 依赖"
 $PY -m pip install -q --upgrade pip

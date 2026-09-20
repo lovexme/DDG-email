@@ -54,7 +54,7 @@ _COUNTRY_PROFILES = {
 _DEFAULT_PROFILE = {"locale": "en-US", "timezones": ["UTC"], "languages": [["en-US", "en"]], "weight": 1.0}
 
 # 持久化指纹库（账号 → 指纹 dict）
-_STATE_DIR = "/root/ms_alias_manager/.fingerprints"
+_STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".fingerprints")
 _STATE_FILE = os.path.join(_STATE_DIR, "assigned.json")
 
 

@@ -84,9 +84,9 @@ MMGE_MODEL = "agnes-3.0-flash"
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 
 # Cloudflare 域名邮箱（自建 worker，比 fmail 公共站稳定）
-CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
-CF_ADMIN_TOKEN = "cfadmin"
-CF_DOMAIN = "rs-hub.com"
+CF_API_URL = os.getenv("DDG_CF_API_URL", "[REDACTED_CF_API_URL]")
+CF_ADMIN_TOKEN = os.getenv("DDG_CF_ADMIN_TOKEN", "[REDACTED_CF_ADMIN_TOKEN]")
+CF_DOMAIN = os.getenv("DDG_CF_DOMAIN", "YOUR_CF_DOMAIN")
 CF_PROXY = "socks5h://127.0.0.1:1080"
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
@@ -380,7 +380,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         for email, source in rows:
             email = (email or "").lower()
             is_outlook = conn.execute("SELECT 1 FROM outlook_accounts WHERE email=?", (email,)).fetchone()
-            source = "outlook" if is_outlook else (source or ("cf" if email.endswith("@rs-hub.com") else "fmail"))
+            source = "outlook" if is_outlook else (source or ("cf" if email.endswith("@" + CF_DOMAIN) else "fmail"))
             conn.execute("INSERT OR IGNORE INTO bind_mailboxes(email,source,credential,created_at,health_status,health_reason) VALUES(?,?,?,?,?,?)",
                          (email, source, "", "", "unknown" if source == "tempmail" else "", "历史 Temp-Mail 未保存 token" if source == "tempmail" else ""))
         # 旧表曾按 attempts 回填，Outlook +tag 可能被旧 attempt 覆盖为 fmail；以主号库基底邮箱为准纠正。
@@ -528,7 +528,7 @@ def _bad_binds_from_gpt() -> set:
     import sqlite3 as _sq
     import re as _re
     bad: set = set()
-    p = "/root/.openclaw/workspace/gpt-outlook-register/webui/webui.db"
+    p = os.getenv("DDG_GPT_WEBUI_DB", "[REDACTED_GPT_WEBUI_DB_PATH]")
     if not os.path.exists(p):
         return bad
     try:

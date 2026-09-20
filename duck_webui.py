@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """DDG 邮箱池 WebUI —— CF 生成绑定邮箱 → 多线程注册 DDG 账号 → 批量生成 @duck.com 地址 → 接码池。
 
-独立端口 5910。核心逻辑复用 /root/duck_pool/duck_pool.py。
+独立端口 5910。核心逻辑复用脚本同目录的 duck_pool.py。
 
 功能：
   - 账号池：列表 / 多线程注册（选出口代理数）
@@ -32,10 +32,8 @@ from pydantic import BaseModel, Field
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "duck_webui.json")
 
-# 脚本所在目录优先（防止旧版 /root/duck_pool 遮蔽新版代码），再回退旧路径
+# 脚本所在目录优先，确保加载同一发布目录的核心模块。
 sys.path.insert(0, ROOT)
-if os.path.isdir("/root/duck_pool") and ROOT != "/root/duck_pool":
-    sys.path.append("/root/duck_pool")
 import duck_pool
 from duck_pool import _HTTP, api_generate_address, _db, db_add_address, db_unused_count, db_extract_addresses
 
@@ -43,9 +41,9 @@ app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
 
 # ── 配置（可前端修改） ──
 DEFAULT_CONFIG = {
-    "cf_api_url": "https://cf-temp-mail-101122.101122xyz.workers.dev",
-    "cf_admin_token": "cfadmin",
-    "cf_domain": "rs-hub.com",
+    "cf_api_url": "[REDACTED_CF_API_URL]",
+    "cf_admin_token": "[REDACTED_CF_ADMIN_TOKEN]",
+    "cf_domain": "YOUR_CF_DOMAIN",
     "cf_proxy": "socks5h://127.0.0.1:1080",
     "proxies": ["socks5://127.0.0.1:1080", "socks5://127.0.0.1:1081",
                 "socks5://127.0.0.1:1082", "socks5://127.0.0.1:1084",
@@ -1041,7 +1039,7 @@ def _api_inbox_impl(address: str):
     cfg = load_config()
     meta = conn.execute("SELECT source, credential FROM bind_mailboxes WHERE email=?", (bind_email,)).fetchone()
     # 老数据按 accounts/attempts 与域名回退判断；新注册一律有 bind_mailboxes 记录。
-    source = (meta[0] if meta else "") or ("cf" if dom in ("rs-hub.com", "101122.xyz") else "")
+    source = (meta[0] if meta else "") or ("cf" if dom in (duck_pool.CF_DOMAIN, "[REDACTED_CF_LEGACY_DOMAIN]") else "")
     credential = meta[1] if meta else ""
     if not source:
         ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()
@@ -1293,7 +1291,7 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
 def _plus_split_one(base: str, tag: str, proxy: str):
     """单个基底号 +tag 分裂（内联，复用 duck_pool 注册链路 + plus_register_batch 收信）。"""
     import sys as _sys
-    _sys.path.insert(0, "/root/duck_pool")
+    _sys.path.insert(0, ROOT)
     import plus_register_batch as prb
     return prb.register_one_plus(base, tag, proxy)
 
@@ -1347,9 +1345,9 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
               AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
               AND (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email) < 10
               AND o.email NOT IN (
-                  'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
-                  'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
-                  'ddsuq7769@outlook.com')
+                  '[REDACTED_OUTLOOK_1]','[REDACTED_OUTLOOK_2]',
+                  '[REDACTED_OUTLOOK_3]','[REDACTED_OUTLOOK_4]',
+                  '[REDACTED_OUTLOOK_5]')
             ORDER BY (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email) ASC
         """).fetchall()]
     conn.close()
@@ -1371,7 +1369,7 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
         t0 = time.time()
         try:
             import sys as _sys
-            _sys.path.insert(0, "/root/ms_alias_manager")
+            _sys.path.insert(0, os.path.join(ROOT, "ms_alias_manager"))
             from ms_autobot import create_alias, gen_alias_prefix
             conn = _db()
             row = conn.execute("SELECT password FROM outlook_accounts WHERE email=?", (base,)).fetchone()
@@ -1580,9 +1578,9 @@ def api_outlook_alias_stats():
         WHERE o.status='done' AND o.email NOT LIKE '%+%'
           AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
           AND o.email NOT IN (
-              'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
-              'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
-              'ddsuq7769@outlook.com')
+              '[REDACTED_OUTLOOK_1]','[REDACTED_OUTLOOK_2]',
+              '[REDACTED_OUTLOOK_3]','[REDACTED_OUTLOOK_4]',
+              '[REDACTED_OUTLOOK_5]')
     """).fetchall()]
     # 「当前可创建」= 未满10（与 _alias_gen_worker 自动筛选一致，用于 gen_available）
     create_bases = [b for b in all_bases if conn.execute(

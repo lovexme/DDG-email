@@ -43,8 +43,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
 # duck_pool 路径（用于读恢复邮箱验证码）
-DUCK_POOL_DIR = "/root/duck_pool"
-READ_CODE_SCRIPT = "/root/ms_alias_manager/read_ms_code.py"  # 独立读码脚本
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+DUCK_POOL_DIR = REPO_ROOT
+READ_CODE_SCRIPT = os.path.join(HERE, "read_ms_code.py")  # 独立读码脚本
 
 
 def gen_alias_prefix(base: str) -> str:
@@ -81,7 +83,7 @@ def _get_inbox_latest_ts() -> str:
     """查恢复邮箱收件箱最新邮件时间（ISO），作为发码前基线。"""
     try:
         out = subprocess.run(
-            ["python3", "/root/ms_alias_manager/inbox_latest_ts.py"],
+            ["python3", os.path.join(HERE, "inbox_latest_ts.py")],
             capture_output=True, text=True, timeout=45, cwd=DUCK_POOL_DIR,
         )
         ts = out.stdout.strip()
@@ -491,7 +493,7 @@ def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420
 
 if __name__ == "__main__":
     # 测试: python3 ms_autobot.py "邮箱" "密码"
-    email = sys.argv[1] if len(sys.argv) > 1 else "shhxdo6759@outlook.com"
+    email = sys.argv[1] if len(sys.argv) > 1 else "example@outlook.com"
     pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
     ok, alias, msg = create_alias(email, pwd)
     print(f"RESULT ok={ok} alias={alias}")

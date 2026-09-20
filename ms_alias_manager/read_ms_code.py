@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """读取恢复邮箱收件箱，提取微软验证码。
 
-恢复邮箱地址统一配置在 /root/ms_alias_manager/config.py 的 RECOVERY_EMAIL
+恢复邮箱地址统一配置在本目录 config.py 的 RECOVERY_EMAIL
 （单一配置源，勿在本文件硬编码）。
 """
 import json
@@ -11,10 +11,12 @@ import sys
 import urllib.parse
 import urllib.request
 
-sys.path.insert(0, "/root/duck_pool")
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+sys.path.insert(0, REPO_ROOT)
 import duck_pool
 
-sys.path.insert(0, "/root/ms_alias_manager")
+sys.path.insert(0, HERE)
 from config import RECOVERY_EMAIL
 
 EMAIL = RECOVERY_EMAIL

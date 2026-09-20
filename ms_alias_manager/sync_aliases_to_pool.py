@@ -10,8 +10,10 @@ import sys
 import time
 from datetime import datetime
 
-ALIAS_DB = "/root/ms_alias_manager/alias_manager.db"
-POOL_DB = "/root/duck_pool/duck_pool.db"
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+ALIAS_DB = os.path.join(HERE, "alias_manager.db")
+POOL_DB = os.path.join(REPO_ROOT, "duck_pool.db")
 
 def main():
     conn_alias = sqlite3.connect(ALIAS_DB, timeout=30)

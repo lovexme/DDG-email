@@ -19,7 +19,7 @@ from email.utils import parsedate_to_datetime
 import urllib.parse
 import urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, "/root/ms_alias_manager")   # flock_utils 跨进程锁
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))   # flock_utils 跨进程锁
 import flock_utils
 import duck_pool
 duck_pool.setup_logging(logging.INFO)
@@ -510,7 +510,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             return False, "创建别名租约被其他进程占用"
         reserved_alias = ""
         try:
-            sys.path.insert(0, "/root/ms_alias_manager")
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))
             from ms_autobot import create_alias, gen_alias_prefix
             prefix = gen_alias_prefix(base)
             reserved, detail = _reserve_alias_pending(base, prefix)
@@ -634,7 +634,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                 except TimeoutError:
                     logger.info(f"[{base}] 二次收信超时，走网页收信（仍保留 user={user}）")
                     try:
-                        sys.path.insert(0, "/root/ms_alias_manager")
+                        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))
                         from ms_webmail import fetch_otp_web
                         ok_w, otp, detail_w = fetch_otp_web(base, password, "duckduckgo.com", wait_s=120)
                         if not ok_w or not otp:

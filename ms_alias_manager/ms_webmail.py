@@ -17,7 +17,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-sys.path.insert(0, "/root/ms_alias_manager")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ms_autobot import (
     PROXIES, CHROMIUM, UA,
     _get_inbox_latest_ts, _read_code, _enter_code, _load_used_codes, dbg,
@@ -274,7 +274,7 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
 
 
 if __name__ == "__main__":
-    email = sys.argv[1] if len(sys.argv) > 1 else "ddsuq7769@outlook.com"
+    email = sys.argv[1] if len(sys.argv) > 1 else "example@outlook.com"
     pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
     dom = sys.argv[3] if len(sys.argv) > 3 else "duckduckgo.com"
     ok, otp, detail = fetch_otp_web(email, pwd, dom, wait_s=45)

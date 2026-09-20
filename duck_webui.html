@@ -224,7 +224,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="tstat"><b id="stAddr">-</b><span>地址总数</span></div>
     <div class="tstat"><b id="stFree" style="color:var(--acc)">-</b><span>未用</span></div>
   </div>
-  <div class="dom"><i></i>当前域名 <b>rs-hub.com</b><em>5s 轮询</em></div>
+  <div class="dom"><i></i>当前域名 <b>[REDACTED_DOMAIN]</b><em>5s 轮询</em></div>
 </header>
 <div class="shell">
 <aside class="side" ondblclick="closeSidebar()">
@@ -236,7 +236,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <li><button class="tab" data-p="tasks"><span class="no">04</span>任务</button></li>
     <li><button class="tab" data-p="config"><span class="no">05</span>配置</button></li>
   </ul>
-  <div class="foot">DUCK MAIL POOL<br>出口 1099 · 住宅链<br>绑定域 rs-hub.com</div>
+  <div class="foot">DUCK MAIL POOL<br>出口 [REDACTED_PORT] · 住宅链<br>绑定域 [REDACTED_DOMAIN]</div>
 </aside>
 <main class="main">
 <!-- ===== 页 1：子号邮箱池 ===== -->
@@ -298,7 +298,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="hd"><span class="idx">F-05</span><h2>反向别名生成</h2><span class="tip">duck 私有地址 → 转发收件人</span></div>
     <div class="bd">
       <div class="frow">
-        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@rs-hub.com"></div>
+        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@example.invalid"></div>
         <div class="field"><label>duck 用户名 <b>aliasDuckUser</b></label><input type="text" id="aliasDuckUser" class="input-m" value="duckabc12345"></div>
         <button class="btn" onclick="genAlias()">生成</button>
         <div class="muted" style="flex:1;min-width:220px;margin-top:6px" id="aliasResult"></div>
@@ -610,7 +610,7 @@ async function loadCfg(){
 // 配置页默认源下拉：禁用未启用方案对应的 option，避免「默认源名不副实」
 function syncCfgMailSourceOptions(){
   const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, tempmail:true, fmail:true};
-  const map = {cf:'CF Worker 临时邮箱 (rs-hub.com)', outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
+  const map = {cf:'CF Worker 临时邮箱 ([REDACTED_DOMAIN])', outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
   const sel = $('#cfgMailSource');
   sel.innerHTML = Object.keys(map).map(k => `<option value="${k}" ${enabled[k] === false ? 'disabled' : ''}>${map[k]}</option>`).join('');
   if (CFG && CFG.mail_source && enabled[CFG.mail_source] !== false) sel.value = CFG.mail_source;

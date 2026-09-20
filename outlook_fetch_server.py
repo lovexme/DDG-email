@@ -296,8 +296,8 @@ def _poll_once(base_email: str, target_email: str, want_username: str,
             if "+" in target_lower.split("@")[0]:
                 local_t, dom_t = target_lower.split("@", 1)
                 target_base = f"{local_t.split('+')[0]}@{dom_t}"
-            # 点号变体：Graph 可能保留原样（deborah.brown668th@outlook.com），
-            # 而调用方按基底（deborahbrown668th@outlook.com）查——本地部分去点后匹配
+            # 点号变体：Graph 可能保留原样（example.user@outlook.com），
+            # 而调用方按基底（exampleuser@outlook.com）查——本地部分去点后匹配
             def _no_dot_local(addr: str) -> str:
                 local, _, dom = addr.partition("@")
                 return f"{local.replace('.', '')}@{dom}"
