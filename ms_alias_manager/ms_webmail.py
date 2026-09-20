@@ -10,6 +10,7 @@
     ok, otp_or_link, detail = fetch_otp_web("email", "pwd", sender_domain="duckduckgo.com", wait_s=60)
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from ms_autobot import (
     _get_inbox_latest_ts, _read_code, _enter_code, _load_used_codes, dbg,
 )
 from config import RECOVERY_EMAIL
+from flock_utils import acquire_flock, release_flock
 
 MAIL_URL = "https://outlook.live.com/mail/0/"
 
@@ -68,93 +70,114 @@ def _login(page, email: str, password: str) -> bool:
                 pass
         # Verify your email / Enter your code（自动读码）→ 优先 Use your password 绕过
         if "Verify your email" in body:
+            lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not lock_fd:
+                dbg("webmail 恢复邮箱锁超时")
+                continue
             try:
-                l = page.locator('text="Use your password"').first
-                if l.count():
-                    l.click()
-                    dbg("webmail 点击 Use your password")
-                    time.sleep(5)
-                    continue
-            except Exception:
-                pass
-            try:
-                page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
-                since = _get_inbox_latest_ts()
-                dbg(f"since={since}")
-                page.locator('button[type=submit]:has-text("Send code")').first.click()
-                time.sleep(12)
-            except Exception:
-                since = ""
-            code = ""
-            for _ in range(14):
-                code = _read_code(last_code, since)
-                if code:
-                    last_code = code
-                    break
-                time.sleep(8)
-            if code:
                 try:
-                    _enter_code(page, code)
+                    l = page.locator('text="Use your password"').first
+                    if l.count():
+                        l.click()
+                        dbg("webmail 点击 Use your password")
+                        time.sleep(5)
+                        continue
                 except Exception:
                     pass
-            continue
-        if "Enter your code" in body:
-            code = ""
-            # 先尝试读码（页面到达此步骤时可能刚发过码）
-            since = _get_inbox_latest_ts()
-            for _ in range(6):
-                code = _read_code(last_code, since)
-                if code:
-                    last_code = code
-                    break
-                time.sleep(8)
-            if not code:
-                # 无新码 → 点 Resend code 重新发码
                 try:
-                    b = page.locator('button:has-text("Resend code"), a:has-text("Resend code")').first
-                    if b.count():
-                        b.click()
-                        dbg("点击 Resend code")
-                        time.sleep(6)
-                        since = _get_inbox_latest_ts()
+                    page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
+                    since = _get_inbox_latest_ts()
+                    dbg(f"since={since}")
+                    page.locator('button[type=submit]:has-text("Send code")').first.click()
+                    time.sleep(12)
                 except Exception:
-                    pass
-                for _ in range(10):
+                    since = ""
+                code = ""
+                for _ in range(14):
                     code = _read_code(last_code, since)
                     if code:
                         last_code = code
                         break
                     time.sleep(8)
-            if code:
-                try:
-                    _enter_code(page, code)
-                except Exception:
-                    pass
-            continue
-        if "protect your account" in body:
-            try:
-                page.locator('button[type=submit]:has-text("Add email")').first.click()
-                time.sleep(6)
-                inp = page.locator("input:visible:not([type=submit]):not([type=hidden])").first
-                inp.fill(RECOVERY_EMAIL, timeout=10000)
-                since = _get_inbox_latest_ts()
-                page.locator('button:has-text("Next")').first.click()
-                time.sleep(12)
-            except Exception:
-                since = ""
-            code = ""
-            for _ in range(14):
-                code = _read_code(last_code, since)
                 if code:
-                    last_code = code
-                    break
-                time.sleep(8)
-            if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+                continue
+            finally:
+                release_flock(lock_fd)
+        if "Enter your code" in body:
+            lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not lock_fd:
+                dbg("webmail 恢复邮箱锁超时")
+                continue
+            try:
+                code = ""
+                # 先尝试读码（页面到达此步骤时可能刚发过码）
+                since = _get_inbox_latest_ts()
+                for _ in range(6):
+                    code = _read_code(last_code, since)
+                    if code:
+                        last_code = code
+                        break
+                    time.sleep(8)
+                if not code:
+                    # 无新码 → 点 Resend code 重新发码
+                    try:
+                        b = page.locator('button:has-text("Resend code"), a:has-text("Resend code")').first
+                        if b.count():
+                            b.click()
+                            dbg("点击 Resend code")
+                            time.sleep(6)
+                            since = _get_inbox_latest_ts()
+                    except Exception:
+                        pass
+                    for _ in range(10):
+                        code = _read_code(last_code, since)
+                        if code:
+                            last_code = code
+                            break
+                        time.sleep(8)
+                if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+                continue
+            finally:
+                release_flock(lock_fd)
+        if "protect your account" in body:
+            lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not lock_fd:
+                dbg("webmail 恢复邮箱锁超时")
+                continue
+            try:
                 try:
-                    _enter_code(page, code)
+                    page.locator('button[type=submit]:has-text("Add email")').first.click()
+                    time.sleep(6)
+                    inp = page.locator("input:visible:not([type=submit]):not([type=hidden])").first
+                    inp.fill(RECOVERY_EMAIL, timeout=10000)
+                    since = _get_inbox_latest_ts()
+                    page.locator('button:has-text("Next")').first.click()
+                    time.sleep(12)
                 except Exception:
-                    pass
-            continue
+                    since = ""
+                code = ""
+                for _ in range(14):
+                    code = _read_code(last_code, since)
+                    if code:
+                        last_code = code
+                        break
+                    time.sleep(8)
+                if code:
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+                continue
+            finally:
+                release_flock(lock_fd)
         time.sleep(4)
     return False
 

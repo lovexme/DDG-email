@@ -224,8 +224,10 @@ def _graph_list_messages(access_token: str, folder: str, timeout: float = 12) ->
 
 # ── 邮件过滤与 token 提取 ──
 def _sender_domain_matches(from_addr: str, domains: tuple) -> bool:
-    fl = (from_addr or "").lower()
-    return any(d in fl for d in domains)
+    _, sep, from_domain = (from_addr or "").strip().lower().rpartition("@")
+    if not sep or not from_domain:
+        return False
+    return any(from_domain == d or from_domain.endswith("." + d) for d in domains)
 
 
 def _extract_token(body_text: str) -> str:
@@ -265,11 +267,13 @@ def _poll_once(base_email: str, target_email: str, want_username: str,
     # 1. 锁内确保 access_token 有效（刷新临界区）
     with state.lock:
         access_token = _refresh_access_token(state, base_email)
-    # 2. 锁外轮询（幂等读，不占锁）
-    now = time.time()
-    if now - state.last_poll_at < MIN_POLL_INTERVAL:
-        time.sleep(MIN_POLL_INTERVAL - (now - state.last_poll_at))
-    state.last_poll_at = time.time()
+    # 2. 轮询节流也在同一邮箱锁内，避免并发请求绕过最小间隔。
+    with state.lock:
+        now = time.time()
+        wait_for = MIN_POLL_INTERVAL - (now - state.last_poll_at)
+        if wait_for > 0:
+            time.sleep(wait_for)
+        state.last_poll_at = time.time()
     # 遍历所有 folder 收集候选，优先返回带 token 的邮件（验证邮件 vs 欢迎邮件）
     candidates: list[dict] = []
     for folder in GRAPH_FOLDERS:
@@ -315,7 +319,8 @@ def _poll_once(base_email: str, target_email: str, want_username: str,
                 if issued_after and received_ts and received_ts < issued_after:
                     continue
             except Exception:
-                pass
+                if issued_after:
+                    continue
             body_obj = msg.get("body") or {}
             body_text = body_obj.get("content", "") or msg.get("bodyPreview", "")
             if want_username and want_username not in body_text:
@@ -371,12 +376,23 @@ async def outlook_fetch(req: Request):
         body = await req.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "invalid_request"}, status_code=400)
-    raw_email = (body.get("email") or "").strip().lower()
-    want_username = (body.get("want_username") or "").strip()
-    timeout = int(body.get("timeout") or DEFAULT_TIMEOUT)
-    timeout = max(10, min(MAX_TIMEOUT, timeout))
-    issued_after = float(body.get("issued_after") or 0)
-    domains = tuple((body.get("sender_domains") or ["email.z.ai", "openai.com"]))
+    raw_email_value = body.get("email")
+    if raw_email_value is not None and not isinstance(raw_email_value, str):
+        return JSONResponse({"ok": False, "error": "invalid_request", "message": "bad email"}, status_code=400)
+    raw_email = (raw_email_value or "").strip().lower()
+    want_username_value = body.get("want_username")
+    if want_username_value is not None and not isinstance(want_username_value, str):
+        return JSONResponse({"ok": False, "error": "invalid_request", "message": "bad want_username"}, status_code=400)
+    want_username = (want_username_value or "").strip()
+    try:
+        timeout = max(10, min(MAX_TIMEOUT, int(body.get("timeout") or DEFAULT_TIMEOUT)))
+        issued_after = float(body.get("issued_after") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "invalid_request", "message": "bad timeout or issued_after"}, status_code=400)
+    raw_domains = body.get("sender_domains", ["email.z.ai", "openai.com"])
+    if not isinstance(raw_domains, list) or not raw_domains or any(not isinstance(d, str) or not d.strip() for d in raw_domains):
+        return JSONResponse({"ok": False, "error": "invalid_request", "message": "bad sender_domains"}, status_code=400)
+    domains = tuple(d.strip().lower() for d in raw_domains)
     if not raw_email or "@" not in raw_email:
         return JSONResponse({"ok": False, "error": "invalid_request", "message": "bad email"}, status_code=400)
 

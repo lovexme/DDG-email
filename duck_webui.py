@@ -627,7 +627,21 @@ def index():
 
 @app.get("/api/config")
 def api_config():
-    return {"ok": True, "config": load_config()}
+    return {"ok": True, "config": _redact_config(load_config())}
+
+
+_CONFIG_SECRET_KEYS = ("cf_admin_token", "extract_token")
+
+
+def _redact_config(cfg: dict) -> dict:
+    c = dict(cfg)
+    for key in _CONFIG_SECRET_KEYS:
+        if c.get(key):
+            c[key] = "***"
+    vision = c.get("vision")
+    if isinstance(vision, dict) and vision.get("api_key"):
+        c["vision"] = {**vision, "api_key": "***"}
+    return c
 
 
 class ConfigReq(BaseModel):
@@ -636,8 +650,19 @@ class ConfigReq(BaseModel):
 
 @app.post("/api/config")
 def api_save_config(req: ConfigReq):
-    cfg = load_config()
+    old_cfg = load_config()
+    cfg = dict(old_cfg)
     cfg.update(req.config)
+    for key in _CONFIG_SECRET_KEYS:
+        if str(cfg.get(key, "")).strip() in ("", "***"):
+            cfg[key] = old_cfg.get(key, "")
+    vision = cfg.get("vision")
+    old_vision = old_cfg.get("vision") or {}
+    if isinstance(vision, dict):
+        merged_vision = {**old_vision, **vision}
+        if str(merged_vision.get("api_key", "")).strip() in ("", "***"):
+            merged_vision["api_key"] = old_vision.get("api_key", "")
+        cfg["vision"] = merged_vision
     # 归一化 mail_sources_enabled：强制 4 键 bool，防非 dict/字符串 "false" 混入
     ms = cfg.get("mail_sources_enabled")
     if not isinstance(ms, dict):
@@ -653,7 +678,7 @@ def api_save_config(req: ConfigReq):
              if cfg["mail_sources_enabled"].get(s, True)),
             cur)
     save_config(cfg)
-    return {"ok": True, "config": cfg}
+    return {"ok": True, "config": _redact_config(cfg)}
 
 
 @app.get("/api/accounts")
@@ -714,11 +739,16 @@ def api_accounts_check(req: AcctCheckReq):
         results = {}
         for i, u in enumerate(us):
             row = conn.execute(
-                "SELECT access_token, COALESCE(status,'') FROM accounts WHERE username=?", (u,)).fetchone()
+                "SELECT access_token, COALESCE(status,''), COALESCE(addr_cooldown_until,0) "
+                "FROM accounts WHERE username=?", (u,)).fetchone()
             if not row or not row[0]:
                 results[u] = {"status": "bad", "detail": "无 token"}
                 continue
             old_st = row[1]
+            cooldown_until = row[2] or 0
+            if cooldown_until > time.time():
+                results[u] = {"status": old_st or "unknown", "detail": "子号冷却中（额度满，次日恢复）"}
+                continue
             px = proxies[i % len(proxies)].replace("socks5://", "socks5h://")  # 轮换出口
             try:
                 http = duck_pool._HTTP(px)
@@ -730,7 +760,12 @@ def api_accounts_check(req: AcctCheckReq):
                     except Exception:
                         pass
                 elif code == 403:
-                    st, detail = "banned", "被封禁/拒绝"
+                    low = str(d).lower()
+                    if any(word in low for word in ("quota", "reach", "limit")):
+                        st, detail = old_st or "unknown", "额度满（标记子号冷却，次日恢复）"
+                        _mark_addr_cooldown(u)
+                    else:
+                        st, detail = "banned", "被封禁/拒绝"
                 elif code == 401:
                     st, detail = "bad", "token 失效"
                 elif code == 0 or code == 429 or code >= 500:
@@ -752,8 +787,8 @@ def api_accounts_check(req: AcctCheckReq):
 
 
 class RegisterReq(BaseModel):
-    count: int = 1
-    proxies: Optional[list[str]] = None
+    count: int = Field(1, ge=1, le=1000)
+    proxies: Optional[list[str]] = Field(None, max_length=50)
     mail_source: str = "cf"   # cf | fmail | outlook | tempmail
 
 
@@ -772,8 +807,11 @@ def api_register(req: RegisterReq):
     proxies = [p for p in proxies if p.strip()]
     if not proxies:
         raise HTTPException(400, "请配置出口代理列表")
-    if req.count < 1:
-        raise HTTPException(400, "count 至少为 1")
+    if len(proxies) > 50:
+        raise HTTPException(400, "代理列表最多 50 条")
+    bad = [p for p in proxies if len(p) > 200 or not p.startswith(("http://", "https://", "socks5://", "socks5h://"))]
+    if bad:
+        raise HTTPException(400, f"代理格式不合法: {bad[0][:60]}（需 http(s)/socks5 前缀）")
     task = Task("register", f"注册 {req.count} 个 DDG 账号", req.count)
     # 预分配代理：每个任务轮换出口
     _start_task(task, _run_register_batch, req.count, proxies, req.mail_source)
@@ -865,7 +903,14 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         task.add_log(f"[!] 名额 {i + 1} 重试 {MAX_TRY} 次仍失败: {last_err[:120]}")
         task.bump(fail=1, done=1)
 
-    with ThreadPoolExecutor(max_workers=min(count, int(load_config().get("concurrency", 6)))) as ex:
+    try:
+        configured = load_config().get("concurrency", 6)
+        concurrency = int(configured) if configured is not None else 6
+    except (TypeError, ValueError):
+        configured, concurrency = None, 6
+    concurrency = max(1, min(concurrency, 20))
+    task.add_log(f"注册并发 {concurrency}（配置值 {configured!r}，钳制范围 1-20）")
+    with ThreadPoolExecutor(max_workers=min(count, concurrency)) as ex:
         futs = [ex.submit(_try_one, i) for i in range(count)]
         for f in futs:
             f.result()
@@ -893,6 +938,10 @@ class GenReq(BaseModel):
 def api_gen_addresses(req: GenReq):
     if req.count < 1 or req.count > 10000:
         raise HTTPException(400, "count 范围 1-10000")
+    with TASKS_LOCK:
+        running = [t for t in TASKS.values() if t.kind == "gen" and t.status == "running"]
+    if running:
+        raise HTTPException(409, f"已有产号任务在跑（task={running[0].id}），请等它完成或先停止")
     task = Task("gen", f"生成 {req.count} 个地址", req.count)
     _start_task(task, _gen_addresses_wrapper, req.count)
     return {"ok": True, "task_id": task.id}
@@ -1314,6 +1363,10 @@ def api_outlook_plus_stats():
 @app.post("/api/outlook/plus_split")
 def api_outlook_plus_split(req: PlusSplitReq):
     """一键 +tag 分裂母号：对 done 基底号批量生成 +别名 母号。"""
+    with TASKS_LOCK:
+        running = [t for t in TASKS.values() if t.kind == "plus_split" and t.status == "running"]
+    if running:
+        raise HTTPException(409, f"已有 +tag 分裂任务在跑（task={running[0].id}），请等它完成或先停止")
     task = Task("plus_split", "Outlook +tag 分裂母号", 0)
     _start_task(task, _plus_split_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099")
     return {"ok": True, "task_id": task.id, "total": task.total}
@@ -1502,10 +1555,14 @@ def _alias_register_one(alias_id: int, base_email: str, alias_email: str, proxy:
     # 失败 → 回滚 ready 供下次重试。UPDATE ... WHERE status='in_use' 保持认领者语义。
     conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
     try:
-        new_status = "used" if ok else "ready"
+        pending = (not ok) and str(detail).startswith("account_saved_alias_mark_pending")
+        new_status = "used" if (ok or pending) else "ready"
         conn.execute("UPDATE outlook_aliases SET status=? WHERE id=? AND status='in_use'",
                      (new_status, alias_id))
         conn.commit()
+        if pending:
+            ok = True
+            detail = f"注册成功但别名 used 标记失败（已保留 used，勿重复注册）: {str(detail)[:80]}"
     except Exception:
         pass
     finally:

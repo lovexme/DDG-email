@@ -432,20 +432,27 @@ def _create_alias_on_page(page, prefix: str) -> tuple[bool, str]:
                 return False, f"提交失败: {str(e)[:80]}"
         # 中途又被安全验证拦截（创建别名也可能触发）
         if "Enter your code" in body or "Verify your email" in body:
-            dbg("中途安全验证")
-            code = ""
-            for _ in range(14):
-                code = _read_code()
+            lock_fd = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not lock_fd:
+                dbg("中途安全验证恢复邮箱锁超时")
+                continue
+            try:
+                dbg("中途安全验证")
+                code = ""
+                for _ in range(14):
+                    code = _read_code()
+                    if code:
+                        dbg(f"mid code {code}")
+                        break
+                    time.sleep(8)
                 if code:
-                    dbg(f"mid code {code}")
-                    break
-                time.sleep(8)
-            if code:
-                try:
-                    _enter_code(page, code)
-                except Exception:
-                    pass
-            continue
+                    try:
+                        _enter_code(page, code)
+                    except Exception:
+                        pass
+                continue
+            finally:
+                flock_utils.release_flock(lock_fd)
         time.sleep(4)
     return False, "重试耗尽"
 

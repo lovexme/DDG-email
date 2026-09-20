@@ -461,7 +461,9 @@ def register_one_plus(base, tag, proxy):
             if not at:
                 last_err = f"access_token 空: {str(d)[:120]}"
                 break
+            duck_pool.bind_mailbox_upsert(plus_email, "outlook", password)
             duck_pool.db_add_account(user, plus_email, at)
+            duck_pool.attempt_record(user, plus_email, "done", proxy, "outlook")
             return True, f"{user}@duck.com 绑定 {plus_email}"
         except TimeoutError:
             # 确认信超时：DDG 已创建账号但邮件未到（可能是该基底+别名被投递延迟/拦截）
@@ -657,17 +659,24 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             if not at:
                 last_err = f"access_token 空: {str(d)[:120]}"
                 break
+            duck_pool.bind_mailbox_upsert(reg_email, "outlook", password)
             duck_pool.db_add_account(user, reg_email, at)
-            # 标记别名为 used，防止重复使用（在 outlook_aliases 里）
+            duck_pool.attempt_record(user, reg_email, "done", proxy, "outlook")
+            conn_mark = None
             try:
                 conn_mark = sqlite3.connect(DB, timeout=30)
-                conn_mark.execute(
+                cur = conn_mark.execute(
                     "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status='ready'",
                     (reg_email,))
+                if cur.rowcount != 1:
+                    raise RuntimeError("别名状态不是 ready，拒绝标记为 used")
                 conn_mark.commit()
-                conn_mark.close()
             except Exception as e:
-                logger.warning(f"[{base}] 标记别名 used 失败: {e}")
+                logger.warning(f"[{base}] 注册已入库，但标记别名 used 失败，待恢复: {type(e).__name__}: {e}")
+                return False, f"account_saved_alias_mark_pending: {type(e).__name__}"
+            finally:
+                if conn_mark:
+                    conn_mark.close()
             return True, f"{user}@duck.com 绑定 {reg_email}（别名）"
         except TimeoutError:
             last_err = "mail_timeout"

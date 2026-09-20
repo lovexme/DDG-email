@@ -533,12 +533,15 @@ def _bad_binds_from_gpt() -> set:
         return bad
     try:
         c = _sq.connect(f"file:{p}?mode=ro", uri=True)
-        rows = c.execute(
-            "SELECT error, started_at FROM runs "
-            "WHERE status='failed' AND error LIKE '%OTP timeout%' "
-            "AND error LIKE '%bind=%'").fetchall()
-        c.close()
         now = time.time()
+        try:
+            rows = c.execute(
+                "SELECT error, started_at FROM runs "
+                "WHERE status='failed' AND started_at>=? "
+                "AND error LIKE '%OTP timeout%' AND error LIKE '%bind=%'",
+                (now - 86400,)).fetchall()
+        finally:
+            c.close()
         tally: dict = {}   # bind -> [count, max_started_at]
         for (err, ts) in rows:
             m = _re.search(r"bind=([\w.+-]+@[\w.-]+)", err or "")
@@ -1098,18 +1101,21 @@ def cf_create_email(proxy: str = CF_PROXY) -> str:
     """POST /admin/new_address 创建邮箱，返回 email 地址。"""
     import requests
     s = _cf_session(proxy)
-    local = "duk" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
-    r = s.post(
-        f"{CF_API_URL}/admin/new_address",
-        data=json.dumps({"enablePrefix": True, "name": local, "domain": CF_DOMAIN}),
-        timeout=20)
-    if r.status_code != 200:
-        raise RuntimeError(f"CF new_address 失败 {r.status_code}: {r.text[:200]}")
-    d = r.json()
-    email = d.get("address") or d.get("email") or ""
-    if not email:
-        raise RuntimeError(f"CF new_address 响应缺地址: {d}")
-    return email
+    try:
+        local = "duk" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+        r = s.post(
+            f"{CF_API_URL}/admin/new_address",
+            data=json.dumps({"enablePrefix": True, "name": local, "domain": CF_DOMAIN}),
+            timeout=20)
+        if r.status_code != 200:
+            raise RuntimeError(f"CF new_address 失败 {r.status_code}: {r.text[:200]}")
+        d = r.json()
+        email = d.get("address") or d.get("email") or ""
+        if not email:
+            raise RuntimeError(f"CF new_address 响应缺地址: {d}")
+        return email
+    finally:
+        s.close()
 
 
 def _decode_mail_raw(raw) -> str:
@@ -1132,45 +1138,48 @@ def cf_wait_confirm_mail(email: str, proxy: str = CF_PROXY,
     """
     import requests
     s = _cf_session(proxy)
-    deadline = time.time() + timeout
-    seen: set[str] = set()
-    poll_interval = 3.0   # 起始间隔
-    max_interval = 15.0   # 最大间隔
-    while time.time() < deadline:
-        try:
-            r = s.get(
-                f"{CF_API_URL}/admin/mails",
-                params={"limit": 20, "offset": 0, "address": email},
-                timeout=15)
-            if r.status_code == 200:
-                d = r.json()
-                if not isinstance(d, dict):
-                    time.sleep(poll_interval)
-                    poll_interval = min(max_interval, poll_interval * 1.3)
-                    continue
-                mails = d.get("results") or d.get("mails") or []
-                if not isinstance(mails, list):
-                    time.sleep(poll_interval)
-                    poll_interval = min(max_interval, poll_interval * 1.3)
-                    continue
-                for m in sorted(mails,
-                                key=lambda x: x.get("id", 0) if isinstance(x, dict) else 0,
-                                reverse=True):
-                    if not isinstance(m, dict):
+    try:
+        deadline = time.time() + timeout
+        seen: set[str] = set()
+        poll_interval = 3.0   # 起始间隔
+        max_interval = 15.0   # 最大间隔
+        while time.time() < deadline:
+            try:
+                r = s.get(
+                    f"{CF_API_URL}/admin/mails",
+                    params={"limit": 20, "offset": 0, "address": email},
+                    timeout=15)
+                if r.status_code == 200:
+                    d = r.json()
+                    if not isinstance(d, dict):
+                        time.sleep(poll_interval)
+                        poll_interval = min(max_interval, poll_interval * 1.3)
                         continue
-                    mid = str(m.get("id", ""))
-                    if not mid or mid in seen:
+                    mails = d.get("results") or d.get("mails") or []
+                    if not isinstance(mails, list):
+                        time.sleep(poll_interval)
+                        poll_interval = min(max_interval, poll_interval * 1.3)
                         continue
-                    seen.add(mid)
-                    raw = _decode_mail_raw(str(m.get("raw") or ""))
-                    otp = extract_otp(raw)
-                    if otp:
-                        return otp
-        except Exception as e:
-            logger.debug(f"    [cf] 轮询异常: {e}")
-        time.sleep(poll_interval)
-        poll_interval = min(max_interval, poll_interval * 1.3)
-    raise TimeoutError(f"CF 确认邮件超时 {timeout}s: {email}")
+                    for m in sorted(mails,
+                                    key=lambda x: x.get("id", 0) if isinstance(x, dict) else 0,
+                                    reverse=True):
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("id", ""))
+                        if not mid or mid in seen:
+                            continue
+                        seen.add(mid)
+                        raw = _decode_mail_raw(str(m.get("raw") or ""))
+                        otp = extract_otp(raw)
+                        if otp:
+                            return otp
+            except Exception as e:
+                logger.debug(f"    [cf] 轮询异常: {e}")
+            time.sleep(poll_interval)
+            poll_interval = min(max_interval, poll_interval * 1.3)
+        raise TimeoutError(f"CF 确认邮件超时 {timeout}s: {email}")
+    finally:
+        s.close()
 
 
 # ---------- fmail 收信 ----------
@@ -1657,32 +1666,35 @@ def tempmail_wait_confirm_mail(email: str, timeout: int = 300) -> str:
     """轮询反代收信接口，提取 DDG 确认 OTP。"""
     import requests
     s = requests.Session()
-    s.proxies = {"http": TEMPMAIL_SOCKS5, "https": TEMPMAIL_SOCKS5}
-    deadline = time.time() + timeout
-    seen: set = set()
-    poll_interval = 4.0
-    max_interval = 15.0
-    while time.time() < deadline:
-        try:
-            r = s.get(f"{TEMPMAIL_PROXY_BASE}/inbox/{email}", timeout=20)
-            if r.status_code == 200:
-                d = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-                mails = d.get("messages") or d.get("results") or d.get("emails") or []
-                for m in mails:
-                    mid = m.get("id") or m.get("_id") or ""
-                    if not mid or mid in seen:
-                        continue
-                    seen.add(mid)
-                    body = (m.get("body_text") or m.get("bodyHtml") or m.get("body_html")
-                            or m.get("raw") or m.get("body") or "")
-                    otp = extract_otp(body)
-                    if otp:
-                        return otp
-        except Exception as e:
-            logger.warning(f"    [tempmail] 轮询异常: {e}")
-        time.sleep(poll_interval)
-        poll_interval = min(max_interval, poll_interval * 1.3)
-    raise TimeoutError(f"Temp-Mail 确认邮件超时 {timeout}s: {email}")
+    try:
+        s.proxies = {"http": TEMPMAIL_SOCKS5, "https": TEMPMAIL_SOCKS5}
+        deadline = time.time() + timeout
+        seen: set = set()
+        poll_interval = 4.0
+        max_interval = 15.0
+        while time.time() < deadline:
+            try:
+                r = s.get(f"{TEMPMAIL_PROXY_BASE}/inbox/{email}", timeout=20)
+                if r.status_code == 200:
+                    d = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                    mails = d.get("messages") or d.get("results") or d.get("emails") or []
+                    for m in mails:
+                        mid = m.get("id") or m.get("_id") or ""
+                        if not mid or mid in seen:
+                            continue
+                        seen.add(mid)
+                        body = (m.get("body_text") or m.get("bodyHtml") or m.get("body_html")
+                                or m.get("raw") or m.get("body") or "")
+                        otp = extract_otp(body)
+                        if otp:
+                            return otp
+            except Exception as e:
+                logger.warning(f"    [tempmail] 轮询异常: {e}")
+            time.sleep(poll_interval)
+            poll_interval = min(max_interval, poll_interval * 1.3)
+        raise TimeoutError(f"Temp-Mail 确认邮件超时 {timeout}s: {email}")
+    finally:
+        s.close()
 
 
 # ---------- 注册单账号 ----------
@@ -1697,6 +1709,7 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
     user = email = ""
     mail_credential = ""
     rec = None
+    issued_after = None  # 恢复半成品没有本次 signup 时间，收信函数使用安全基线
     try:
         # ── 恢复半成品：signup 已创建但未验证的账号（不换号重开） ──
         # 批量任务传 recover=False：起批时已清理半成品，运行中不再消耗名额
@@ -1819,7 +1832,7 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
             if not mail:
                 raise RuntimeError("等待确认邮件超时")
             otp = extract_otp(mail)
-        log(f"    OTP: {otp}")
+        log(f"    OTP: {(otp[:4] + '***') if otp else '***'}")
 
         log("[4/6] verify")
         code, d = api_verify(http, user, otp)
@@ -1865,6 +1878,12 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
             else:
                 attempt_record(user, email, "failed", proxy, mail_source)
         raise
+    finally:
+        for client in (http, mail_http):
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 # ---------- 命令实现 ----------
@@ -1872,13 +1891,10 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
 def cmd_register(args) -> None:
     n = args.count or 1
     mail_source = args.mail_source or "cf"
-    proxies = args.proxies or [
-        "socks5h://127.0.0.1:1081", "socks5h://127.0.0.1:1084",
-        "socks5h://127.0.0.1:1085", "socks5h://127.0.0.1:1088",
-        "socks5h://127.0.0.1:1082", "socks5h://127.0.0.1:1090",
-        "socks5h://127.0.0.1:1086", "socks5h://127.0.0.1:1080",
-        "socks5h://127.0.0.1:1091", "http://127.0.0.1:7890",
-    ]
+    if getattr(args, "proxy", None) and args.proxy != PROXY_DEFAULT:
+        proxies = [args.proxy]
+    else:
+        proxies = args.proxies or ["socks5h://127.0.0.1:1099"]
     ok = 0
     for i in range(n):
         last_err = ""
@@ -1958,7 +1974,7 @@ def main() -> None:
     setup_logging()
     p = argparse.ArgumentParser(prog="duck_pool.py",
                                 description="DDG Email Protection 邮箱池自动化")
-    p.add_argument("--proxy", default=PROXY_DEFAULT, help="http 代理，默认 7890")
+    p.add_argument("--proxy", default=PROXY_DEFAULT, help="代理地址；register 命令显式指定时优先使用")
     p.add_argument("-v", "--verbose", action="store_true", help="详细日志")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1968,7 +1984,7 @@ def main() -> None:
                    default="cf",
                    help="绑定邮箱来源：cf=Cloudflare自建(默认)，fmail=公共临时邮箱，outlook=Outlook号池，tempmail=Temp-Mail反代")
     r.add_argument("--proxies", nargs="*",
-                   help="出口代理列表（轮换），默认 [1080, 1091, 1084, 7890]")
+                   help="出口代理列表（轮换），默认 socks5h://127.0.0.1:1099")
     r.set_defaults(func=cmd_register)
 
     a = sub.add_parser("addresses", help="给账号生成私密地址")

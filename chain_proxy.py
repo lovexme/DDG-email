@@ -18,6 +18,9 @@ _UP_PORT = int(os.getenv("DDG_CHAIN_UP_PORT", "6666"))
 UP = (_UP_HOST, _UP_PORT)                    # 第二跳: 住宅代理
 UP_USER = os.getenv("DDG_CHAIN_UP_USER", "")
 UP_PASS = os.getenv("DDG_CHAIN_UP_PASS", "")
+CLIENT_TIMEOUT = 30
+MAX_CONNECTIONS = 64
+_CONNECTIONS = threading.BoundedSemaphore(MAX_CONNECTIONS)
 
 def recv_exact(s, n):
     b = b""
@@ -88,58 +91,56 @@ def pipe(a, b):
     t2.join()
 
 def handle(client):
+    up = None
     try:
-        # 客户端→第一跳协商（本转发器无认证, 读目标信息）
-        buf = b""
-        while len(buf) < 2:
-            c = client.recv(2 - len(buf))
-            if not c:
-                return
-            buf += c
-        nmethods = buf[1]
-        while len(buf) < 2 + nmethods:
-            c = client.recv(2 + nmethods - len(buf))
-            if not c:
-                return
-            buf += c
-        # 无认证
+        client.settimeout(CLIENT_TIMEOUT)
+        ver, nmethods = recv_exact(client, 2)
+        if ver != 0x05:
+            return
+        methods = recv_exact(client, nmethods)
+        if 0x00 not in methods:
+            client.sendall(b"\x05\xff")
+            return
         client.sendall(b"\x05\x00")
-        # 读 CONNECT 请求
-        hdr = b""
-        while len(hdr) < 4:
-            c = client.recv(4 - len(hdr))
-            if not c:
-                return
-            hdr += c
-        atyp = hdr[3]
+        ver, cmd, rsv, atyp = recv_exact(client, 4)
+        if ver != 0x05 or cmd != 0x01 or rsv != 0x00:
+            return
         if atyp == 0x01:
-            addrb = recv_exact(client, 4); host = socket.inet_ntoa(addrb)
+            host = socket.inet_ntoa(recv_exact(client, 4))
             port = struct.unpack(">H", recv_exact(client, 2))[0]
         elif atyp == 0x03:
-            ln = recv_exact(client, 1)[0]
-            host = recv_exact(client, ln).decode()
+            length = recv_exact(client, 1)[0]
+            host = recv_exact(client, length).decode()
             port = struct.unpack(">H", recv_exact(client, 2))[0]
         elif atyp == 0x04:
-            addrb = recv_exact(client, 16); host = socket.inet_ntop(socket.AF_INET6, addrb)
+            host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16))
             port = struct.unpack(">H", recv_exact(client, 2))[0]
         else:
             return
-
-        # 第一跳: 本地出口 → 住宅代理服务器
-        up = socket.create_connection(HOP1, timeout=20)
+        up = socket.create_connection(HOP1, timeout=CLIENT_TIMEOUT)
+        up.settimeout(CLIENT_TIMEOUT)
         socks5_handshake(up, UP[0], UP[1])
-        # 第二跳: 住宅代理认证 → 目标
         socks5_handshake(up, host, port, UP_USER, UP_PASS)
         client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        client.settimeout(None)
+        up.settimeout(None)
         pipe(client, up)
-        up.close()
     except Exception:
         pass
     finally:
-        try:
-            client.close()
-        except Exception:
-            pass
+        for sock in (up, client):
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
+def _handle_limited(client):
+    try:
+        handle(client)
+    finally:
+        _CONNECTIONS.release()
 
 def main():
     ap = argparse.ArgumentParser()
@@ -156,7 +157,10 @@ def main():
     print(f"链式 SOCKS5 监听 127.0.0.1:{args.listen_port}  (跳板 {HOP1[0]}:{HOP1[1]} → 住宅代理)", flush=True)
     while True:
         c, _ = srv.accept()
-        threading.Thread(target=handle, args=(c,), daemon=True).start()
+        if not _CONNECTIONS.acquire(blocking=False):
+            c.close()
+            continue
+        threading.Thread(target=_handle_limited, args=(c,), daemon=True).start()
 
 if __name__ == "__main__":
     main()
