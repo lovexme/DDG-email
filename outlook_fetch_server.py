@@ -296,7 +296,15 @@ def _poll_once(base_email: str, target_email: str, want_username: str,
             if "+" in target_lower.split("@")[0]:
                 local_t, dom_t = target_lower.split("@", 1)
                 target_base = f"{local_t.split('+')[0]}@{dom_t}"
-            if target_lower not in rcpts and target_base not in rcpts:
+            # 点号变体：Graph 可能保留原样（deborah.brown668th@outlook.com），
+            # 而调用方按基底（deborahbrown668th@outlook.com）查——本地部分去点后匹配
+            def _no_dot_local(addr: str) -> str:
+                local, _, dom = addr.partition("@")
+                return f"{local.replace('.', '')}@{dom}"
+            target_nodot = _no_dot_local(target_base)
+            rcpts_nodot = {_no_dot_local(r) for r in rcpts}
+            if target_lower not in rcpts and target_base not in rcpts \
+               and target_nodot not in rcpts and target_nodot not in rcpts_nodot:
                 continue
             try:
                 received_ts = 0.0
