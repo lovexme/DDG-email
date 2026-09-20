@@ -126,10 +126,20 @@ def _launch(proxy: str = "", email: str = "", exit_country: str = ""):
     import fingerprint_pool
     fp = fingerprint_pool.pick_fingerprint(email, exit_country) if email else None
     p = sync_playwright().start()
-    browser = p.chromium.launch(headless=False, executable_path=CHROMIUM, args=[
-        "--no-sandbox", "--disable-dev-shm-usage",
-        "--disable-blink-features=AutomationControlled",
-    ])
+    try:
+        browser = p.chromium.launch(headless=False, executable_path=CHROMIUM, args=[
+            "--no-sandbox", "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+        ])
+    except Exception:
+        # launch 失败必须立即 stop：否则 dispatcher greenlet 的 loop 留在当前线程
+        # running 状态，同线程下一次 sync_playwright().start() 会误报
+        # "Sync API inside the asyncio loop"（实测无 DISPLAY 时稳定复现）
+        try:
+            p.stop()
+        except Exception:
+            pass
+        raise
     ctx_kwargs = dict(proxy={"server": proxy or PROXIES[0]})
     if fp:
         ctx_kwargs.update(fingerprint_pool.context_kwargs(fp))
@@ -161,8 +171,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             return True
         if "AddAssocId" in url or "Add a username" in body:
             return True
-        # 登录页
-        if "Email or phone number" in body or "Sign in" in body:
+        # 登录页：微软输入框 name=loginfmt 语言无关（英文文案匹配对多语言账号失效）
+        if "loginfmt" in page.content() or "Email or phone number" in body or "Sign in" in body:
             try:
                 page.fill("input[type=email], input[name=loginfmt]", email, timeout=8000)
                 page.click("input[type=submit], button[type=submit]")
@@ -187,9 +197,9 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 continue
             except Exception:
                 pass
-        if "Stay signed in" in body:
+        if "Stay signed in" in body or "kmsi" in page.url.lower():
             try:
-                b = page.locator('input[type=submit][value="Yes"], button:has-text("Yes")').first
+                b = page.locator('input[type=submit], button[type=submit]').first
                 if b.count():
                     b.click()
                     time.sleep(5)
@@ -197,9 +207,13 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             except Exception:
                 pass
         # Verify your email: 优先点 Use your password 绕过验证码（恢复邮箱可能被风控收不到码）
-        if "Verify your email" in body:
+        # 检测用 #proof-confirmation-email-input（语言无关）；按钮文案多语言变体
+        if "Verify your email" in body or "proof-confirmation-email-input" in page.content():
             try:
-                l = page.locator('text="Use your password"').first
+                l = page.locator(
+                    'text="Use your password", text="Uw wachtwoord gebruiken", text="Gebruik uw wachtwoord", '
+                    'text="Passwort verwenden", text="Utiliser un mot de passe", text="Usar contraseña", '
+                    'text="パスワードを使用する"').first
                 if l.count():
                     l.click()
                     dbg("点击 Use your password（绕过恢复邮箱验证码）")
@@ -218,7 +232,7 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
                     since = _get_inbox_latest_ts()   # 发码前基线
                     dbg(f"since={since}")
-                    page.locator('button[type=submit]:has-text("Send code")').first.click()
+                    page.locator('input[type=submit], button[type=submit]').first.click()
                     time.sleep(12)
                 except Exception:
                     since = ""
@@ -237,8 +251,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             finally:
                 flock_utils.release_flock(_lk)
             continue
-        # Enter your code
-        if "Enter your code" in body:
+        # Enter your code（#codeEntry/name=otc 语言无关）
+        if "Enter your code" in body or "codeEntry" in page.content() or 'name="otc"' in page.content():
             _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not _lk:
                 dbg("恢复邮箱锁超时，跳过本轮")
@@ -254,7 +268,10 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     time.sleep(8)
                 if not code:
                     try:
-                        b = page.locator('button:has-text("Resend code"), a:has-text("Resend code")').first
+                        b = page.locator(
+                            'button:has-text("Resend code"), a:has-text("Resend code"), '
+                            'text="Code opnieuw verzenden", text="Code erneut senden", '
+                            'text="Renvoyer le code", text="Reenviar código"').first
                         if b.count():
                             b.click()
                             dbg("点击 Resend code")
@@ -298,7 +315,7 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     b2 = page.inner_text("body")
                 except Exception:
                     b2 = ""
-                if "Stay signed in" in b2 or "names/manage" in page.url or "AddAssocId" in page.url:
+                if "Stay signed in" in b2 or "kmsi" in page.url.lower() or "names/manage" in page.url or "AddAssocId" in page.url:
                     jumped = True
                     dbg("自动跳转成功")
                     break
@@ -430,8 +447,9 @@ def _create_alias_on_page(page, prefix: str) -> tuple[bool, str]:
             except Exception as e:
                 dbg(f"submit err {e}")
                 return False, f"提交失败: {str(e)[:80]}"
-        # 中途又被安全验证拦截（创建别名也可能触发）
-        if "Enter your code" in body or "Verify your email" in body:
+        # 中途又被安全验证拦截（创建别名也可能触发）——检测用 id/name 语言无关
+        if ("Enter your code" in body or "Verify your email" in body
+                or "codeEntry" in page.content() or "proof-confirmation-email-input" in page.content()):
             lock_fd = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not lock_fd:
                 dbg("中途安全验证恢复邮箱锁超时")
