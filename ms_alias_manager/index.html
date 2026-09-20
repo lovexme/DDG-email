@@ -84,8 +84,8 @@ td.wrap-cell{word-break:break-all}
 .stat{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:6px 14px;font-size:12px;color:var(--muted)}
 .stat b{color:var(--text);font-size:15px;margin-left:4px;font-family:var(--mono)}
 
-.ta\73 k-status{margin-top:12px;background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-size:13px}
-.ta\73 k-status.running{border-color:#33548f}
+.task-status{margin-top:12px;background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:12px 14px;font-size:13px}
+.task-status.running{border-color:#33548f}
 .progress{height:8px;background:#0d1220;border-radius:6px;overflow:hidden;margin:8px 0}
 .progress .bar{height:100%;background:linear-gradient(90deg,#4f8cff,#7d5fff);border-radius:6px;transition:width .4s}
 .counts{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px}
@@ -94,16 +94,16 @@ td.wrap-cell{word-break:break-all}
 .counts .c-fail b{color:var(--danger)}
 .counts .c-done b{color:#7fb0ff}
 
-.ta\73 k-list{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
-.ta\73 k-item{
+.task-list{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.task-item{
   display:flex;gap:12px;align-items:center;flex-wrap:wrap;cursor:pointer;
   background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:12px;
 }
-.ta\73 k-item:hover{border-color:#3c4a75}
-.ta\73 k-item.active{border-color:var(--primary);background:rgba(79,140,255,.08)}
-.ta\73 k-item .tid{font-family:var(--mono);color:var(--muted)}
-.ta\73 k-item .tprog{font-family:var(--mono);color:var(--text)}
-.ta\73 k-item .ttime{margin-left:auto;color:var(--muted)}
+.task-item:hover{border-color:#3c4a75}
+.task-item.active{border-color:var(--primary);background:rgba(79,140,255,.08)}
+.task-item .tid{font-family:var(--mono);color:var(--muted)}
+.task-item .tprog{font-family:var(--mono);color:var(--text)}
+.task-item .ttime{margin-left:auto;color:var(--muted)}
 
 pre.log{
   background:#0b101c;border:1px solid var(--border);border-radius:8px;
@@ -165,7 +165,7 @@ footer{margin-top:8px;text-align:center;color:#5a6580;font-size:12px}
     <div class="row">
       <button id="batchBtn" class="btn btn-primary">▶ 给全部待处理账号创建别名</button>
     </div>
-    <div id="taskStatus" class="ta\73 k-status muted">当前没有运行中的批量任务</div>
+    <div id="taskStatus" class="task-status muted">当前没有运行中的批量任务</div>
   </section>
 
   <!-- 账号列表 -->
@@ -201,7 +201,7 @@ footer{margin-top:8px;text-align:center;color:#5a6580;font-size:12px}
       <span class="muted" id="taskCount"></span>
     </div>
     <p class="hint">点击某条任务可查看其日志；运行中的任务自动选中并轮询刷新。</p>
-    <div id="taskList" class="ta\73 k-list"></div>
+    <div id="taskList" class="task-list"></div>
     <pre id="taskLog" class="log">暂无任务日志</pre>
   </section>
 
@@ -481,11 +481,11 @@ function renderTaskStatus(){
   var box = $('#taskStatus');
   var t = findActiveTask();
   if(!t){
-    box.className = 'ta\73 k-status muted';
+    box.className = 'task-status muted';
     box.innerHTML = '当前没有运行中的批量任务';
     return;
   }
-  box.className = 'ta\73 k-status running';
+  box.className = 'task-status running';
   var total = Number(t.total || 0), done = Number(t.done || 0);
   var pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
   box.innerHTML =
@@ -535,7 +535,7 @@ function renderTasks(){
   }
   list.innerHTML = tasks.slice(0, 8).map(function(t){
     var isActive = !!findActiveTask() && t === findActiveTask();
-    return '<div class="ta\73 k-item' + (t === pickDisplayTask() ? ' active' : '') + '" data-task="' + esc(t.id || '') + '">' +
+    return '<div class="task-item' + (t === pickDisplayTask() ? ' active' : '') + '" data-task="' + esc(t.id || '') + '">' +
       '<span class="tid">#' + esc(String(t.id || '').slice(0, 12)) + '</span>' +
       '<span>' + esc(taskKindLabel(t.kind)) + '</span>' +
       badge(t.status) +
@@ -563,7 +563,7 @@ function renderTasks(){
 }
 
 $('#taskList').addEventListener('click', function(ev){
-  var item = ev.target.closest('.ta\73 k-item[data-task]');
+  var item = ev.target.closest('.task-item[data-task]');
   if(!item) return;
   selectedTaskId = item.getAttribute('data-task');
   renderTasks();
