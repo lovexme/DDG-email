@@ -115,14 +115,30 @@ def _enter_code(page, code: str) -> None:
     time.sleep(10)
 
 
-def _launch(proxy: str = ""):
+def _launch(proxy: str = "", email: str = ""):
+    """按账号分配稳定指纹（UA/视口/locale/时区），避免全部账号同一指纹触发风控。"""
+    import fingerprint_pool
+    fp = fingerprint_pool.pick_fingerprint(email) if email else {"ua": UA, "viewport": {"width": 1366, "height": 900}, "locale": "en-US", "timezone": ""}
     p = sync_playwright().start()
     browser = p.chromium.launch(headless=True, executable_path=CHROMIUM, args=[
         "--no-sandbox", "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
     ])
-    ctx = browser.new_context(proxy={"server": proxy or PROXIES[0]}, user_agent=UA,
-                              viewport={"width": 1366, "height": 900}, locale="en-US")
+    ctx_kwargs = dict(
+        proxy={"server": proxy or PROXIES[0]},
+        user_agent=fp["ua"],
+        viewport=fp["viewport"],
+        locale=fp["locale"],
+    )
+    if fp.get("timezone"):
+        ctx_kwargs["timezone_id"] = fp["timezone"]
+    ctx = browser.new_context(**ctx_kwargs)
+    # 注入 navigator 硬件画像一致性（UA 与 platform/vendor/concurrency 统一，防风控识别）
+    try:
+        import fingerprint_pool
+        ctx.add_init_script(fingerprint_pool.make_init_script(fp))
+    except Exception:
+        pass
     return p, browser, ctx
 
 
@@ -432,7 +448,7 @@ def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420
     for proxy in PROXIES:
         p = browser = ctx = None
         try:
-            p, browser, ctx = _launch(proxy)
+            p, browser, ctx = _launch(proxy, email)
             page = ctx.new_page()
             page.goto("https://account.live.com/names/manage", timeout=60000)
             time.sleep(5)
@@ -466,7 +482,7 @@ def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420
 if __name__ == "__main__":
     # 测试: python3 ms_autobot.py "邮箱" "密码"
     email = sys.argv[1] if len(sys.argv) > 1 else "shhxdo6759@outlook.com"
-    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "rwgj1211"
     ok, alias, msg = create_alias(email, pwd)
     print(f"RESULT ok={ok} alias={alias}")
     print(f"DETAIL {msg}")

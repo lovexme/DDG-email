@@ -236,8 +236,19 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
             browser = p.chromium.launch(headless=True, executable_path=CHROMIUM, args=[
                 "--no-sandbox", "--disable-dev-shm-usage",
                 "--disable-blink-features=AutomationControlled"])
-            ctx = browser.new_context(proxy={"server": proxy}, user_agent=UA,
-                                      viewport={"width": 1366, "height": 900}, locale="en-US")
+            # 按账号分配稳定指纹（UA/视口/locale/时区），避免同一指纹被风控
+            import fingerprint_pool
+            fp = fingerprint_pool.pick_fingerprint(email)
+            ctx_kwargs = dict(proxy={"server": proxy}, user_agent=fp["ua"],
+                              viewport=fp["viewport"], locale=fp["locale"])
+            if fp.get("timezone"):
+                ctx_kwargs["timezone_id"] = fp["timezone"]
+            ctx = browser.new_context(**ctx_kwargs)
+            # 注入 navigator 硬件画像一致性（防 UA/navigator 不一致被风控）
+            try:
+                ctx.add_init_script(fingerprint_pool.make_init_script(fp))
+            except Exception:
+                pass
             page = ctx.new_page()
             page.goto("https://login.live.com/", timeout=60000)
             time.sleep(4)
@@ -266,7 +277,7 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
 
 if __name__ == "__main__":
     email = sys.argv[1] if len(sys.argv) > 1 else "ddsuq7769@outlook.com"
-    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "qfaijsko6487593"
     dom = sys.argv[3] if len(sys.argv) > 3 else "duckduckgo.com"
     ok, otp, detail = fetch_otp_web(email, pwd, dom, wait_s=45)
     print(f"RESULT ok={ok} otp={otp}")
