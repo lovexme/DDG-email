@@ -173,6 +173,11 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             return False
         url = page.url
         dbg(f"login-step{step} url={url[:60]} body={body[:80]!r}")
+        # 微软错误/风控页：别空耗 12 步，快速失败让 create_alias 换代理重试
+        if "Something went wrong" in body or "can't complete your request" in body.lower() \
+                or "trouble signing you in" in body.lower() or "too many times" in body.lower():
+            dbg("微软错误页(can't complete/trouble signing)，快速失败")
+            return False
         # 成功: names/manage 或 aliases 页
         if "names/manage" in url or "account.live.com/names" in url:
             dbg(">>> 到 names/manage")
