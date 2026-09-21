@@ -24,7 +24,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from config import RECOVERY_EMAIL, recovery_email_for  # 恢复邮箱单一配置源
+from config import RECOVERY_EMAIL, RECOVERY_EMAIL_POOL, recovery_email_for  # 恢复邮箱单一配置源
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flock_utils  # 跨进程文件锁（恢复邮箱取码串行）
 
@@ -226,16 +226,20 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             except Exception:
                 pass
         if "Stay signed in" in body or "kmsi" in page.url.lower():
-            try:
-                # 必须有 Yes 精确匹配：Yes/No 是 button（可能无 type=submit），
-                # 「点第一个 submit」会点错/点不到（语言无关改造引入的回归，实测卡死）
-                b = page.locator('input[type=submit][value="Yes"], button:has-text("Yes"), text="Yes"').first
-                if b.count():
-                    b.click()
-                    time.sleep(5)
-                continue
-            except Exception:
-                pass
+            # 组合选择器（CSS+text= 混合）实测整体失效 → 逐个尝试
+            _yes_clicked = False
+            for _ysel in ('input[type=submit][value="Yes"]', 'button:has-text("Yes")', 'text="Yes"'):
+                try:
+                    b = page.locator(_ysel).first
+                    if b.count():
+                        b.click()
+                        _yes_clicked = True
+                        break
+                except Exception:
+                    continue
+            if _yes_clicked:
+                time.sleep(5)
+            continue
         # Verify your email: 优先点 Use your password 绕过验证码（恢复邮箱可能被风控收不到码）
         # 检测用 #proof-confirmation-email-input（语言无关）；按钮文案多语言逐个尝试
         # （实测 text= 多语言组合选择器会整体匹配失败 count=0，必须单个逐个试）
@@ -549,6 +553,9 @@ def _create_alias_on_page(page, prefix: str, email: str = "") -> tuple[bool, str
             return False, "页面异常"
         url = page.url
         dbg(f"alias-attempt{attempt} url={url[:60]} body={body[:80]!r}")
+        # 防御：登录未真正完成（仍停在 Almost there/验证页）→ 快速失败换代理，不空转
+        if "Almost there" in body or "Just one more step" in body:
+            return False, "仍在 Almost there（登录未完成）"
         url_l = page.url.lower()
         # 成功判定：回到 names Manage 页（URL 可能带 %2F 编码 + noteid 参数）
         if ("names" in url_l and "manage" in url_l.replace("%2f", "/")) or "noteid=" in url_l:
