@@ -1692,20 +1692,22 @@ def api_outlook_alias_stats():
         WHERE o.status='done' AND o.email NOT LIKE '%+%'
           AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
           AND o.email NOT IN (
-              '[REDACTED_OUTLOOK_1]','[REDACTED_OUTLOOK_2]',
-              '[REDACTED_OUTLOOK_3]','[REDACTED_OUTLOOK_4]',
-              '[REDACTED_OUTLOOK_5]')
+              'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
+              'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
+              'ddsuq7769@outlook.com')
     """).fetchall()]
     # 「当前可创建」= 未满10（与 _alias_gen_worker 自动筛选一致，用于 gen_available）
     create_bases = [b for b in all_bases if conn.execute(
-        "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (b,)).fetchone()[0] < 10]
-    # 已有别名总数（ready+used）
-    total_aliases = conn.execute("SELECT COUNT(*) FROM outlook_aliases").fetchone()[0]
+        "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND status IN ('used','ready')",
+        (b,)).fetchone()[0] < 10]
+    # 已有别名总数（只算成功 used/ready；failed/pending 不占额度）
+    total_aliases = conn.execute(
+        "SELECT COUNT(*) FROM outlook_aliases WHERE status IN ('used','ready')").fetchone()[0]
     ready_aliases = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE status='ready'").fetchone()[0]
     used_aliases = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE status='used'").fetchone()[0]
     # 每基底已建别名分布（前5）
     dist = conn.execute("""
-        SELECT COALESCE((SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email),0) cnt, COUNT(*)
+        SELECT COALESCE((SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email AND a.status IN ('used','ready')),0) cnt, COUNT(*)
         FROM outlook_accounts o
         WHERE o.status='done' AND o.email NOT LIKE '%+%'
           AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
@@ -1718,8 +1720,12 @@ def api_outlook_alias_stats():
     full_limit = 0          # 累计满 10 不可建
     week_remain = 0         # 本周还可建（= 未满10基底 × 2 − 本周已建，截断到 0）
     for b in all_bases:
-        n_all = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (b,)).fetchone()[0]
-        n_week = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND created_at >= ?", (b, week_ago)).fetchone()[0]
+        n_all = conn.execute(
+            "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND status IN ('used','ready')",
+            (b,)).fetchone()[0]
+        n_week = conn.execute(
+            "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND status IN ('used','ready') AND created_at >= ?",
+            (b, week_ago)).fetchone()[0]
         week_built += n_week
         if n_week >= 2:
             week_frozen += 1
