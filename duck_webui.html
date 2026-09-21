@@ -371,15 +371,16 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="field"><label>线程 <b>olkAliasWorkers</b>（1–3）</label><input type="number" id="olkAliasWorkers" class="input-s" min="1" max="3" value="1"></div>
         <div class="field"><label>指定基底（可选）</label><input type="text" id="olkAliasBase" class="input-s" placeholder="留空=自动选" style="min-width:220px"></div>
         <button class="btn grn" onclick="olkAliasGen()">🔑 生成正式别名</button>
-        <div class="frow" style="margin-top:10px">
-          <div class="field"><label>注册数量 <b>olkAliasRegisterCount</b></label><input type="number" id="olkAliasRegisterCount" class="input-s" min="1" max="100" value="1"></div>
-          <div class="field"><label>注册线程 <b>olkAliasRegisterWorkers</b>（1–3）</label><input type="number" id="olkAliasRegisterWorkers" class="input-s" min="1" max="3" value="1"></div>
-          <button class="btn pri" onclick="olkAliasRegister()">注册 ready 别名</button>
-          <div class="note" id="olkAliasRegisterResult" style="flex:1;min-width:200px">从 ready 别名注册 DDG 母号；成功后别名状态变为已用</div>
-        </div>
         <button class="btn" onclick="olkAliasRefresh()">刷新列表</button>
         <div class="note" style="flex:1;min-width:200px">自动选 done + 有真实密码 + 未满10个别名上限的基底；<b>请勿与 8897 批量同时跑</b>（共用恢复邮箱读码会串）</div>
       </div>
+      <div class="frow" style="margin-top:10px">
+                <div class="field"><label>注册数量 <b>olkAliasRegisterCount</b></label><input type="number" id="olkAliasRegisterCount" class="input-s" min="1" max="100" value="1"></div>
+                <div class="field"><label>注册线程 <b>olkAliasRegisterWorkers</b>（1–3）</label><input type="number" id="olkAliasRegisterWorkers" class="input-s" min="1" max="3" value="1"></div>
+                <button class="btn pri" onclick="olkAliasRegister()">注册 ready 别名</button>
+                <div class="note" id="olkAliasRegisterResult" style="flex:1;min-width:200px">从 ready 别名注册 DDG 母号；成功后别名状态变为已用</div>
+              </div>
+              <div class="tip" id="olkReadyInfo" style="margin-top:6px;color:var(--grn)">当前 ready 别名：统计中…</div>
       <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th>基底邮箱</th><th>别名邮箱</th><th>状态</th><th>创建时间</th></tr></thead><tbody id="olkAliasBody"><tr><td colspan="4" style="text-align:center;color:#888">加载中…</td></tr></tbody></table></div>
     </div>
   </div>
@@ -1029,6 +1030,34 @@ async function olkAliasGen() {
   }
 }
 
+async function olkAliasRegister() {
+  const count = parseInt(document.getElementById('olkAliasRegisterCount').value || '0', 10);
+  const workers = parseInt(document.getElementById('olkAliasRegisterWorkers').value || '0', 10);
+  const result = document.getElementById('olkAliasRegisterResult');
+  if (count < 1 || count > 100 || workers < 1 || workers > 3) {
+    toast('注册数量须为 1–100，线程范围为 1–3');
+    return;
+  }
+  const info = document.getElementById('olkReadyInfo');
+  const readyCnt = info ? parseInt(info.textContent.match(/\d+/)?.[0] || '0', 10) : 0;
+  if (count > readyCnt) {
+    toast(`当前只有 ${readyCnt} 个 ready 别名，先点「生成正式别名」补充（或调小注册数量）`);
+    return;
+  }
+  result.textContent = `正在启动 ${count} 个 ready 别名注册任务…`;
+  const d = await post('/api/outlook/alias_register', { count, workers });
+  if (d && d.ok) {
+    const msg = `✅ ready 别名注册任务已启动${d.task_id ? ': ' + d.task_id : ''}`;
+    result.textContent = msg;
+    toast(msg);
+    olkAliasRefresh();
+  } else {
+    const msg = '❌ 启动失败: ' + ((d && (d.detail || d.msg || d.text)) || '未知错误');
+    result.textContent = msg;
+    toast(msg);
+  }
+}
+
 // 刷新别名列表
 async function olkAliasRefresh() {
   const tb = document.getElementById('olkAliasBody');
@@ -1038,7 +1067,22 @@ async function olkAliasRefresh() {
     const d = await j('/api/outlook/aliases?limit=100');
     if (!d || !d.ok) { tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c33">加载失败</td></tr>'; return; }
     const items = d.items || [];
-    if (!items.length) { tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">暂无别名，点击上方「生成正式别名」开始</td></tr>'; return; }
+    if (!items.length) {
+      tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">暂无别名，点击上方「生成正式别名」开始</td></tr>';
+      const info0 = document.getElementById('olkReadyInfo');
+      if (info0) { info0.textContent = '当前 ready 别名：0 个 —— 先点「生成正式别名」'; info0.style.color = '#c90'; }
+      return;
+    }
+    const readyCnt = items.filter(it => it.status === 'ready').length;
+    const info = document.getElementById('olkReadyInfo');
+    if (info) {
+      info.textContent = readyCnt ? `当前 ready 别名：${readyCnt} 个（可直接注册 DDG 母号）` : '当前 ready 别名：0 个 —— 先点「生成正式别名」';
+      info.style.color = readyCnt ? 'var(--grn)' : 'var(--warn, #c90)';
+      const cntInput = document.getElementById('olkAliasRegisterCount');
+      if (cntInput && (parseInt(cntInput.value || '0', 10) < 1 || readyCnt < parseInt(cntInput.value || '0', 10))) {
+        cntInput.value = Math.max(1, readyCnt);
+      }
+    }
     tb.innerHTML = items.map(it => {
       const st = it.status === 'ready' ? '<span style="color:var(--grn)">可用</span>'
                 : it.status === 'used' ? '<span style="color:#c90">已用</span>' : `<span style="color:#888">${it.status}</span>`;
