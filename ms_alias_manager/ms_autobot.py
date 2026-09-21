@@ -171,8 +171,10 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             return True
         if "AddAssocId" in url or "Add a username" in body:
             return True
-        # 登录页：微软输入框 name=loginfmt 语言无关（英文文案匹配对多语言账号失效）
-        if "loginfmt" in page.content() or "Email or phone number" in body or "Sign in" in body:
+        # 登录页：微软新登录页邮箱 input 只有 type=email（name=loginfmt 已废弃）→
+        # 用 HTML 属性语言无关检测；英文文案仅兜底
+        if ("loginfmt" in page.content() or 'type="email"' in page.content()
+                or "Email or phone number" in body or "Sign in" in body):
             try:
                 page.fill("input[type=email], input[name=loginfmt]", email, timeout=8000)
                 page.click("input[type=submit], button[type=submit]")

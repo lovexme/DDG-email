@@ -42,8 +42,10 @@ def _login(page, email: str, password: str) -> bool:
         # 成功标志：进入了 post.srf（登录成功跳转）或邮箱
         if "post.srf" in url or "outlook.live.com/mail" in url or "login.microsoftonline.com" in url:
             return True
-        # 登录页
-        if "Email or phone number" in body or "Sign in" in body:
+        # 登录页：微软新登录页邮箱 input 只有 type=email（name=loginfmt 已废弃）→
+        # 用 HTML 属性语言无关检测；英文文案仅兜底
+        if ("loginfmt" in page.content() or 'type="email"' in page.content()
+                or "Email or phone number" in body or "Sign in" in body):
             try:
                 page.fill("input[type=email], input[name=loginfmt]", email, timeout=8000)
                 page.click("input[type=submit], button[type=submit]")
