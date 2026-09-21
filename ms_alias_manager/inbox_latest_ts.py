@@ -18,7 +18,7 @@ import duck_pool
 sys.path.insert(0, HERE)
 from config import RECOVERY_EMAIL
 
-EMAIL = RECOVERY_EMAIL
+EMAIL = (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else RECOVERY_EMAIL).lower()
 
 conn = duck_pool._db()
 row = conn.execute(

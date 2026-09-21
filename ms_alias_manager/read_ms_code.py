@@ -19,7 +19,7 @@ import duck_pool
 sys.path.insert(0, HERE)
 from config import RECOVERY_EMAIL
 
-EMAIL = RECOVERY_EMAIL
+EMAIL = (sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else RECOVERY_EMAIL).lower()
 
 conn = duck_pool._db()
 row = conn.execute(
@@ -67,7 +67,7 @@ for m in msgs:
         continue
     # 支持基线时间过滤：只读 since_ts（ISO）之后的邮件，避免读到上一个账号的残留码
     since_ts = None
-    if len(sys.argv) > 1 and sys.argv[1]:
+    if len(sys.argv) > 2 and sys.argv[2]:
         try:
             since_ts = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
         except Exception:

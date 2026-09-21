@@ -24,7 +24,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from config import RECOVERY_EMAIL  # 恢复邮箱单一配置源
+from config import RECOVERY_EMAIL, recovery_email_for  # 恢复邮箱单一配置源
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flock_utils  # 跨进程文件锁（恢复邮箱取码串行）
 
@@ -58,12 +58,19 @@ def gen_alias_prefix(base: str) -> str:
     return f"{local}{suffix}"
 
 
-def _read_code(previous_code: str = "", since: str = "") -> str:
-    """调用独立读码脚本拿最新验证码（跳过与上一次相同的旧码 + 基线时间之后）。"""
+def _read_code(previous_code: str = "", since: str = "", email: str = "") -> str:
+    """调用独立读码脚本拿最新验证码（跳过与上一次相同的旧码 + 基线时间之后）。
+
+    email 指定读哪个恢复邮箱（空=回退 RECOVERY_EMAIL）。
+    """
     try:
+        args = ["python3", READ_CODE_SCRIPT]
+        if email:
+            args.append(email)
+        if since:
+            args.append(since)
         out = subprocess.run(
-            ["python3", READ_CODE_SCRIPT, since],
-            capture_output=True, text=True, timeout=60, cwd=DUCK_POOL_DIR,
+            args, capture_output=True, text=True, timeout=60, cwd=DUCK_POOL_DIR,
         )
         m = re.search(r"codes: \[\s*'?(\d+)'?", out.stdout)
         if m:
@@ -79,12 +86,14 @@ def _read_code(previous_code: str = "", since: str = "") -> str:
 USED_CODES_FILE = "/tmp/ms_used_codes.txt"
 
 
-def _get_inbox_latest_ts() -> str:
-    """查恢复邮箱收件箱最新邮件时间（ISO），作为发码前基线。"""
+def _get_inbox_latest_ts(email: str = "") -> str:
+    """查恢复邮箱收件箱最新邮件时间（ISO），作为发码前基线。email 空=回退 RECOVERY_EMAIL。"""
     try:
+        args = ["python3", os.path.join(HERE, "inbox_latest_ts.py")]
+        if email:
+            args.append(email)
         out = subprocess.run(
-            ["python3", os.path.join(HERE, "inbox_latest_ts.py")],
-            capture_output=True, text=True, timeout=45, cwd=DUCK_POOL_DIR,
+            args, capture_output=True, text=True, timeout=45, cwd=DUCK_POOL_DIR,
         )
         ts = out.stdout.strip()
         return ts if "T" in ts else ""
@@ -164,6 +173,7 @@ def _launch(proxy: str = "", email: str = "", exit_country: str = ""):
 
 def _handle_login_and_security(page, email: str, password: str) -> bool:
     """处理登录 + Verify your email / Stay signed in 等安全步骤。返回是否已进入 names/manage。"""
+    recovery_email = recovery_email_for(email)   # 恢复邮箱动态轮换（同账号全程一致）
     last_code = ""
     _almost_tried = False
     for step in range(12):
@@ -214,7 +224,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 pass
         if "Stay signed in" in body or "kmsi" in page.url.lower():
             try:
-                # 必须有 Yes 精确匹配：Yes/No 是 button（可能无 type=submit）
+                # 必须有 Yes 精确匹配：Yes/No 是 button（可能无 type=submit），
+                # 「点第一个 submit」会点错/点不到（语言无关改造引入的回归，实测卡死）
                 b = page.locator('input[type=submit][value="Yes"], button:has-text("Yes"), text="Yes"').first
                 if b.count():
                     b.click()
@@ -251,8 +262,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 continue
             try:
                 try:
-                    page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
-                    since = _get_inbox_latest_ts()   # 发码前基线
+                    page.fill("#proof-confirmation-email-input", recovery_email, timeout=10000)
+                    since = _get_inbox_latest_ts(recovery_email)   # 发码前基线
                     dbg(f"since={since}")
                     # Send code 是 button 且可能无 type=submit → 用文案定位
                     page.locator('button:has-text("Send code"), input[type=submit], button[type=submit]').first.click()
@@ -261,7 +272,7 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     since = ""
                 code = ""
                 for _ in range(14):
-                    code = _read_code(last_code, since)
+                    code = _read_code(last_code, since, recovery_email)
                     if code:
                         last_code = code
                         break
@@ -282,9 +293,9 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 continue
             try:
                 code = ""
-                since = _get_inbox_latest_ts()
+                since = _get_inbox_latest_ts(recovery_email)
                 for _ in range(6):
-                    code = _read_code(last_code, since)
+                    code = _read_code(last_code, since, recovery_email)
                     if code:
                         last_code = code
                         break
@@ -299,11 +310,11 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                             b.click()
                             dbg("点击 Resend code")
                             time.sleep(6)
-                            since = _get_inbox_latest_ts()
+                            since = _get_inbox_latest_ts(recovery_email)
                     except Exception:
                         pass
                     for _ in range(10):
-                        code = _read_code(last_code, since)
+                        code = _read_code(last_code, since, recovery_email)
                         if code:
                             last_code = code
                             break
@@ -350,6 +361,9 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     break
             if jumped:
                 continue
+            # 等待超时仍停留：不点 Send a code（实测会打断自动跳转导致永久卡死），
+            # 且 Almost there 验证码发到登录邮箱/已绑恢复邮箱，读码目标不匹配读不到。
+            # 交由外层超时快速失败，避免 12 步×120s 空转。
             dbg("Almost there 超时未跳转，本轮放弃该代理")
             return False, "Almost there 超时未自动跳转"
             # 等待超时仍停留 → 兜底：点击发码到恢复邮箱（新恢复邮箱能收到）
@@ -367,10 +381,10 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                         time.sleep(10)
                 except Exception:
                     pass
-                since = _get_inbox_latest_ts()
+                since = _get_inbox_latest_ts(recovery_email)
                 code = ""
                 for _ in range(10):
-                    code = _read_code(last_code, since)
+                    code = _read_code(last_code, since, recovery_email)
                     if code:
                         last_code = code
                         break
@@ -394,16 +408,42 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     # Add email 可能是无 type=submit 的 button/a（同 Send code 坑）
                     page.locator('button:has-text("Add email"), a:has-text("Add email")').first.click()
                     time.sleep(6)
-                    inp = page.locator("input:visible:not([type=submit]):not([type=hidden])").first
-                    inp.fill(RECOVERY_EMAIL, timeout=10000)
-                    since = _get_inbox_latest_ts()   # 发码前基线
-                    page.locator('button:has-text("Next")').first.click()
-                    time.sleep(12)
-                except Exception:
+                    # 输入框必须限定 email 类型/name，避免填错第一个可见 input（审计发现的高危偏差）
+                    inp = page.locator(
+                        'input[type="email"]:visible, input[name*="email"]:visible, '
+                        'input:visible:not([type=submit]):not([type=hidden])'
+                    ).first
+                    inp.fill(recovery_email, timeout=10000)
+                    since = _get_inbox_latest_ts(recovery_email)   # 发码前基线
+                    page.locator('button:has-text("Next"), input[type=submit]:visible').first.click()
+                    # 提交后验证状态转换：出现 codeEntry/Enter your code/Verify 才读码；
+                    # 错误页快速失败；未知页面不盲读（审计：Next 后无状态验证是 Something went wrong 延迟发现根因）
+                    entered_code_page = False
+                    for _wc in range(5):
+                        time.sleep(3)
+                        try:
+                            _cb = page.inner_text("body")
+                            _cc = page.content()
+                        except Exception:
+                            _cb = _cc = ""
+                        if "codeEntry" in _cc or "Enter your code" in _cb or "Verify your email" in _cb:
+                            entered_code_page = True
+                            dbg("protect 提交后已进入验证码页")
+                            break
+                        if "Something went wrong" in _cb or "can't complete" in _cb.lower() \
+                                or "try again" in _cb.lower():
+                            dbg("protect 提交后微软错误页，快速失败")
+                            return False
+                    if not entered_code_page:
+                        dbg("protect 提交后未见验证码页，跳过读码（避免误读旧码）")
+                        continue
+                except Exception as e:
                     since = ""
+                    dbg(f"protect 提交异常: {type(e).__name__}: {str(e)[:80]}")
+                    continue
                 code = ""
                 for _ in range(14):
-                    code = _read_code(last_code, since)
+                    code = _read_code(last_code, since, recovery_email)
                     if code:
                         last_code = code
                         break
@@ -420,7 +460,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
     return False
 
 
-def _create_alias_on_page(page, prefix: str) -> tuple[bool, str]:
+def _create_alias_on_page(page, prefix: str, email: str = "") -> tuple[bool, str]:
+    recovery_email = recovery_email_for(email) if email else RECOVERY_EMAIL
     """在 Add a username 页面创建别名。返回 (成功, 完整别名或错误)。"""
     for attempt in range(6):
         try:
@@ -479,17 +520,17 @@ def _create_alias_on_page(page, prefix: str) -> tuple[bool, str]:
         # 中途又被安全验证拦截（创建别名也可能触发）——检测用 id/name 语言无关
         if ("Enter your code" in body or "Verify your email" in body
                 or "codeEntry" in page.content() or "proof-confirmation-email-input" in page.content()):
+            dbg("中途安全验证")
             lock_fd = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not lock_fd:
                 dbg("中途安全验证恢复邮箱锁超时")
                 continue
             try:
-                dbg("中途安全验证")
                 code = ""
                 for _ in range(14):
-                    code = _read_code()
+                    code = _read_code(email=recovery_email)
                     if code:
-                        dbg(f"mid code {code}")
+                        dbg("mid code obtained")
                         break
                     time.sleep(8)
                 if code:
@@ -497,9 +538,9 @@ def _create_alias_on_page(page, prefix: str) -> tuple[bool, str]:
                         _enter_code(page, code)
                     except Exception:
                         pass
-                continue
             finally:
                 flock_utils.release_flock(lock_fd)
+            continue
         time.sleep(4)
     return False, "重试耗尽"
 
@@ -527,7 +568,7 @@ def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420
                         body = ""
                     raise RuntimeError(f"登录/安全验证未完成({proxy}): {body}")
 
-            ok, result = _create_alias_on_page(page, prefix)
+            ok, result = _create_alias_on_page(page, prefix, email)
             return ok, result, result
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:150]}"
@@ -547,8 +588,8 @@ def create_alias(email: str, password: str, prefix: str = "", timeout: int = 420
 
 if __name__ == "__main__":
     # 测试: python3 ms_autobot.py "邮箱" "密码"
-    email = sys.argv[1] if len(sys.argv) > 1 else "example@outlook.com"
-    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
+    email = sys.argv[1] if len(sys.argv) > 1 else "shhxdo6759@outlook.com"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "rwgj1211"
     ok, alias, msg = create_alias(email, pwd)
     print(f"RESULT ok={ok} alias={alias}")
     print(f"DETAIL {msg}")
