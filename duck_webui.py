@@ -1021,13 +1021,21 @@ def api_addresses(limit: int = 50, offset: int = 0, unused: bool = False,
         where.append("used_for LIKE 'gpt_registered:%'")
     elif filt == "used":
         where.append("(used_for IS NOT NULL AND used_for != '')")
-    if search:
-        where.append("address LIKE ?")
-        params.append(f"%{search}%")
-    if tag:
-        # 标签筛选：tags 列逗号分隔包含该 tag
-        where.append("(',' || tags || ',') LIKE ?")
-        params.append(f"%,{tag},%")
+    search_terms = [term.strip() for term in search.split(',') if term.strip()]
+    if search_terms:
+        search_where = []
+        for term in search_terms:
+            search_where.append("(address LIKE ? OR username LIKE ? OR remark LIKE ?)")
+            params.extend([f"%{term}%"] * 3)
+        where.append("(" + " OR ".join(search_where) + ")")
+    tag_terms = [term.strip() for term in tag.split(',') if term.strip()]
+    if tag_terms:
+        invalid_tags = [term for term in tag_terms if not re.fullmatch(r"[A-Za-z0-9_-]+", term)]
+        if invalid_tags:
+            raise HTTPException(400, "tag 仅支持字母、数字、-、_")
+        tag_where = ["(',' || tags || ',') LIKE ?" for _ in tag_terms]
+        where.append("(" + " OR ".join(tag_where) + ")")
+        params.extend(f"%,{term},%" for term in tag_terms)
     wsql = ("WHERE " + " AND ".join(where)) if where else ""
     total = conn.execute(
         f"SELECT count(*) FROM addresses {wsql}", params).fetchone()[0]

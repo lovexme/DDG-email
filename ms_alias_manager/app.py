@@ -350,11 +350,13 @@ def list_tasks():
 def list_aliases(email: str = ""):
     conn = _db()
     if email:
-        rows = conn.execute("SELECT * FROM aliases WHERE email=? ORDER BY id DESC", (email,)).fetchall()
+        total = conn.execute("SELECT COUNT(*) FROM aliases WHERE email=?", (email,)).fetchone()[0]
+        rows = conn.execute("SELECT * FROM aliases WHERE email=? ORDER BY id DESC LIMIT 200", (email,)).fetchall()
     else:
+        total = conn.execute("SELECT COUNT(*) FROM aliases").fetchone()[0]
         rows = conn.execute("SELECT * FROM aliases ORDER BY id DESC LIMIT 200").fetchall()
     conn.close()
-    return {"ok": True, "items": [dict(r) for r in rows]}
+    return {"ok": True, "total": total, "items": [dict(r) for r in rows]}
 
 
 # ── 网页收信读 OTP（坏 cid 也能用，密码登录 outlook.live.com）──

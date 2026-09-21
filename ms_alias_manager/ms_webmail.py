@@ -23,29 +23,45 @@ from ms_autobot import (
     PROXIES, CHROMIUM, UA,
     _get_inbox_latest_ts, _read_code, _enter_code, _load_used_codes, dbg,
 )
-from config import RECOVERY_EMAIL
+from config import RECOVERY_EMAIL, RECOVERY_EMAIL_POOL, recovery_email_for
 from flock_utils import acquire_flock, release_flock
 
 MAIL_URL = "https://outlook.live.com/mail/0/"
 
 
 def _login(page, email: str, password: str) -> bool:
-    """登录 login.live.com，自动过 Verify your email。返回是否登录成功（进入 post 页/邮箱）。"""
+    """登录并用 DOM 信号处理安全验证；所有读码使用账号分配的恢复邮箱。"""
+    recovery_email = recovery_email_for(email) if email else RECOVERY_EMAIL
     last_code = ""
+    almost_tried = False
+
+    def read_and_enter(since: str, attempts: int = 14, target: str = "") -> bool:
+        nonlocal last_code
+        for _ in range(attempts):
+            code = _read_code(last_code, since, target or recovery_email)
+            if code:
+                last_code = code
+                _enter_code(page, code)
+                return True
+            time.sleep(8)
+        return False
+
     for step in range(12):
         try:
             body = page.inner_text("body")
+            content = page.content()
         except Exception:
             return False
         url = page.url
+        body_l = body.lower()
         dbg(f"webmail-login{step} url={url[:55]} body={body[:70]!r}")
-        # 成功标志：进入了 post.srf（登录成功跳转）或邮箱
+        if ("something went wrong" in body_l or "can't complete your request" in body_l
+                or "trouble signing you in" in body_l or "too many times" in body_l):
+            return False
         if "post.srf" in url or "outlook.live.com/mail" in url or "login.microsoftonline.com" in url:
             return True
-        # 登录页：微软新登录页邮箱 input 只有 type=email（name=loginfmt 已废弃）→
-        # 用 HTML 属性语言无关检测；英文文案仅兜底
-        if ("loginfmt" in page.content() or 'type="email"' in page.content()
-                or "Email or phone number" in body or "Sign in" in body):
+        # 登录/密码页使用稳定 input 结构，不依赖语言文案。
+        if "loginfmt" in content or 'type="email"' in content:
             try:
                 page.fill("input[type=email], input[name=loginfmt]", email, timeout=8000)
                 page.click("input[type=submit], button[type=submit]")
@@ -53,7 +69,7 @@ def _login(page, email: str, password: str) -> bool:
                 continue
             except Exception:
                 pass
-        if "Enter your password" in body or "passwd" in page.content():
+        if "passwd" in content or page.locator("input[type=password], input[name=passwd]").count():
             try:
                 page.fill("input[type=password], input[name=passwd]", password, timeout=8000)
                 page.click("input[type=submit], button[type=submit]")
@@ -61,130 +77,158 @@ def _login(page, email: str, password: str) -> bool:
                 continue
             except Exception:
                 pass
-        if "Stay signed in" in body:
-            try:
-                b = page.locator('input[type=submit][value="Yes"], button:has-text("Yes")').first
-                if b.count():
-                    b.click()
-                    time.sleep(5)
+        if "kmsi" in url.lower() or "Stay signed in" in body:
+            clicked = False
+            for selector in ('input[type=submit][value="Yes"]', 'button:has-text("Yes")', 'text="Yes"'):
+                try:
+                    button = page.locator(selector).first
+                    if button.count():
+                        button.click()
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if clicked:
+                time.sleep(5)
+            continue
+        # Verify email：先尝试密码绕过；不可用才按轮换邮箱发码/读码。
+        if "proof-confirmation-email-input" in content:
+            bypassed = False
+            for selector in ('text="Use your password"', 'text="Uw wachtwoord gebruiken"',
+                             'text="Gebruik uw wachtwoord"', 'text="Passwort verwenden"',
+                             'text="Utiliser un mot de passe"', 'text="Usar contraseña"',
+                             'text="パスワードを使用する"'):
+                try:
+                    item = page.locator(selector).first
+                    if item.count():
+                        item.click()
+                        bypassed = True
+                        break
+                except Exception:
+                    continue
+            if bypassed:
+                time.sleep(5)
                 continue
-            except Exception:
-                pass
-        # Verify your email / Enter your code（自动读码）→ 优先 Use your password 绕过
-        if "Verify your email" in body:
             lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not lock_fd:
-                dbg("webmail 恢复邮箱锁超时")
                 continue
             try:
                 try:
-                    l = page.locator('text="Use your password"').first
-                    if l.count():
-                        l.click()
-                        dbg("webmail 点击 Use your password")
-                        time.sleep(5)
-                        continue
-                except Exception:
-                    pass
-                try:
-                    page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
-                    since = _get_inbox_latest_ts()
-                    dbg(f"since={since}")
-                    # Send code 是 button 且可能无 type=submit → 用文案定位
+                    page.fill("#proof-confirmation-email-input", recovery_email, timeout=10000)
+                    since = _get_inbox_latest_ts(recovery_email)
                     page.locator('button:has-text("Send code"), input[type=submit], button[type=submit]').first.click()
                     time.sleep(12)
+                    read_and_enter(since)
                 except Exception:
-                    since = ""
-                code = ""
-                for _ in range(14):
-                    code = _read_code(last_code, since)
-                    if code:
-                        last_code = code
-                        break
-                    time.sleep(8)
-                if code:
-                    try:
-                        _enter_code(page, code)
-                    except Exception:
-                        pass
-                continue
+                    pass
             finally:
                 release_flock(lock_fd)
-        if "Enter your code" in body:
+            continue
+        # #codeEntry/name=otc：语言无关验证码页。
+        if "codeEntry" in content or 'name="otc"' in content:
             lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not lock_fd:
-                dbg("webmail 恢复邮箱锁超时")
                 continue
             try:
-                code = ""
-                # 先尝试读码（页面到达此步骤时可能刚发过码）
-                since = _get_inbox_latest_ts()
-                for _ in range(6):
-                    code = _read_code(last_code, since)
-                    if code:
-                        last_code = code
-                        break
-                    time.sleep(8)
-                if not code:
-                    # 无新码 → 点 Resend code 重新发码
-                    try:
-                        b = page.locator('button:has-text("Resend code"), a:has-text("Resend code")').first
-                        if b.count():
-                            b.click()
-                            dbg("点击 Resend code")
-                            time.sleep(6)
-                            since = _get_inbox_latest_ts()
-                    except Exception:
-                        pass
-                    for _ in range(10):
-                        code = _read_code(last_code, since)
-                        if code:
-                            last_code = code
+                since = _get_inbox_latest_ts(recovery_email)
+                if not read_and_enter(since, 6):
+                    for selector in ('button:has-text("Resend code")', 'a:has-text("Resend code")',
+                                     'text="Code opnieuw verzenden"', 'text="Code erneut senden"',
+                                     'text="Renvoyer le code"', 'text="Reenviar código"'):
+                        try:
+                            button = page.locator(selector).first
+                            if button.count():
+                                since = _get_inbox_latest_ts(recovery_email)
+                                button.click()
+                                time.sleep(6)
+                                break
+                        except Exception:
+                            continue
+                    read_and_enter(since, 10)
+            finally:
+                release_flock(lock_fd)
+            continue
+        # identity/confirm：默认 OTT #iProof0，发码前记录基线。
+        if "identity/confirm" in url or 'id="iProof0"' in content:
+            lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not lock_fd:
+                continue
+            try:
+                proof = page.locator("#iProof0")
+                if proof.count() and not proof.is_checked():
+                    proof.check(timeout=5000)
+                since = _get_inbox_latest_ts(recovery_email)
+                page.locator("#iSelectProofAction").first.click()
+                time.sleep(6)
+                if "codeEntry" in page.content() or 'name="otc"' in page.content():
+                    read_and_enter(since)
+                elif "something went wrong" in page.inner_text("body").lower():
+                    return False
+            except Exception:
+                pass
+            finally:
+                release_flock(lock_fd)
+            continue
+        # Almost there：掩码匹配实际登记邮箱，且在点发送前记录基线。
+        if "Almost there" in body or "Just one more step" in body:
+            if almost_tried:
+                return False
+            almost_tried = True
+            for _ in range(6):
+                time.sleep(3)
+                if "Almost there" not in page.inner_text("body"):
+                    break
+            else:
+                mask = re.search(r"Send a code to\s+([A-Za-z0-9._-]+)\*+", body)
+                target = recovery_email
+                if mask:
+                    prefix = mask.group(1).lower()
+                    for candidate in [RECOVERY_EMAIL] + list(RECOVERY_EMAIL_POOL):
+                        if candidate.lower().startswith(prefix):
+                            target = candidate
                             break
-                        time.sleep(8)
-                if code:
-                    try:
-                        _enter_code(page, code)
-                    except Exception:
-                        pass
-                continue
-            finally:
-                release_flock(lock_fd)
-        if "protect your account" in body:
+                    else:
+                        return False
+                lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+                if not lock_fd:
+                    continue
+                try:
+                    since = _get_inbox_latest_ts(target)
+                    button = page.locator('button:has-text("Send a code"), button:has-text("Send code"), input[type=submit], button[type=submit], text="Send code"').first
+                    if button.count():
+                        button.click()
+                        time.sleep(10)
+                        read_and_enter(since, 10, target)
+                finally:
+                    release_flock(lock_fd)
+            continue
+        # protect/Add email：通过可交互 Add email/安全页进入，不把中文/英文提示作为唯一判断。
+        add_email = page.locator('button:has-text("Add email"), a:has-text("Add email")').first
+        if "protect your account" in body_l or add_email.count():
             lock_fd = acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not lock_fd:
-                dbg("webmail 恢复邮箱锁超时")
                 continue
             try:
-                try:
-                    # Add email 可能是无 type=submit 的 button/a（同 Send code 坑）
-                    page.locator('button:has-text("Add email"), a:has-text("Add email")').first.click()
+                if add_email.count():
+                    add_email.click()
                     time.sleep(6)
-                    inp = page.locator("input:visible:not([type=submit]):not([type=hidden])").first
-                    inp.fill(RECOVERY_EMAIL, timeout=10000)
-                    since = _get_inbox_latest_ts()
-                    page.locator('button:has-text("Next")').first.click()
-                    time.sleep(12)
-                except Exception:
-                    since = ""
-                code = ""
-                for _ in range(14):
-                    code = _read_code(last_code, since)
-                    if code:
-                        last_code = code
-                        break
-                    time.sleep(8)
-                if code:
-                    try:
-                        _enter_code(page, code)
-                    except Exception:
-                        pass
-                continue
+                inp = page.locator('input[type="email"]:visible, input[name*="email"]:visible, input:visible:not([type=submit]):not([type=hidden])').first
+                inp.fill(recovery_email, timeout=10000)
+                since = _get_inbox_latest_ts(recovery_email)
+                page.locator('button:has-text("Next"), input[type=submit]:visible').first.click()
+                time.sleep(6)
+                post_body = page.inner_text("body").lower()
+                if "something went wrong" in post_body or "can't complete" in post_body:
+                    return False
+                if "codeEntry" in page.content() or 'name="otc"' in page.content():
+                    read_and_enter(since)
+            except Exception:
+                pass
             finally:
                 release_flock(lock_fd)
+            continue
         time.sleep(4)
     return False
-
 
 def _extract_otp(body_text: str) -> str:
     """从邮件正文提取 OTP（5-8 位数字）或 verify 链接。"""
