@@ -145,6 +145,13 @@ def _launch(proxy: str = "", email: str = "", exit_country: str = ""):
         ctx_kwargs.update(fingerprint_pool.context_kwargs(fp))
     else:
         ctx_kwargs.update({"user_agent": UA, "viewport": {"width": 1366, "height": 900}, "locale": "en-US"})
+    # 强制英文 UI：微软登录/管理页按钮文案按语言变化，英文最稳；
+    # 真实用户跨语言登录常见，不增加风控（UA/视口/时区仍按指纹联动）
+    ctx_kwargs["locale"] = "en-US"
+    ctx_kwargs["extra_http_headers"] = {
+        **ctx_kwargs.get("extra_http_headers", {}),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
     ctx = browser.new_context(**ctx_kwargs)
     # 注入 navigator 硬件一致性（最小注入：统一真实基线）
     if fp:

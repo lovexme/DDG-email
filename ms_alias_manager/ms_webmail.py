@@ -266,6 +266,12 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
             fp = fingerprint_pool.pick_fingerprint(email)
             ctx_kwargs = dict(proxy={"server": proxy})
             ctx_kwargs.update(fingerprint_pool.context_kwargs(fp))
+            # 强制英文 UI（同 ms_autobot：按钮文案语言无关性最稳）
+            ctx_kwargs["locale"] = "en-US"
+            ctx_kwargs["extra_http_headers"] = {
+                **ctx_kwargs.get("extra_http_headers", {}),
+                "Accept-Language": "en-US,en;q=0.9",
+            }
             ctx = browser.new_context(**ctx_kwargs)
             # 注入 navigator 硬件一致性（最小注入）
             try:
