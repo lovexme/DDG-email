@@ -208,7 +208,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 pass
         if "Stay signed in" in body or "kmsi" in page.url.lower():
             try:
-                b = page.locator('input[type=submit], button[type=submit]').first
+                # 必须有 Yes 精确匹配：Yes/No 是 button（可能无 type=submit）
+                b = page.locator('input[type=submit][value="Yes"], button:has-text("Yes"), text="Yes"').first
                 if b.count():
                     b.click()
                     time.sleep(5)
@@ -325,8 +326,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
         if "Almost there" in body:
             dbg("Almost there: 等待自动跳转（不点按钮）")
             jumped = False
-            for _ in range(10):
-                time.sleep(2)
+            for _ in range(20):
+                time.sleep(3)
                 try:
                     b2 = page.inner_text("body")
                 except Exception:
