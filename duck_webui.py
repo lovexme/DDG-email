@@ -205,24 +205,40 @@ EXTRACT_LOCK = threading.Lock()   # 提号并发限流锁（防止瞬时打爆 D
 
 
 def _reserve_alias_pending(base: str, prefix: str) -> tuple[bool, str]:
-    """Atomically enforce 10-total/2-per-rolling-week and reserve one alias."""
+    """Atomically enforce 10-total/2-per-rolling-week/1-per-day (successful only).
+
+    failed 记录不占额度：微软只对创建成功的别名计数，失败尝试不消耗配额，
+    否则大批 failed 会让账号「假满」跳过。
+    """
     from datetime import datetime, timedelta
     alias = f"{prefix}@outlook.com"
     now = datetime.now()
     created_at = now.strftime("%Y-%m-%d %H:%M:%S")
     week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+    today = now.strftime("%Y-%m-%d")
     conn = _db()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        total = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (base,)).fetchone()[0]
-        weekly = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND created_at>=?",
-                              (base, week_ago)).fetchone()[0]
+        total = conn.execute(
+            "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND status IN ('used','ready')",
+            (base,)).fetchone()[0]
+        weekly = conn.execute(
+            "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND created_at>=? "
+            "AND status IN ('used','ready')",
+            (base, week_ago)).fetchone()[0]
+        daily = conn.execute(
+            "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND substr(created_at,1,10)=? "
+            "AND status IN ('used','ready')",
+            (base, today)).fetchone()[0]
         if total >= 10:
             conn.rollback()
             return False, "累计别名额度已满(10/10)"
         if weekly >= 2:
             conn.rollback()
             return False, "7天滚动别名额度已满(2/2)"
+        if daily >= 1:
+            conn.rollback()
+            return False, "今日别名额度已满(1/1)"
         cur = conn.execute("INSERT OR IGNORE INTO outlook_aliases(base_email,alias_email,status,created_at) "
                            "VALUES(?,?, 'pending', ?)", (base, alias, created_at))
         if cur.rowcount != 1:
