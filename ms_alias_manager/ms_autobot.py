@@ -361,21 +361,19 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     break
             if jumped:
                 continue
-            # 等待超时仍停留：不点 Send a code（实测会打断自动跳转导致永久卡死），
-            # 且 Almost there 验证码发到登录邮箱/已绑恢复邮箱，读码目标不匹配读不到。
-            # 交由外层超时快速失败，避免 12 步×120s 空转。
-            dbg("Almost there 超时未跳转，本轮放弃该代理")
-            return False, "Almost there 超时未自动跳转"
-            # 等待超时仍停留 → 兜底：点击发码到恢复邮箱（新恢复邮箱能收到）
-            # 恢复邮箱取码必须跨进程串行（多平台同时发码→串码→风控）
-            dbg("Almost there 超时，兜底发码到恢复邮箱")
+            # 120s 未自动跳转：Almost there 页需验证码，发码目标 = 该账号分配的恢复邮箱（轮换后可读）→
+            # 点 Send a code 发码 → 读 recovery_email → 填码。恢复邮箱取码必须跨进程串行。
+            dbg("Almost there 超时未跳转，尝试发码到恢复邮箱并读码")
             _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not _lk:
                 dbg("恢复邮箱锁超时，跳过本轮")
                 continue
             try:
                 try:
-                    b = page.locator('button:has-text("Send a code"), button[type=submit]').first
+                    b = page.locator(
+                        'button:has-text("Send a code"), button:has-text("Send code"), '
+                        'input[type=submit], button[type=submit], text="Send code"'
+                    ).first
                     if b.count():
                         b.click()
                         time.sleep(10)
