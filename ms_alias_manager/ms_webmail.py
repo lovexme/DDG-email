@@ -90,7 +90,8 @@ def _login(page, email: str, password: str) -> bool:
                     page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
                     since = _get_inbox_latest_ts()
                     dbg(f"since={since}")
-                    page.locator('button[type=submit]:has-text("Send code")').first.click()
+                    # Send code 是 button 且可能无 type=submit → 用文案定位
+                    page.locator('button:has-text("Send code"), input[type=submit], button[type=submit]').first.click()
                     time.sleep(12)
                 except Exception:
                     since = ""

@@ -216,20 +216,26 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             except Exception:
                 pass
         # Verify your email: 优先点 Use your password 绕过验证码（恢复邮箱可能被风控收不到码）
-        # 检测用 #proof-confirmation-email-input（语言无关）；按钮文案多语言变体
+        # 检测用 #proof-confirmation-email-input（语言无关）；按钮文案多语言逐个尝试
+        # （实测 text= 多语言组合选择器会整体匹配失败 count=0，必须单个逐个试）
         if "Verify your email" in body or "proof-confirmation-email-input" in page.content():
-            try:
-                l = page.locator(
-                    'text="Use your password", text="Uw wachtwoord gebruiken", text="Gebruik uw wachtwoord", '
-                    'text="Passwort verwenden", text="Utiliser un mot de passe", text="Usar contraseña", '
-                    'text="パスワードを使用する"').first
-                if l.count():
-                    l.click()
-                    dbg("点击 Use your password（绕过恢复邮箱验证码）")
-                    time.sleep(5)
+            _pwd_clicked = False
+            for _sel in ('text="Use your password"', 'text="Uw wachtwoord gebruiken"',
+                         'text="Gebruik uw wachtwoord"', 'text="Passwort verwenden"',
+                         'text="Utiliser un mot de passe"', 'text="Usar contraseña"',
+                         'text="パスワードを使用する"'):
+                try:
+                    l = page.locator(_sel).first
+                    if l.count():
+                        l.click()
+                        _pwd_clicked = True
+                        break
+                except Exception:
                     continue
-            except Exception:
-                pass
+            if _pwd_clicked:
+                dbg("点击 Use your password（绕过恢复邮箱验证码）")
+                time.sleep(5)
+                continue
             # 兜底：填恢复邮箱 → Send code（仅当 Use your password 不可用时）
             # 恢复邮箱取码必须跨进程串行（多平台同时发码→串码→风控）
             _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
@@ -241,7 +247,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     page.fill("#proof-confirmation-email-input", RECOVERY_EMAIL, timeout=10000)
                     since = _get_inbox_latest_ts()   # 发码前基线
                     dbg(f"since={since}")
-                    page.locator('input[type=submit], button[type=submit]').first.click()
+                    # Send code 是 button 且可能无 type=submit → 用文案定位
+                    page.locator('button:has-text("Send code"), input[type=submit], button[type=submit]').first.click()
                     time.sleep(12)
                 except Exception:
                     since = ""
