@@ -395,6 +395,62 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             finally:
                 flock_utils.release_flock(_lk)
             continue
+        # identity/confirm 安全挑战页（Help us protect your account）：
+        # 默认 OTT radio(#iProof0) = 发验证码到该账号分配的恢复邮箱（可读），
+        # 选中 → 点 #iSelectProofAction(Next) 发码 → 读 recovery_email → 填码
+        if ("Help us protect your account" in body or "identity/confirm" in url
+                or 'id="iProof0"' in page.content()):
+            dbg("identity/confirm 安全挑战：走 OTT 发码到恢复邮箱")
+            _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
+            if not _lk:
+                dbg("恢复邮箱锁超时，跳过本轮")
+                continue
+            try:
+                try:
+                    r0 = page.locator("#iProof0")
+                    if r0.count() and not r0.is_checked():
+                        r0.check(timeout=5000)
+                        time.sleep(1)
+                    page.locator("#iSelectProofAction").first.click()
+                    dbg("已点 Next 发码")
+                    entered = False
+                    for _wc in range(5):
+                        time.sleep(3)
+                        try:
+                            _cb = page.inner_text("body")
+                            _cc = page.content()
+                        except Exception:
+                            _cb = _cc = ""
+                        if "codeEntry" in _cc or "Enter your code" in _cb or "I have a code" in _cb:
+                            entered = True
+                            dbg("confirm 提交后进入验证码页")
+                            break
+                        if ("Something went wrong" in _cb or "try again" in _cb.lower()
+                                or "can't complete" in _cb.lower()):
+                            dbg("confirm 提交后微软错误页，快速失败")
+                            return False
+                    if not entered:
+                        dbg("confirm 提交后未见验证码页，跳过读码")
+                        continue
+                    since = _get_inbox_latest_ts(recovery_email)
+                    code = ""
+                    for _ in range(14):
+                        code = _read_code(last_code, since, recovery_email)
+                        if code:
+                            last_code = code
+                            break
+                        time.sleep(8)
+                    if code:
+                        try:
+                            _enter_code(page, code)
+                        except Exception:
+                            pass
+                except Exception as e:
+                    dbg(f"confirm 处理异常: {type(e).__name__}: {str(e)[:80]}")
+                    continue
+            finally:
+                flock_utils.release_flock(_lk)
+            continue
         # protect your account 安全页（基线在发码前取！）
         if "protect your account" in body:
             _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
