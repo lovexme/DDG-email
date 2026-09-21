@@ -386,7 +386,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 continue
             try:
                 try:
-                    page.locator('button[type=submit]:has-text("Add email")').first.click()
+                    # Add email 可能是无 type=submit 的 button/a（同 Send code 坑）
+                    page.locator('button:has-text("Add email"), a:has-text("Add email")').first.click()
                     time.sleep(6)
                     inp = page.locator("input:visible:not([type=submit]):not([type=hidden])").first
                     inp.fill(RECOVERY_EMAIL, timeout=10000)
