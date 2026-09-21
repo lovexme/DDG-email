@@ -346,10 +346,10 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
         if "Almost there" in body:
             dbg("Almost there: 等待自动跳转（不点按钮）")
             if _almost_tried:
-                return False, "Almost there 卡死（120s 未自动跳转）"
+                return False, "Almost there 卡死（未自动跳转）"
             _almost_tried = True
             jumped = False
-            for _ in range(40):
+            for _ in range(6):   # 18s 快速判断（实测几乎不会自动跳，不浪费 120s）
                 time.sleep(3)
                 try:
                     b2 = page.inner_text("body")
@@ -367,15 +367,32 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     break
             if jumped:
                 continue
-            # 120s 未自动跳转：Almost there 页需验证码，发码目标 = 该账号分配的恢复邮箱（轮换后可读）→
-            # 点 Send a code 发码 → 读 recovery_email → 填码。恢复邮箱取码必须跨进程串行。
-            dbg("Almost there 超时未跳转，尝试发码到恢复邮箱并读码")
+            # 18s 未自动跳转：Almost there = 恢复邮箱 OTT 验证（实测页面显示 Send a code to <掩码>@outlook.com，
+            # 非短信/Authenticator）。关键：掩码目标 = 账号已登记的恢复邮箱（如 ja*****），
+            # 不一定是我们轮换分配的 recovery_email！提取掩码 → 从候选池找前缀匹配的读码邮箱；无匹配不盲读。
+            dbg("Almost there 超时未跳转，尝试发码到页面掩码对应的恢复邮箱")
+            mask_m = re.search(r"Send a code to\s+([A-Za-z0-9._-]+)\*+", body)
+            mask_prefix = (mask_m.group(1) if mask_m else "").lower()
+            read_email = recovery_email
+            if mask_prefix:
+                _cands = [RECOVERY_EMAIL] + list(RECOVERY_EMAIL_POOL) + \
+                         ["kristenwolfe5223j@outlook.com", "deborahbrown668th@outlook.com"]
+                for _c in _cands:
+                    if _c.lower().startswith(mask_prefix):
+                        read_email = _c
+                        dbg(f"掩码 {mask_prefix}***** 匹配读码邮箱 {read_email}")
+                        break
+                else:
+                    dbg(f"掩码 {mask_prefix}***** 无匹配候选，不盲读")
+                    return False
             _lk = flock_utils.acquire_flock("/tmp/ms_recovery_code.lock", timeout=300)
             if not _lk:
                 dbg("恢复邮箱锁超时，跳过本轮")
                 continue
             try:
                 try:
+                    # pre-send 基线：必须在点发码前取（否则邮件 10s 内到达会被基线过滤掉——实测时序 bug）
+                    since = _get_inbox_latest_ts(read_email)
                     b = page.locator(
                         'button:has-text("Send a code"), button:has-text("Send code"), '
                         'input[type=submit], button[type=submit], text="Send code"'
@@ -383,12 +400,14 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     if b.count():
                         b.click()
                         time.sleep(10)
+                    else:
+                        dbg("Almost there 页无 Send 按钮")
+                        continue
                 except Exception:
                     pass
-                since = _get_inbox_latest_ts(recovery_email)
                 code = ""
                 for _ in range(10):
-                    code = _read_code(last_code, since, recovery_email)
+                    code = _read_code(last_code, since, read_email)
                     if code:
                         last_code = code
                         break
@@ -402,7 +421,7 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 flock_utils.release_flock(_lk)
             continue
         # identity/confirm 安全挑战页（Help us protect your account）：
-        # 默认 OTT radio(#iProof0) = 发验证码到该账号分配的恢复邮箱（可读），
+        # 默认 OTT radio(#iProof0) = 发验证码到该账号分配的恢复邮箱（al***** 正好可读），
         # 选中 → 点 #iSelectProofAction(Next) 发码 → 读 recovery_email → 填码
         if ("Help us protect your account" in body or "identity/confirm" in url
                 or 'id="iProof0"' in page.content()):
