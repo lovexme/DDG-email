@@ -189,10 +189,13 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             dbg("微软错误页(can't complete/trouble signing)，快速失败")
             return False
         # 成功: names/manage 或 aliases 页
-        if "names/manage" in url or "account.live.com/names" in url:
+        # 必须排除 Almost there（其 URL ru= 参数含 AddAssocId/names 会误导——实测 alias-attempt 空转根因）
+        if "Almost there" in body or "Just one more step" in body:
+            pass
+        elif "names/manage" in url or "account.live.com/names" in url:
             dbg(">>> 到 names/manage")
             return True
-        if "AddAssocId" in url or "Add a username" in body:
+        elif "AddAssocId" in url or "Add a username" in body:
             return True
         # 登录页：微软新登录页邮箱 input 只有 type=email（name=loginfmt 已废弃）→
         # 用 HTML 属性语言无关检测；英文文案仅兜底
@@ -352,7 +355,10 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     b2 = page.inner_text("body")
                 except Exception:
                     b2 = ""
-                if "Stay signed in" in b2 or "kmsi" in page.url.lower() or "names/manage" in page.url or "AddAssocId" in page.url:
+                if ("Stay signed in" in b2
+                        or (("names/manage" in page.url or "AddAssocId" in page.url)
+                            and "Almost there" not in b2 and "Just one more step" not in b2)) \
+                        or "kmsi" in page.url.lower():
                     jumped = True
                     dbg("自动跳转成功")
                     break
