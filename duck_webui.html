@@ -817,7 +817,7 @@ async function delProxy(u){
   loadProxies();
 }
 async function enableProxy(u){
-  await fetch('/api/proxies/disable?url=' + encodeURIComponent(u) + '&hours=-100', { method:'POST' });
+  await post('/api/proxies/disable', { url:u, hours:-100 });
   loadProxies();
 }
 async function disableProxy(u){
@@ -895,7 +895,7 @@ async function genAlias(){
 
 async function startReg(){
   if ($('#regSource').disabled || !$('#regSource').value) { toast('请到配置页启用至少一个邮箱源'); return; }
-  const d = await post('/api/register', { count:+$('#regCount').value, mail_source:$('#regSource').value });
+  const d = await post('/api/register', { count:+$('#regCount').value, mail_source:$('#regSource').value, concurrency:+($('#regConc').value||0) || undefined });
   if (d.ok){ toast('注册任务已启动: ' + d.task_id); loadTasks(); } else toast('失败: ' + (d.detail||''));
 }
 
@@ -1046,7 +1046,9 @@ async function olkAliasRefresh() {
 async function doExtract(){
   const n = +$('#extCount').value;
   const base = location.origin;
-  const link = `${base}/api/extract?count=${n}&token=${encodeURIComponent(CFG.extract_token||'')}`;
+  const lk = await j(`${base}/api/extract/link?count=${n}`);
+  if (!lk.ok){ $('#extInfo').textContent = '失败: ' + (lk.detail||lk.text||''); return; }
+  const link = base + lk.link;
   $('#extLink').textContent = link;
   $('#extInfo').textContent = '提取中…';
   const d = await j(link);
@@ -1055,9 +1057,10 @@ async function doExtract(){
   $('#extResult').innerHTML = '';
   addrState.page = 1; loadAddr();
 }
-function copyExtractLink(){
+async function copyExtractLink(){
   const n = +$('#extCount').value;
-  const link = `${location.origin}/api/extract?count=${n}&token=${encodeURIComponent(CFG.extract_token||'')}`;
+  const lk = await j(`${location.origin}/api/extract/link?count=${n}`);
+  const link = lk.ok ? location.origin + lk.link : '';
   function fallback(){
     // clipboard API 不可用/被拒时降级：textarea + execCommand，附带选中反馈
     const ta = document.createElement('textarea');

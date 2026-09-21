@@ -379,8 +379,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             mask_prefix = (mask_m.group(1) if mask_m else "").lower()
             read_email = recovery_email
             if mask_prefix:
-                _cands = [RECOVERY_EMAIL] + list(RECOVERY_EMAIL_POOL) + \
-                         ["kristenwolfe5223j@outlook.com", "deborahbrown668th@outlook.com"]
+                # 候选仅健康轮换池 + 当前配置的恢复邮箱（已弃用的 kristenwolfe/deborahbrown 不放回自动匹配）
+                _cands = [RECOVERY_EMAIL] + list(RECOVERY_EMAIL_POOL)
                 for _c in _cands:
                     if _c.lower().startswith(mask_prefix):
                         read_email = _c
@@ -440,6 +440,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     if r0.count() and not r0.is_checked():
                         r0.check(timeout=5000)
                         time.sleep(1)
+                    # pre-send 基线：必须在点发码前取（否则邮件 15s 内到达会被基线过滤掉）
+                    since = _get_inbox_latest_ts(recovery_email)
                     page.locator("#iSelectProofAction").first.click()
                     dbg("已点 Next 发码")
                     entered = False
@@ -461,7 +463,6 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     if not entered:
                         dbg("confirm 提交后未见验证码页，跳过读码")
                         continue
-                    since = _get_inbox_latest_ts(recovery_email)
                     code = ""
                     for _ in range(14):
                         code = _read_code(last_code, since, recovery_email)
@@ -612,9 +613,11 @@ def _create_alias_on_page(page, prefix: str, email: str = "") -> tuple[bool, str
                 dbg("中途安全验证恢复邮箱锁超时")
                 continue
             try:
+                # 进入验证码页时取基线（过滤旧码）+ 传 last_code 防重复
+                since = _get_inbox_latest_ts(recovery_email)
                 code = ""
                 for _ in range(14):
-                    code = _read_code(email=recovery_email)
+                    code = _read_code(last_code, since, recovery_email)
                     if code:
                         dbg("mid code obtained")
                         break

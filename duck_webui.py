@@ -23,6 +23,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+from urllib.parse import quote
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
@@ -327,7 +328,8 @@ def _gen_addresses_wrapper(task: Task, count: int):
     # conn 由线程本地管理，无需 close
     if not accounts:
         task.add_log("[!] 账号池为空或全部号今日已打满/冷却，无需生成")
-        task.status = "done"
+        if task.status != "cancelled":
+            task.status = "done"
         task.done = task.total
         return
 
@@ -409,7 +411,8 @@ def _gen_addresses_wrapper(task: Task, count: int):
                 for i, a in enumerate(accounts)]
         for f in futs:
             f.result()
-    task.status = "done"
+    if task.status != "cancelled":
+        task.status = "done"
     ok_n, fail_n, _ = task.snapshot()
     task.add_log(f"📊 完成: 新增 {ok_n} 地址 / 跳过 {fail_n}")
 
@@ -417,7 +420,19 @@ def _gen_addresses_wrapper(task: Task, count: int):
 def _start_task(task: Task, fn, *args):
     with TASKS_LOCK:
         TASKS[task.id] = task
-    t = threading.Thread(target=fn, args=(task, *args), daemon=True)
+
+    def _runner():
+        try:
+            fn(task, *args)
+        except Exception as e:
+            try:
+                task.add_log(f"[!] 任务异常: {type(e).__name__}: {str(e)[:150]}")
+                with task._lock:
+                    task.status = "error"
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_runner, daemon=True)
     t.start()
     return task
 
@@ -806,6 +821,7 @@ class RegisterReq(BaseModel):
     count: int = Field(1, ge=1, le=1000)
     proxies: Optional[list[str]] = Field(None, max_length=50)
     mail_source: str = "cf"   # cf | fmail | outlook | tempmail
+    concurrency: Optional[int] = Field(None, ge=1, le=20, description="注册并发 1-20")
 
 
 @app.post("/api/register")
@@ -830,7 +846,7 @@ def api_register(req: RegisterReq):
         raise HTTPException(400, f"代理格式不合法: {bad[0][:60]}（需 http(s)/socks5 前缀）")
     task = Task("register", f"注册 {req.count} 个 DDG 账号", req.count)
     # 预分配代理：每个任务轮换出口
-    _start_task(task, _run_register_batch, req.count, proxies, req.mail_source)
+    _start_task(task, _run_register_batch, req.count, proxies, req.mail_source, req.concurrency or 0)
     return {"ok": True, "task_id": task.id}
 
 
@@ -852,7 +868,7 @@ def _proxy_disabled(url: str) -> bool:
     return False
 
 
-def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source: str):
+def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source: str, concurrency: int = 0):
     """注册 count 个账号。每个名额自动轮换所有出口——失败换下一个 IP，
     直到成功或出口耗尽（DDG 每出口每天 1 个注册配额）。"""
     proxies = [p for p in proxies if p.strip()]
@@ -919,14 +935,18 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         task.add_log(f"[!] 名额 {i + 1} 重试 {MAX_TRY} 次仍失败: {last_err[:120]}")
         task.bump(fail=1, done=1)
 
-    try:
-        configured = load_config().get("concurrency", 6)
-        concurrency = int(configured) if configured is not None else 6
-    except (TypeError, ValueError):
-        configured, concurrency = None, 6
-    concurrency = max(1, min(concurrency, 20))
-    task.add_log(f"注册并发 {concurrency}（配置值 {configured!r}，钳制范围 1-20）")
-    with ThreadPoolExecutor(max_workers=min(count, concurrency)) as ex:
+    if concurrency:   # 请求级并发优先（参数在覆盖前判断）
+        conc = max(1, min(int(concurrency), 20))
+        configured = f"req:{concurrency}"
+    else:
+        try:
+            configured = load_config().get("concurrency", 6)
+            conc = int(configured) if configured is not None else 6
+        except (TypeError, ValueError):
+            configured, conc = None, 6
+        conc = max(1, min(conc, 20))
+    task.add_log(f"注册并发 {conc}（来源 {configured!r}，钳制范围 1-20）")
+    with ThreadPoolExecutor(max_workers=min(count, conc)) as ex:
         futs = [ex.submit(_try_one, i) for i in range(count)]
         for f in futs:
             f.result()
@@ -942,7 +962,8 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
                 task.add_log(f"[收尾] 释放遗留 in_use 认领 {cur.rowcount} 个")
     except Exception as e:
         task.add_log(f"[!] 收尾清理失败: {e}")
-    task.status = "done"
+    if task.status != "cancelled":
+        task.status = "done"
     task.add_log(f"完成: 成功 {task.ok} / 失败 {task.fail}")
 
 
@@ -956,9 +977,10 @@ def api_gen_addresses(req: GenReq):
         raise HTTPException(400, "count 范围 1-10000")
     with TASKS_LOCK:
         running = [t for t in TASKS.values() if t.kind == "gen" and t.status == "running"]
-    if running:
-        raise HTTPException(409, f"已有产号任务在跑（task={running[0].id}），请等它完成或先停止")
-    task = Task("gen", f"生成 {req.count} 个地址", req.count)
+        if running:
+            raise HTTPException(409, f"已有产号任务在跑（task={running[0].id}），请等它完成或先停止")
+        task = Task("gen", f"生成 {req.count} 个地址", req.count)
+        TASKS[task.id] = task
     _start_task(task, _gen_addresses_wrapper, req.count)
     return {"ok": True, "task_id": task.id}
 
@@ -1303,7 +1325,8 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
     task.add_log(f"开始 +tag 分裂 {len(bases)} 个 done 基底号（{plus_concurrency} 线程，proxy={proxy}）")
     if not bases:
         task.add_log("[!] 没有可分裂的 done 基底号（都已分裂过或池空）")
-        task.status = "done"
+        if task.status != "cancelled":
+            task.status = "done"
         return
 
     def _do_one(base: str, idx: int) -> None:
@@ -1349,7 +1372,8 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
                 pass
         if task.stop_event.is_set():
             task.add_log("[停止] 已停止，剩余任务跳过")
-    task.status = "done"
+    if task.status != "cancelled":
+        task.status = "done"
     task.add_log(f"完成: 成功 {task.ok} / 失败 {task.fail} / 总数 {len(bases)}")
 
 
@@ -1381,9 +1405,10 @@ def api_outlook_plus_split(req: PlusSplitReq):
     """一键 +tag 分裂母号：对 done 基底号批量生成 +别名 母号。"""
     with TASKS_LOCK:
         running = [t for t in TASKS.values() if t.kind == "plus_split" and t.status == "running"]
-    if running:
-        raise HTTPException(409, f"已有 +tag 分裂任务在跑（task={running[0].id}），请等它完成或先停止")
-    task = Task("plus_split", "Outlook +tag 分裂母号", 0)
+        if running:
+            raise HTTPException(409, f"已有 +tag 分裂任务在跑（task={running[0].id}），请等它完成或先停止")
+        task = Task("plus_split", "Outlook +tag 分裂母号", 0)
+        TASKS[task.id] = task
     _start_task(task, _plus_split_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099")
     return {"ok": True, "task_id": task.id, "total": task.total}
 
@@ -1429,7 +1454,8 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
     task.add_log(f"开始生成微软别名 {len(bases)} 个（{workers} 线程，proxy={proxy}）")
     if not bases:
         task.add_log("[!] 没有可用的 done 基底号（需要 done + 有真实密码 + 别名未满10）")
-        task.status = "done"
+        if task.status != "cancelled":
+            task.status = "done"
         return
 
     # 单飞锁：微软同一账号不能并发创建别名；不同账号可并行（但共用恢复邮箱读码，加全局锁更稳）
@@ -1500,20 +1526,22 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
                 task.add_log("[!] 任务已停止")
                 break
             fut.result()
-    task.status = "done"
+    if task.status != "cancelled":
+        task.status = "done"
     task.add_log("== 别名生成完成 ==")
 
 
 @app.post("/api/outlook/alias_gen")
 def api_outlook_alias_gen(req: AliasGenReq):
     """生成微软正式别名（存 outlook_aliases，供 DDG 注册绕过 +tag 溯源限流）。"""
-    # single-flight 拒重：alias_gen 任务互不互斥（create_alias 走恢复邮箱读码，并发必互抢串码）
+    # single-flight 拒重（检查+创建+登记同一临界区，防 TOCTOU）
     with TASKS_LOCK:
         running = [t for t in TASKS.values()
                    if t.kind == "alias_gen" and t.status == "running"]
-    if running:
-        raise HTTPException(409, f"已有别名生成任务在跑（task={running[0].id}），请等它完成或先停止")
-    task = Task("alias_gen", "Outlook 生成正式别名", 0)
+        if running:
+            raise HTTPException(409, f"已有别名生成任务在跑（task={running[0].id}），请等它完成或先停止")
+        task = Task("alias_gen", "Outlook 生成正式别名", 0)
+        TASKS[task.id] = task
     _start_task(task, _alias_gen_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099", req.base_email or "")
     return {"ok": True, "task_id": task.id, "total": task.total}
 
@@ -1600,7 +1628,8 @@ def _alias_register_worker(task: Task, count: int, workers: int, proxy: str):
     conn.close()
     if not rows:
         task.add_log("[!] 没有可用的 ready 别名（先跑「生成正式别名」或同步 8897 别名）")
-        task.status = "done"
+        if task.status != "cancelled":
+            task.status = "done"
         return
     task.total = len(rows)
     task.add_log(f"开始用 {len(rows)} 个 ready 别名注册 DDG 母号（{workers} 线程，proxy={proxy}）")
@@ -1623,7 +1652,8 @@ def _alias_register_worker(task: Task, count: int, workers: int, proxy: str):
         futs = [pool.submit(_do_one, r) for r in rows]
         for fut in as_completed(futs):
             fut.result()
-    task.status = "done"
+    if task.status != "cancelled":
+        task.status = "done"
     ok_n, fail_n, _ = task.snapshot()
     task.add_log(f"📊 完成: 成功 {ok_n} / 失败 {fail_n} / 总数 {task.total}")
 
@@ -1635,9 +1665,10 @@ def api_outlook_alias_register(req: AliasRegisterReq):
     with TASKS_LOCK:
         running = [t for t in TASKS.values()
                    if t.kind == "alias_register" and t.status == "running"]
-    if running:
-        raise HTTPException(409, f"已有别名注册任务在跑（task={running[0].id}），请等它完成或先停止")
-    task = Task("alias_register", "Outlook 别名注册 DDG 母号", 0)
+        if running:
+            raise HTTPException(409, f"已有别名注册任务在跑（task={running[0].id}），请等它完成或先停止")
+        task = Task("alias_register", "Outlook 别名注册 DDG 母号", 0)
+        TASKS[task.id] = task
     _start_task(task, _alias_register_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099")
     return {"ok": True, "task_id": task.id, "total": task.total}
 
@@ -1740,6 +1771,15 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
             "remaining": rem}
 
 
+@app.get("/api/extract/link")
+def api_extract_link(count: int = Query(1, ge=1, le=200)):
+    """生成提号链接（后端拼真实 extract_token，前端不接触密钥）。"""
+    cfg = load_config()
+    token = cfg.get("extract_token", "")
+    link = f"/api/extract?count={count}&token={quote(token)}"
+    return {"ok": True, "link": link}
+
+
 @app.get("/api/extracted")
 def api_extracted(limit: int = 50):
     """已提取记录（含提取时长）。"""
@@ -1835,7 +1875,7 @@ def api_prod_set(req: ProdReq):
     if cfg.get("prod_enabled") and (not cfg.get("prod_next_at") or req.prod_enabled):
         cfg["prod_next_at"] = time.time() + 60
     save_config(cfg)
-    return {"ok": True, "config": cfg}
+    return {"ok": True, "config": _redact_config(cfg)}
 
 
 @app.post("/api/prod/run")
@@ -1883,7 +1923,7 @@ def api_supply_set(req: SupplyReq):
         if v is not None:
             cfg[k] = v
     save_config(cfg)
-    return {"ok": True, "config": cfg}
+    return {"ok": True, "config": _redact_config(cfg)}
 
 
 @app.get("/api/proxies")
