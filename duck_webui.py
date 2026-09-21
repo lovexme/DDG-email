@@ -1412,7 +1412,9 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
             SELECT o.email FROM outlook_accounts o
             WHERE o.status='done' AND o.email NOT LIKE '%+%'
               AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
-              AND (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email) < 10
+              -- 只选无成功别名的账号（生成过的标注跳过；已 used 再建第2个别名实测被微软拒绝）
+              AND (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email
+                   AND a.status IN ('used','ready')) = 0
               AND o.email NOT IN (
                   '[REDACTED_OUTLOOK_1]','[REDACTED_OUTLOOK_2]',
                   '[REDACTED_OUTLOOK_3]','[REDACTED_OUTLOOK_4]',
