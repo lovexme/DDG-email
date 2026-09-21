@@ -165,6 +165,7 @@ def _launch(proxy: str = "", email: str = "", exit_country: str = ""):
 def _handle_login_and_security(page, email: str, password: str) -> bool:
     """处理登录 + Verify your email / Stay signed in 等安全步骤。返回是否已进入 names/manage。"""
     last_code = ""
+    _almost_tried = False
     for step in range(12):
         try:
             body = page.inner_text("body")
@@ -325,8 +326,11 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
         # 实测：密码提交后不操作直接到 Stay signed in；点 Send a code 反而打断自动跳转卡死
         if "Almost there" in body:
             dbg("Almost there: 等待自动跳转（不点按钮）")
+            if _almost_tried:
+                return False, "Almost there 卡死（120s 未自动跳转）"
+            _almost_tried = True
             jumped = False
-            for _ in range(20):
+            for _ in range(40):
                 time.sleep(3)
                 try:
                     b2 = page.inner_text("body")
@@ -341,6 +345,8 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                     break
             if jumped:
                 continue
+            dbg("Almost there 超时未跳转，本轮放弃该代理")
+            return False, "Almost there 超时未自动跳转"
             # 等待超时仍停留 → 兜底：点击发码到恢复邮箱（新恢复邮箱能收到）
             # 恢复邮箱取码必须跨进程串行（多平台同时发码→串码→风控）
             dbg("Almost there 超时，兜底发码到恢复邮箱")
