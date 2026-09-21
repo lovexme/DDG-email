@@ -666,10 +666,10 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             try:
                 conn_mark = sqlite3.connect(DB, timeout=30)
                 cur = conn_mark.execute(
-                    "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status='ready'",
+                    "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
                     (reg_email,))
                 if cur.rowcount != 1:
-                    raise RuntimeError("别名状态不是 ready，拒绝标记为 used")
+                    raise RuntimeError("别名状态不是 ready/in_use，拒绝标记为 used")
                 conn_mark.commit()
             except Exception as e:
                 logger.warning(f"[{base}] 注册已入库，但标记别名 used 失败，待恢复: {type(e).__name__}: {e}")
