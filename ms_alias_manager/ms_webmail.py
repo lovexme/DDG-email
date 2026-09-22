@@ -258,40 +258,41 @@ def _read_inbox_otp(page, sender_domain: str = "", wait_s: int = 30,
     2) 轮询每轮刷新（F5）后比对页面文本是否变化，基线前页面快照命中的 OTP 跳过。
     """
     deadline = time.time() + wait_s
-    # 邮件列表项选择器（Outlook web 常见结构）
     last_body = ""
     first_loop = True
+    seen_otps = set()          # 首轮基线已存在的旧码 + 历轮见过的码 → 只返回真正的新码
     if started_at <= 0:
         started_at = time.time()
     while time.time() < deadline:
         if first_loop:
             first_loop = False
-            # 基线保护：首轮只建立页面快照（先刷新一次），不提取 OTP——
-            # 否则收件箱历史旧 OTP 秒开即命中（此前 bug：首轮 body[:200]!=last_body("")
-            # 恒成立导致旧码被当本次验证码返回）。
+            # 基线保护：首轮刷新后把页面已存在的 OTP 全部标记为“见过”，不返回——
+            # 收件箱历史旧码（如上次任务的码）不会冒充本次验证码。
             try:
                 page.keyboard.press("F5")
                 time.sleep(8)
             except Exception:
                 time.sleep(8)
             try:
-                last_body = page.inner_text("body")[:200]
+                body = page.inner_text("body")
             except Exception:
-                last_body = ""
+                body = ""
+            last_body = body[:200]
+            o = _extract_otp(body)
+            if o:
+                seen_otps.add(o)
             continue
         try:
             body = page.inner_text("body")
         except Exception:
             body = ""
-        if sender_domain:
-            if sender_domain.lower() in body.lower():
-                otp = _extract_otp(body)
-                if otp and body[:200] != last_body:
-                    return True, otp, f"在收件箱找到 {sender_domain} 邮件，OTP/链接: {otp[:60]}"
-        else:
-            otp = _extract_otp(body)
-            if otp and otp != last_body:
-                return True, otp, f"收件箱找到 OTP: {otp}"
+        otp = _extract_otp(body)
+        if otp and otp not in seen_otps:
+            if not sender_domain or sender_domain.lower() in body.lower():
+                seen_otps.add(otp)
+                return True, otp, f"收件箱找到新 OTP: {otp}"
+        if otp:
+            seen_otps.add(otp)
         last_body = body[:200]
         # 刷新列表（Outlook web 自动刷新，等待即可）
         try:
@@ -299,7 +300,7 @@ def _read_inbox_otp(page, sender_domain: str = "", wait_s: int = 30,
             time.sleep(8)
         except Exception:
             time.sleep(8)
-    return False, "", f"等待 {wait_s}s 未在收件箱找到目标邮件（基线 {started_at:.0f} 之后的邮件）"
+    return False, "", f"等待 {wait_s}s 未在收件箱找到新邮件（基线 {started_at:.0f} 之后的 OTP；已知旧码 {len(seen_otps)} 个已跳过）"
 
 
 def fetch_otp_web(email: str, password: str, sender_domain: str = "",
