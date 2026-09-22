@@ -253,10 +253,10 @@ _batch_running = threading.Lock()  # 防止同时启动多个 alias_all 批量
 
 @app.post("/api/accounts/alias_all")
 def alias_all(req: BatchReq | None = None):
-    # 防重入：已有 alias_all 在跑就拒绝新批量
+    # 防重入：已有 alias_all 在跑就拒绝新批量（acquire 后不得立即 release，
+    # 必须持锁到批量结束，否则并发请求都能通过检查——2026-09-22 修复）
     if not _batch_running.acquire(blocking=False):
         raise HTTPException(429, "已有批量任务在跑，请勿重复启动；可用 /api/tasks 查看")
-    _batch_running.release()
     task_id = uuid.uuid4().hex[:10]
     conn = _db()
     if req and req.emails:
@@ -282,6 +282,7 @@ def alias_all(req: BatchReq | None = None):
             _task_add_log(task_id, "[!] _worker_lock 被占用，任务取消")
             _task_bump(task_id, status="stopped")
             _tasks.pop(task_id, None)
+            _batch_running.release()
             return
         try:
             for i, email in enumerate(targets, 1):
@@ -323,6 +324,7 @@ def alias_all(req: BatchReq | None = None):
             _task_bump(task_id, status="done")
         finally:
             _worker_lock.release()
+            _batch_running.release()
             _tasks.pop(task_id, None)
 
     threading.Thread(target=_worker, daemon=True).start()

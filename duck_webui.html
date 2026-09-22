@@ -224,7 +224,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="tstat"><b id="stAddr">-</b><span>地址总数</span></div>
     <div class="tstat"><b id="stFree" style="color:var(--acc)">-</b><span>未用</span></div>
   </div>
-  <div class="dom"><i></i>当前域名 <b>[REDACTED_DOMAIN]</b><em>5s 轮询</em></div>
+  <div class="dom"><i></i>当前域名 <b id="currentDomain">加载中…</b><em>5s 轮询</em></div>
 </header>
 <div class="shell">
 <aside class="side" ondblclick="closeSidebar()">
@@ -236,7 +236,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <li><button class="tab" data-p="tasks"><span class="no">04</span>任务</button></li>
     <li><button class="tab" data-p="config"><span class="no">05</span>配置</button></li>
   </ul>
-  <div class="foot">DUCK MAIL POOL<br>出口 [REDACTED_PORT] · 住宅链<br>绑定域 [REDACTED_DOMAIN]</div>
+  <div class="foot">DUCK MAIL POOL<br>出口 1099 · 住宅链<br>绑定域 <span id="boundDomain">加载中…</span></div>
 </aside>
 <main class="main">
 <!-- ===== 页 1：子号邮箱池 ===== -->
@@ -298,7 +298,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="hd"><span class="idx">F-05</span><h2>反向别名生成</h2><span class="tip">duck 私有地址 → 转发收件人</span></div>
     <div class="bd">
       <div class="frow">
-        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@example.invalid"></div>
+        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@rs-hub.com"></div>
         <div class="field"><label>duck 用户名 <b>aliasDuckUser</b></label><input type="text" id="aliasDuckUser" class="input-m" value="duckabc12345"></div>
         <button class="btn" onclick="genAlias()">生成</button>
         <div class="muted" style="flex:1;min-width:220px;margin-top:6px" id="aliasResult"></div>
@@ -424,7 +424,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="field"><label>数量 <b>regCount</b></label><input type="number" id="regCount" class="input-s" min="1" value="5"></div>
         <div class="field"><label>并发 <b>regConc</b></label><input type="number" id="regConc" class="input-s" min="1" value="2"></div>
         <div class="field"><label>邮箱源 <b>regSource</b></label>
-          <select id="regSource" class="input-m"><option>Outlook 号池（可用 186）</option><option>CF Worker</option><option>Temp-Mail</option><option>fmail 临时邮箱</option></select></div>
+          <select id="regSource" class="input-m"><option>邮箱源加载中…</option></select></div>
         <button class="btn pri" onclick="startReg()">开始注册</button>
       </div>
       <div class="muted" style="margin-top:6px" id="regSourceHint">配置加载中…</div>
@@ -432,7 +432,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
   </div>
 
   <div class="sec">
-    <div class="hd"><span class="idx">L-03</span><h2>账号池</h2><span class="tip">共 218 · 本页 6 条</span></div>
+    <div class="hd"><span class="idx">L-03</span><h2>账号池</h2><span class="tip" id="acctPoolInfo">加载中…</span></div>
     <div class="bd">
       <div class="frow" style="margin-bottom:12px">
         <button class="btn ghost" onclick="deleteAccts()">删除勾选</button>
@@ -522,7 +522,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     </div>
 
     <div class="sec">
-      <div class="hd"><span class="idx">C-04</span><h2>代理池</h2><span class="tip">可用 12 / 总数 15</span></div>
+      <div class="hd"><span class="idx">C-04</span><h2>代理池</h2><span class="tip" id="proxyPoolInfo">加载中…</span></div>
       <div class="bd">
         <textarea id="pxInput" rows="3" placeholder="每行一条：socks5://user:pass@host:port"></textarea>
         <div class="frow" style="margin-top:10px">
@@ -618,13 +618,15 @@ async function loadCfg(){
   $('#cfgVisionModel').value = v.model || '';
   $('#cfgVisionKey').value = v.api_key || '';
   $('#cfgBadge').textContent = CFG.cf_domain;
+  $('#currentDomain').textContent = CFG.cf_domain || '未配置';
+  $('#boundDomain').textContent = CFG.cf_domain || '未配置';
   syncCfgMailSourceOptions();
   fillRegSource();
 }
 // 配置页默认源下拉：禁用未启用方案对应的 option，避免「默认源名不副实」
 function syncCfgMailSourceOptions(){
   const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, tempmail:true, fmail:true};
-  const map = {cf:'CF Worker 临时邮箱 ([REDACTED_DOMAIN])', outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
+  const map = {cf:`CF Worker 临时邮箱 (${((CFG && CFG.cf_domain) || '未配置域名').replace(/[<>&"']/g, c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]))})`, outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
   const sel = $('#cfgMailSource');
   sel.innerHTML = Object.keys(map).map(k => `<option value="${k}" ${enabled[k] === false ? 'disabled' : ''}>${map[k]}</option>`).join('');
   if (CFG && CFG.mail_source && enabled[CFG.mail_source] !== false) sel.value = CFG.mail_source;
@@ -698,8 +700,10 @@ function pageBtns(cur, total, goFn){
 let acctState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
 async function loadAccts(){
   const d = await j(`/api/accounts?page=${acctState.page}&page_size=${acctState.pageSize}`);
+  if (!d || !d.ok) { $('#acctPoolInfo').textContent = '账号列表加载失败: ' + ((d && (d.detail || d.text)) || '接口异常'); return; }
   $('#stAcct').textContent = d.total;
   acctState.total = d.total;
+  $('#acctPoolInfo').textContent = `共 ${d.total} · 本页 ${d.items.length} 条`;
   const pages = Math.max(1, Math.ceil(d.total / acctState.pageSize));
   if (acctState.page > pages) { acctState.page = pages; return loadAccts(); }
   $('#acctPg').textContent = `${acctState.page}/${pages}`;
@@ -815,7 +819,9 @@ async function loadProxies(){
       <td><button class="danger" data-url="${esc(p.url)}" onclick="delProxy(this.dataset.url)">删除</button>
           ${p.disabled ? '<button data-url="' + esc(p.url) + '" onclick="enableProxy(this.dataset.url)">立即恢复</button>' : '<button data-url="' + esc(p.url) + '" onclick="disableProxy(this.dataset.url)">禁用1h</button>'}</td></tr>`;
   }).join('') || '<tr><td colspan="4" class="muted">暂无代理</td></tr>';
-  $('#pxInfo').textContent = `可用 ${(d.available||[]).length} / 总 ${(d.items||[]).length}`;
+  const proxySummary = `可用 ${(d.available||[]).length} / 总 ${(d.items||[]).length}`;
+  $('#pxInfo').textContent = proxySummary;
+  $('#proxyPoolInfo').textContent = proxySummary;
 }
 async function addProxies(){
   const urls = $('#pxInput').value.split('\n').map(s=>s.trim()).filter(Boolean);
@@ -936,6 +942,7 @@ async function loadBindMailboxes(){
 }
 async function loadOlk(){
   const d = await j(`/api/outlook/accounts?limit=${olkState.pageSize}&offset=${(olkState.page-1)*olkState.pageSize}`);
+  if (!d || !d.ok) { $('#olkInfo').textContent = 'Outlook 列表加载失败: ' + ((d && (d.detail || d.text)) || '接口异常'); return; }
   olkState.total = d.total;
   const pages = Math.max(1, Math.ceil(d.total / olkState.pageSize));
   if (olkState.page > pages) { olkState.page = pages; return loadOlk(); }
@@ -1095,7 +1102,8 @@ async function olkAliasRefresh() {
       info.textContent = readyCnt ? `当前 ready 别名：${readyCnt} 个（可直接注册 DDG 母号）` : '当前 ready 别名：0 个 —— 先点「生成正式别名」';
       info.style.color = readyCnt ? 'var(--grn)' : 'var(--warn, #c90)';
       const cntInput = document.getElementById('olkAliasRegisterCount');
-      if (cntInput && (parseInt(cntInput.value || '0', 10) < 1 || readyCnt < parseInt(cntInput.value || '0', 10))) {
+      if (cntInput && document.activeElement !== cntInput &&
+          (parseInt(cntInput.value || '0', 10) < 1 || readyCnt < parseInt(cntInput.value || '0', 10))) {
         cntInput.value = Math.max(1, readyCnt);
       }
     }
@@ -1214,9 +1222,9 @@ async function stopTask(id){
 
 async function refreshStats(){
   const [a, ad] = await Promise.all([j('/api/accounts'), j('/api/addresses?limit=1')]);
-  $('#stAcct').textContent = a.total;
-  $('#stAddr').textContent = ad.total;
-  const f = await j('/api/addresses?limit=1&unused=true'); $('#stFree').textContent = f.total;
+  if (a && a.ok) $('#stAcct').textContent = a.total;
+  if (ad && ad.ok) $('#stAddr').textContent = ad.total;
+  const f = await j('/api/addresses?limit=1&unused=true'); if (f && f.ok) $('#stFree').textContent = f.total;
 }
 setInterval(() => { refreshStats(); loadSupply(); loadProd(); loadProxies(); const tp = document.getElementById('pg-tasks'); if (tp && tp.classList.contains('on')) loadTasks(); }, 5000);
 loadCfg(); loadAccts(); loadAddr(); loadSupply(); loadProd(); loadProxies(); refreshStats();

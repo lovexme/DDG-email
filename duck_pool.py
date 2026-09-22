@@ -79,14 +79,14 @@ FM_DOMAINS = [
     "emailxo.pro", "mail-temp.pro", "emailab.xyz", "mail-temp.shop",
     "canicasbrawl.com", "deislerlive.com", "exolinker.com", "gootsijs.com",
 ]
-MMGE_BASE = "http://127.0.0.1:3000/v1"   # [REDACTED] 网关地址，部署时替换
+MMGE_BASE = "http://121.43.185.215:3000/v1"
 MMGE_MODEL = "agnes-3.0-flash"
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 
 # Cloudflare 域名邮箱（自建 worker，比 fmail 公共站稳定）
-CF_API_URL = os.getenv("DDG_CF_API_URL", "[REDACTED_CF_API_URL]")
-CF_ADMIN_TOKEN = os.getenv("DDG_CF_ADMIN_TOKEN", "[REDACTED_CF_ADMIN_TOKEN]")
-CF_DOMAIN = os.getenv("DDG_CF_DOMAIN", "YOUR_CF_DOMAIN")
+CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
+CF_ADMIN_TOKEN = "cfadmin"
+CF_DOMAIN = "rs-hub.com"
 CF_PROXY = "socks5h://127.0.0.1:1080"
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
@@ -380,7 +380,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         for email, source in rows:
             email = (email or "").lower()
             is_outlook = conn.execute("SELECT 1 FROM outlook_accounts WHERE email=?", (email,)).fetchone()
-            source = "outlook" if is_outlook else (source or ("cf" if email.endswith("@" + CF_DOMAIN) else "fmail"))
+            source = "outlook" if is_outlook else (source or ("cf" if email.endswith("@rs-hub.com") else "fmail"))
             conn.execute("INSERT OR IGNORE INTO bind_mailboxes(email,source,credential,created_at,health_status,health_reason) VALUES(?,?,?,?,?,?)",
                          (email, source, "", "", "unknown" if source == "tempmail" else "", "历史 Temp-Mail 未保存 token" if source == "tempmail" else ""))
         # 旧表曾按 attempts 回填，Outlook +tag 可能被旧 attempt 覆盖为 fmail；以主号库基底邮箱为准纠正。
@@ -528,18 +528,17 @@ def _bad_binds_from_gpt() -> set:
     import sqlite3 as _sq
     import re as _re
     bad: set = set()
-    p = os.getenv("DDG_GPT_WEBUI_DB", "[REDACTED_GPT_WEBUI_DB_PATH]")
+    p = "/root/.openclaw/workspace/gpt-outlook-register/webui/webui.db"
     if not os.path.exists(p):
         return bad
     try:
-        c = _sq.connect(f"file:{p}?mode=ro", uri=True)
         now = time.time()
+        c = _sq.connect(f"file:{p}?mode=ro", uri=True)
         try:
             rows = c.execute(
                 "SELECT error, started_at FROM runs "
-                "WHERE status='failed' AND started_at>=? "
-                "AND error LIKE '%OTP timeout%' AND error LIKE '%bind=%'",
-                (now - 86400,)).fetchall()
+                "WHERE status='failed' AND started_at>=? AND error LIKE '%OTP timeout%' "
+                "AND error LIKE '%bind=%'", (now - 86400,)).fetchall()
         finally:
             c.close()
         tally: dict = {}   # bind -> [count, max_started_at]
@@ -1138,11 +1137,11 @@ def cf_wait_confirm_mail(email: str, proxy: str = CF_PROXY,
     """
     import requests
     s = _cf_session(proxy)
+    deadline = time.time() + timeout
+    seen: set[str] = set()
+    poll_interval = 3.0   # 起始间隔
+    max_interval = 15.0   # 最大间隔
     try:
-        deadline = time.time() + timeout
-        seen: set[str] = set()
-        poll_interval = 3.0   # 起始间隔
-        max_interval = 15.0   # 最大间隔
         while time.time() < deadline:
             try:
                 r = s.get(
@@ -1177,9 +1176,9 @@ def cf_wait_confirm_mail(email: str, proxy: str = CF_PROXY,
                 logger.debug(f"    [cf] 轮询异常: {e}")
             time.sleep(poll_interval)
             poll_interval = min(max_interval, poll_interval * 1.3)
-        raise TimeoutError(f"CF 确认邮件超时 {timeout}s: {email}")
     finally:
         s.close()
+    raise TimeoutError(f"CF 确认邮件超时 {timeout}s: {email}")
 
 
 # ---------- fmail 收信 ----------
@@ -1563,7 +1562,8 @@ def _outlook_wait_graph(email: str, client_id: str, refresh_token: str,
                     continue
                 body = (msg.get("body") or {}).get("content", "") or msg.get("bodyPreview", "") or ""
                 match = re.search(r"(?:[?&]otp=)([a-z0-9-]+).*?(?:[?&]user=)([a-z0-9_-]+)", html.unescape(body), re.I | re.S)
-                if not match or not expect_user or match.group(2).lower() != expect_user.lower():
+                # expect_user 为空时只按 sender+otp 提取（收件箱端点场景传 ""，此前恒超时）
+                if not match or (expect_user and match.group(2).lower() != expect_user.lower()):
                     continue
                 return match.group(1)
         refreshed = False
@@ -1666,12 +1666,12 @@ def tempmail_wait_confirm_mail(email: str, timeout: int = 300) -> str:
     """轮询反代收信接口，提取 DDG 确认 OTP。"""
     import requests
     s = requests.Session()
+    s.proxies = {"http": TEMPMAIL_SOCKS5, "https": TEMPMAIL_SOCKS5}
+    deadline = time.time() + timeout
+    seen: set = set()
+    poll_interval = 4.0
+    max_interval = 15.0
     try:
-        s.proxies = {"http": TEMPMAIL_SOCKS5, "https": TEMPMAIL_SOCKS5}
-        deadline = time.time() + timeout
-        seen: set = set()
-        poll_interval = 4.0
-        max_interval = 15.0
         while time.time() < deadline:
             try:
                 r = s.get(f"{TEMPMAIL_PROXY_BASE}/inbox/{email}", timeout=20)
@@ -1692,9 +1692,9 @@ def tempmail_wait_confirm_mail(email: str, timeout: int = 300) -> str:
                 logger.warning(f"    [tempmail] 轮询异常: {e}")
             time.sleep(poll_interval)
             poll_interval = min(max_interval, poll_interval * 1.3)
-        raise TimeoutError(f"Temp-Mail 确认邮件超时 {timeout}s: {email}")
     finally:
         s.close()
+    raise TimeoutError(f"Temp-Mail 确认邮件超时 {timeout}s: {email}")
 
 
 # ---------- 注册单账号 ----------
@@ -1707,9 +1707,9 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
 
     log = logger.info if verbose else (lambda *a: None)
     user = email = ""
+    issued_after = None  # 恢复半成品没有本次 signup 时间，收信函数用当前安全基线
     mail_credential = ""
     rec = None
-    issued_after = None  # 恢复半成品没有本次 signup 时间，收信函数使用安全基线
     try:
         # ── 恢复半成品：signup 已创建但未验证的账号（不换号重开） ──
         # 批量任务传 recover=False：起批时已清理半成品，运行中不再消耗名额
@@ -1879,9 +1879,9 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
                 attempt_record(user, email, "failed", proxy, mail_source)
         raise
     finally:
-        for client in (http, mail_http):
+        for session in (http, mail_http):
             try:
-                client.close()
+                session.close()
             except Exception:
                 pass
 
@@ -1891,6 +1891,7 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
 def cmd_register(args) -> None:
     n = args.count or 1
     mail_source = args.mail_source or "cf"
+    # 默认走住宅链 1099（业务约定）；用户显式 --proxy 时以其为准
     if getattr(args, "proxy", None) and args.proxy != PROXY_DEFAULT:
         proxies = [args.proxy]
     else:
@@ -1974,7 +1975,7 @@ def main() -> None:
     setup_logging()
     p = argparse.ArgumentParser(prog="duck_pool.py",
                                 description="DDG Email Protection 邮箱池自动化")
-    p.add_argument("--proxy", default=PROXY_DEFAULT, help="代理地址；register 命令显式指定时优先使用")
+    p.add_argument("--proxy", default=PROXY_DEFAULT, help="http 代理，默认 7890")
     p.add_argument("-v", "--verbose", action="store_true", help="详细日志")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1984,7 +1985,7 @@ def main() -> None:
                    default="cf",
                    help="绑定邮箱来源：cf=Cloudflare自建(默认)，fmail=公共临时邮箱，outlook=Outlook号池，tempmail=Temp-Mail反代")
     r.add_argument("--proxies", nargs="*",
-                   help="出口代理列表（轮换），默认 socks5h://127.0.0.1:1099")
+                   help="出口代理列表（轮换），默认 [1080, 1091, 1084, 7890]")
     r.set_defaults(func=cmd_register)
 
     a = sub.add_parser("addresses", help="给账号生成私密地址")

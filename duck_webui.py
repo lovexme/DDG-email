@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """DDG 邮箱池 WebUI —— CF 生成绑定邮箱 → 多线程注册 DDG 账号 → 批量生成 @duck.com 地址 → 接码池。
 
-独立端口 5910。核心逻辑复用脚本同目录的 duck_pool.py。
+独立端口 5910。核心逻辑复用 /root/duck_pool/duck_pool.py。
 
 功能：
   - 账号池：列表 / 多线程注册（选出口代理数）
@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sqlite3
 import sys
@@ -33,8 +34,10 @@ from pydantic import BaseModel, Field
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "duck_webui.json")
 
-# 脚本所在目录优先，确保加载同一发布目录的核心模块。
+# 脚本所在目录优先（防止旧版 /root/duck_pool 遮蔽新版代码），再回退旧路径
 sys.path.insert(0, ROOT)
+if os.path.isdir("/root/duck_pool") and ROOT != "/root/duck_pool":
+    sys.path.append("/root/duck_pool")
 import duck_pool
 from duck_pool import _HTTP, api_generate_address, _db, db_add_address, db_unused_count, db_extract_addresses
 
@@ -42,9 +45,9 @@ app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
 
 # ── 配置（可前端修改） ──
 DEFAULT_CONFIG = {
-    "cf_api_url": "[REDACTED_CF_API_URL]",
-    "cf_admin_token": "[REDACTED_CF_ADMIN_TOKEN]",
-    "cf_domain": "YOUR_CF_DOMAIN",
+    "cf_api_url": "https://cf-temp-mail-101122.101122xyz.workers.dev",
+    "cf_admin_token": "cfadmin",
+    "cf_domain": "rs-hub.com",
     "cf_proxy": "socks5h://127.0.0.1:1080",
     "proxies": ["socks5://127.0.0.1:1080", "socks5://127.0.0.1:1081",
                 "socks5://127.0.0.1:1082", "socks5://127.0.0.1:1084",
@@ -55,7 +58,7 @@ DEFAULT_CONFIG = {
     "mail_sources_enabled": {"cf": True, "outlook": True, "tempmail": True, "fmail": True},
     "tempmail_proxy_base": "http://127.0.0.1:1094",
     "tempmail_socks5": "socks5h://127.0.0.1:1084",
-    "extract_token": "[REDACTED_POOL_TOKEN]",   # 提号 API 访问令牌（部署时替换）
+    "extract_token": "duckpool2026",   # 提号 API 访问令牌
     "auto_supply": False,      # 自动供给开关：池子水位低时自动补货（注册账号+生成地址）
     "supply_min": 20,          # 未用地址低于此值触发补货
     "supply_target": 50,       # 补货目标水位
@@ -209,7 +212,7 @@ def _reserve_alias_pending(base: str, prefix: str) -> tuple[bool, str]:
     """Atomically enforce 10-total/2-per-rolling-week/1-per-day (successful only).
 
     failed 记录不占额度：微软只对创建成功的别名计数，失败尝试不消耗配额，
-    否则大批 failed 会让账号「假满」跳过。
+    否则大批 failed 会让账号「假满」跳过（04:52 那批 asyncio 秒败的教训）。
     """
     from datetime import datetime, timedelta
     alias = f"{prefix}@outlook.com"
@@ -431,6 +434,7 @@ def _start_task(task: Task, fn, *args):
         try:
             fn(task, *args)
         except Exception as e:
+            # 防 worker 未捕获异常导致任务永久 running、阻塞该 kind 的 single-flight
             try:
                 task.add_log(f"[!] 任务异常: {type(e).__name__}: {str(e)[:150]}")
                 with task._lock:
@@ -667,17 +671,18 @@ def api_config():
     return {"ok": True, "config": _redact_config(load_config())}
 
 
+# 敏感配置键：GET 一律掩码回显，POST 空值/掩码时保留原值（防前端误覆盖）
 _CONFIG_SECRET_KEYS = ("cf_admin_token", "extract_token")
 
 
 def _redact_config(cfg: dict) -> dict:
     c = dict(cfg)
-    for key in _CONFIG_SECRET_KEYS:
-        if c.get(key):
-            c[key] = "***"
-    vision = c.get("vision")
-    if isinstance(vision, dict) and vision.get("api_key"):
-        c["vision"] = {**vision, "api_key": "***"}
+    for k in _CONFIG_SECRET_KEYS:
+        if k in c and c[k]:
+            c[k] = "***"
+    vis = c.get("vision")
+    if isinstance(vis, dict) and vis.get("api_key"):
+        c["vision"] = {**vis, "api_key": "***"}
     return c
 
 
@@ -690,16 +695,19 @@ def api_save_config(req: ConfigReq):
     old_cfg = load_config()
     cfg = dict(old_cfg)
     cfg.update(req.config)
-    for key in _CONFIG_SECRET_KEYS:
-        if str(cfg.get(key, "")).strip() in ("", "***"):
-            cfg[key] = old_cfg.get(key, "")
-    vision = cfg.get("vision")
-    old_vision = old_cfg.get("vision") or {}
-    if isinstance(vision, dict):
-        merged_vision = {**old_vision, **vision}
-        if str(merged_vision.get("api_key", "")).strip() in ("", "***"):
-            merged_vision["api_key"] = old_vision.get("api_key", "")
-        cfg["vision"] = merged_vision
+    # 敏感键空值/掩码 → 保留原值（GET 掩码回显后前端保存不能覆盖真实 secret）
+    for k in _CONFIG_SECRET_KEYS:
+        if str(cfg.get(k, "")).strip() in ("", "***"):
+            cfg[k] = old_cfg.get(k, "")
+    # vision 节深度合并：只允许提交覆盖 base/model/api_key 的新值，
+    # 未提交的字段保留原值（防浅更新把 base/model 清空），api_key 空值/掩码保留原值
+    vis = cfg.get("vision")
+    old_vis = old_cfg.get("vision") or {}
+    if isinstance(vis, dict):
+        merged_vis = {**old_vis, **vis}
+        if str(merged_vis.get("api_key", "")).strip() in ("", "***"):
+            merged_vis["api_key"] = old_vis.get("api_key", "")
+        cfg["vision"] = merged_vis
     # 归一化 mail_sources_enabled：强制 4 键 bool，防非 dict/字符串 "false" 混入
     ms = cfg.get("mail_sources_enabled")
     if not isinstance(ms, dict):
@@ -783,6 +791,7 @@ def api_accounts_check(req: AcctCheckReq):
                 continue
             old_st = row[1]
             cooldown_until = row[2] or 0
+            # 子号冷却中：直接跳过（次日 0 点自动恢复），不消耗额度也不误标
             if cooldown_until > time.time():
                 results[u] = {"status": old_st or "unknown", "detail": "子号冷却中（额度满，次日恢复）"}
                 continue
@@ -797,8 +806,9 @@ def api_accounts_check(req: AcctCheckReq):
                     except Exception:
                         pass
                 elif code == 403:
+                    # 403 区分「额度满」与「真封禁」：quota/reach 类错误 → 标冷却而非 banned
                     low = str(d).lower()
-                    if any(word in low for word in ("quota", "reach", "limit")):
+                    if "quota" in low or "reach" in low or "limit" in low:
                         st, detail = old_st or "unknown", "额度满（标记子号冷却，次日恢复）"
                         _mark_addr_cooldown(u)
                     else:
@@ -824,7 +834,7 @@ def api_accounts_check(req: AcctCheckReq):
 
 
 class RegisterReq(BaseModel):
-    count: int = Field(1, ge=1, le=1000)
+    count: int = Field(1, ge=1, le=1000, description="注册数量，上限 1000")
     proxies: Optional[list[str]] = Field(None, max_length=50)
     mail_source: str = "cf"   # cf | fmail | outlook | tempmail
     concurrency: Optional[int] = Field(None, ge=1, le=20, description="注册并发 1-20")
@@ -845,9 +855,11 @@ def api_register(req: RegisterReq):
     proxies = [p for p in proxies if p.strip()]
     if not proxies:
         raise HTTPException(400, "请配置出口代理列表")
+    # 输入边界：代理条数/格式/长度校验（防恶意大 payload 打爆配额）
     if len(proxies) > 50:
         raise HTTPException(400, "代理列表最多 50 条")
-    bad = [p for p in proxies if len(p) > 200 or not p.startswith(("http://", "https://", "socks5://", "socks5h://"))]
+    bad = [p for p in proxies
+           if len(p) > 200 or not p.startswith(("http://", "https://", "socks5://", "socks5h://"))]
     if bad:
         raise HTTPException(400, f"代理格式不合法: {bad[0][:60]}（需 http(s)/socks5 前缀）")
     task = Task("register", f"注册 {req.count} 个 DDG 账号", req.count)
@@ -941,17 +953,17 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         task.add_log(f"[!] 名额 {i + 1} 重试 {MAX_TRY} 次仍失败: {last_err[:120]}")
         task.bump(fail=1, done=1)
 
-    if concurrency:   # 请求级并发优先（参数在覆盖前判断）
+    # 并发钳制到 1-20（请求级 concurrency 优先，否则配置值）；显式日志不静默
+    if concurrency:
         conc = max(1, min(int(concurrency), 20))
-        configured = f"req:{concurrency}"
     else:
         try:
-            configured = load_config().get("concurrency", 6)
-            conc = int(configured) if configured is not None else 6
+            conc_raw = load_config().get("concurrency", 6)
+            conc = int(conc_raw) if conc_raw is not None else 6
         except (TypeError, ValueError):
-            configured, conc = None, 6
+            conc = 6
         conc = max(1, min(conc, 20))
-    task.add_log(f"注册并发 {conc}（来源 {configured!r}，钳制范围 1-20）")
+    task.add_log(f"注册并发 {conc}（配置值 {load_config().get('concurrency', 6)!r}，钳制范围 1-20）")
     with ThreadPoolExecutor(max_workers=min(count, conc)) as ex:
         futs = [ex.submit(_try_one, i) for i in range(count)]
         for f in futs:
@@ -981,12 +993,12 @@ class GenReq(BaseModel):
 def api_gen_addresses(req: GenReq):
     if req.count < 1 or req.count > 10000:
         raise HTTPException(400, "count 范围 1-10000")
+    # single-flight 拒重：并发产号任务会同时遍历同一批母号、突破 DAILY_ADDR_LIMIT
     with TASKS_LOCK:
         running = [t for t in TASKS.values() if t.kind == "gen" and t.status == "running"]
-        if running:
-            raise HTTPException(409, f"已有产号任务在跑（task={running[0].id}），请等它完成或先停止")
-        task = Task("gen", f"生成 {req.count} 个地址", req.count)
-        TASKS[task.id] = task
+    if running:
+        raise HTTPException(409, f"已有产号任务在跑（task={running[0].id}），请等它完成或先停止")
+    task = Task("gen", f"生成 {req.count} 个地址", req.count)
     _start_task(task, _gen_addresses_wrapper, req.count)
     return {"ok": True, "task_id": task.id}
 
@@ -1140,7 +1152,7 @@ def _api_inbox_impl(address: str):
     cfg = load_config()
     meta = conn.execute("SELECT source, credential FROM bind_mailboxes WHERE email=?", (bind_email,)).fetchone()
     # 老数据按 accounts/attempts 与域名回退判断；新注册一律有 bind_mailboxes 记录。
-    source = (meta[0] if meta else "") or ("cf" if dom in (duck_pool.CF_DOMAIN, "[REDACTED_CF_LEGACY_DOMAIN]") else "")
+    source = (meta[0] if meta else "") or ("cf" if dom in ("rs-hub.com", "101122.xyz") else "")
     credential = meta[1] if meta else ""
     if not source:
         ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()
@@ -1394,7 +1406,7 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
 def _plus_split_one(base: str, tag: str, proxy: str):
     """单个基底号 +tag 分裂（内联，复用 duck_pool 注册链路 + plus_register_batch 收信）。"""
     import sys as _sys
-    _sys.path.insert(0, ROOT)
+    _sys.path.insert(0, "/root/duck_pool")
     import plus_register_batch as prb
     return prb.register_one_plus(base, tag, proxy)
 
@@ -1417,12 +1429,12 @@ def api_outlook_plus_stats():
 @app.post("/api/outlook/plus_split")
 def api_outlook_plus_split(req: PlusSplitReq):
     """一键 +tag 分裂母号：对 done 基底号批量生成 +别名 母号。"""
+    # single-flight 拒重：多个分裂任务会并发消耗同一批 done 基底的每日配额
     with TASKS_LOCK:
         running = [t for t in TASKS.values() if t.kind == "plus_split" and t.status == "running"]
-        if running:
-            raise HTTPException(409, f"已有 +tag 分裂任务在跑（task={running[0].id}），请等它完成或先停止")
-        task = Task("plus_split", "Outlook +tag 分裂母号", 0)
-        TASKS[task.id] = task
+    if running:
+        raise HTTPException(409, f"已有 +tag 分裂任务在跑（task={running[0].id}），请等它完成或先停止")
+    task = Task("plus_split", "Outlook +tag 分裂母号", 0)
     _start_task(task, _plus_split_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099")
     return {"ok": True, "task_id": task.id, "total": task.total}
 
@@ -1451,13 +1463,14 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
             SELECT o.email FROM outlook_accounts o
             WHERE o.status='done' AND o.email NOT LIKE '%+%'
               AND length(COALESCE(o.password,'')) > 1 AND o.password != 'x'
-              -- 只选无成功别名的账号（生成过的标注跳过；已 used 再建第2个别名实测被微软拒绝）
+              -- 只选无成功别名的账号（用户规则：生成过的标注跳过；
+              -- 实测已 used 账号再建第2个别名 AddAssocId 提交被微软拒绝）
               AND (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email
                    AND a.status IN ('used','ready')) = 0
               AND o.email NOT IN (
-                  '[REDACTED_OUTLOOK_1]','[REDACTED_OUTLOOK_2]',
-                  '[REDACTED_OUTLOOK_3]','[REDACTED_OUTLOOK_4]',
-                  '[REDACTED_OUTLOOK_5]')
+                  'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
+                  'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
+                  'ddsuq7769@outlook.com')
             ORDER BY (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email) ASC
         """).fetchall()]
     conn.close()
@@ -1480,7 +1493,7 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
         t0 = time.time()
         try:
             import sys as _sys
-            _sys.path.insert(0, os.path.join(ROOT, "ms_alias_manager"))
+            _sys.path.insert(0, "/root/ms_alias_manager")
             from ms_autobot import create_alias, gen_alias_prefix
             conn = _db()
             row = conn.execute("SELECT password FROM outlook_accounts WHERE email=?", (base,)).fetchone()
@@ -1555,7 +1568,6 @@ def api_outlook_alias_gen(req: AliasGenReq):
         if running:
             raise HTTPException(409, f"已有别名生成任务在跑（task={running[0].id}），请等它完成或先停止")
         task = Task("alias_gen", "Outlook 生成正式别名", 0)
-        TASKS[task.id] = task
     _start_task(task, _alias_gen_worker, req.count, req.workers, req.proxy or "socks5h://127.0.0.1:1099", req.base_email or "")
     return {"ok": True, "task_id": task.id, "total": task.total}
 
@@ -1613,16 +1625,18 @@ def _alias_register_one(alias_id: int, base_email: str, alias_email: str, proxy:
 
     # 收尾置状态：成功 → used（register_one_alias 内部也会标记一次，此处兜底）；
     # 失败 → 回滚 ready 供下次重试。UPDATE ... WHERE status='in_use' 保持认领者语义。
+    # account_saved_alias_mark_pending：账号已入库但别名 used 标记失败的中间态 → 视为成功，
+    # 别名必须保持 used（若回滚 ready，同一别名会被再次认领注册，造成重复绑定冲突）。
     conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
     try:
-        pending = (not ok) and str(detail).startswith("account_saved_alias_mark_pending")
-        new_status = "used" if (ok or pending) else "ready"
+        is_pending = (not ok) and str(detail).startswith("account_saved_alias_mark_pending")
+        new_status = "used" if (ok or is_pending) else "ready"
         conn.execute("UPDATE outlook_aliases SET status=? WHERE id=? AND status='in_use'",
                      (new_status, alias_id))
         conn.commit()
-        if pending:
+        if is_pending:
             ok = True
-            detail = f"注册成功但别名 used 标记失败（已保留 used，勿重复注册）: {str(detail)[:80]}"
+            detail = f"注册成功但别名 used 标记失败（已幂等保留 used，勿重复注册）: {str(detail)[:80]}"
     except Exception:
         pass
     finally:
@@ -1793,7 +1807,7 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
 
 @app.get("/api/extract/link")
 def api_extract_link(count: int = Query(1, ge=1, le=200)):
-    """生成提号链接（后端拼真实 extract_token，前端不接触密钥）。"""
+    """生成提号链接（后端拼真实 extract_token，前端不接触密钥——修复掩码后复制链接 401 回归）。"""
     cfg = load_config()
     token = cfg.get("extract_token", "")
     link = f"/api/extract?count={count}&token={quote(token)}"
@@ -1803,6 +1817,7 @@ def api_extract_link(count: int = Query(1, ge=1, le=200)):
 @app.get("/api/extracted")
 def api_extracted(limit: int = 50):
     """已提取记录（含提取时长）。"""
+    limit = max(1, min(200, limit))
     conn = _db()
     rows = conn.execute(
         "SELECT address, username, used_for, created_at FROM addresses "
@@ -1941,6 +1956,8 @@ def api_supply_set(req: SupplyReq):
     for k in ("auto_supply", "supply_min", "supply_target", "supply_interval"):
         v = getattr(req, k, None)
         if v is not None:
+            if k == "supply_interval":
+                v = max(0.1, float(v))  # 防 0/负值导致 _supply_loop 忙转
             cfg[k] = v
     save_config(cfg)
     return {"ok": True, "config": _redact_config(cfg)}

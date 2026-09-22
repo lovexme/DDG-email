@@ -10,7 +10,6 @@
     ok, otp_or_link, detail = fetch_otp_web("email", "pwd", sender_domain="duckduckgo.com", wait_s=60)
 """
 import json
-import os
 import re
 import subprocess
 import sys
@@ -18,7 +17,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, "/root/ms_alias_manager")
 from ms_autobot import (
     PROXIES, CHROMIUM, UA,
     _get_inbox_latest_ts, _read_code, _enter_code, _load_used_codes, dbg,
@@ -279,7 +278,10 @@ def _read_inbox_otp(page, sender_domain: str = "", wait_s: int = 30,
                 body = ""
             last_body = body[:200]
             o = _extract_otp(body)
-            if o:
+            # 吞真码防护：首轮基线只吞「非目标发件域」的旧码。
+            # 若页面已出现匹配 sender_domain 的码，它可能是读信开始前刚到的真码——
+            # 吞掉会导致整轮超时（宁可后续误读同域旧码=验证失败可重试，不可吞真码）。
+            if o and (not sender_domain or sender_domain.lower() not in body.lower()):
                 seen_otps.add(o)
             continue
         try:
@@ -363,8 +365,8 @@ def fetch_otp_web(email: str, password: str, sender_domain: str = "",
 
 
 if __name__ == "__main__":
-    email = sys.argv[1] if len(sys.argv) > 1 else "example@outlook.com"
-    pwd = sys.argv[2] if len(sys.argv) > 2 else "[REDACTED_PWD]"
+    email = sys.argv[1] if len(sys.argv) > 1 else "ddsuq7769@outlook.com"
+    pwd = sys.argv[2] if len(sys.argv) > 2 else "qfaijsko6487593"
     dom = sys.argv[3] if len(sys.argv) > 3 else "duckduckgo.com"
     ok, otp, detail = fetch_otp_web(email, pwd, dom, wait_s=45)
     print(f"RESULT ok={ok} otp={otp}")
