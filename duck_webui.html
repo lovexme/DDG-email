@@ -375,7 +375,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="note" style="flex:1;min-width:200px">自动选 done + 有真实密码 + 未满10个别名上限的基底；<b>请勿与 8897 批量同时跑</b>（共用恢复邮箱读码会串）</div>
       </div>
       <div class="frow" style="margin-top:10px">
-                <div class="field"><label>注册数量 <b>olkAliasRegisterCount</b></label><input type="number" id="olkAliasRegisterCount" class="input-s" min="1" max="100" value="1"></div>
+                <div class="field"><label>注册数量 <b>olkAliasRegisterCount</b></label><input type="number" id="olkAliasRegisterCount" class="input-s" min="1" max="50" value="1"></div>
                 <div class="field"><label>注册线程 <b>olkAliasRegisterWorkers</b>（1–3）</label><input type="number" id="olkAliasRegisterWorkers" class="input-s" min="1" max="3" value="1"></div>
                 <button class="btn pri" onclick="olkAliasRegister()">注册 ready 别名</button>
                 <div class="note" id="olkAliasRegisterResult" style="flex:1;min-width:200px">从 ready 别名注册 DDG 母号；成功后别名状态变为已用</div>
@@ -577,7 +577,14 @@ let CFG = null;
 async function j(url, opt) {
   const r = await fetch(url, opt);
   const t = await r.text();
-  try { return JSON.parse(t); } catch { return { ok:false, text:t }; }
+  let d;
+  try { d = JSON.parse(t); } catch { return { ok:false, text:t }; }
+  // FastAPI 422 detail 可能是数组/对象 → 规范成可读字符串，避免界面显示 [object Object]
+  if (!r.ok && d && d.detail !== undefined && typeof d.detail !== 'string') {
+    if (Array.isArray(d.detail)) d.detail = d.detail.map(x => (x && x.msg) || JSON.stringify(x)).join('; ');
+    else d.detail = JSON.stringify(d.detail);
+  }
+  return d;
 }
 const post = (url, body) => j(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{}) });
 
@@ -658,9 +665,12 @@ async function saveCfg(){
 async function loadSupply(){
   const d = await j('/api/supply');
   if (!d.ok) return;
-  $('#cfgSupply').checked = !!d.auto_supply;
-  $('#cfgMin').value = d.supply_min; $('#cfgTarget').value = d.supply_target;
-  $('#cfgInterval').value = d.supply_interval;
+  // 用户正在编辑该字段时跳过回填，避免 5s 轮询静默冲掉未保存输入
+  const ed = id => { const el = document.getElementById(id); return el && document.activeElement === el; };
+  if (!ed('cfgSupply')) $('#cfgSupply').checked = !!d.auto_supply;
+  if (!ed('cfgMin')) $('#cfgMin').value = d.supply_min;
+  if (!ed('cfgTarget')) $('#cfgTarget').value = d.supply_target;
+  if (!ed('cfgInterval')) $('#cfgInterval').value = d.supply_interval;
   const st = d.state || {};
   $('#supplyInfo').textContent = `未用 ${d.unused} · ${st.last_result || ''} · ${st.running ? '补货进行中…' : ''}${st.last_at ? ' · 上次 ' + new Date(st.last_at*1000).toLocaleTimeString() : ''}`;
 }
@@ -768,12 +778,14 @@ function checkBusy(b){
 async function loadProd(){
   const d = await j('/api/prod');
   if (!d.ok) return;
-  $('#prodInterval').value = d.prod_interval;
-  $('#prodCount').value = d.prod_count;
-  $('#prodEnabled').checked = !!d.prod_enabled;
+  // 用户正在编辑该字段时跳过回填，避免 5s 轮询静默冲掉未保存输入
+  const ed = id => { const el = document.getElementById(id); return el && document.activeElement === el; };
+  if (!ed('prodInterval')) $('#prodInterval').value = d.prod_interval;
+  if (!ed('prodCount')) $('#prodCount').value = d.prod_count;
+  if (!ed('prodEnabled')) $('#prodEnabled').checked = !!d.prod_enabled;
   const st = d.state || {};
   const nxt = d.prod_next_at ? '下次产号: ' + new Date(d.prod_next_at*1000).toLocaleTimeString() : '';
-  $('#prodInfo').textContent = `未用 ${d.unused} · ${st.last_result || ''} · ${st.running ? '产号中…' : ''} ${nxt}`;
+  $('#prodNote').textContent = `未用 ${d.unused} · ${st.last_result || ''} · ${st.running ? '产号中…' : ''} ${nxt}`;
 }
 async function saveProd(){
   const d = await post('/api/prod', {
@@ -837,6 +849,10 @@ async function loadAddr(){
   const flt = $('#addrFilter').value, q = $('#addrSearch').value.trim(), tg = $('#addrTag').value.trim();
   const off = (addrState.page - 1) * addrState.pageSize;
   const d = await j(`/api/addresses?limit=${addrState.pageSize}&offset=${off}&filt=${flt}&search=${encodeURIComponent(q)}&tag=${encodeURIComponent(tg)}`);
+  if (!d || !d.ok) {
+    $('#addrBody').innerHTML = `<tr><td colspan="6" style="text-align:center;color:#c33">加载失败: ${(d && (d.detail || d.text)) || '未知错误'}</td></tr>`;
+    return;
+  }
   $('#stAddr').textContent = d.total;
   addrState.total = d.total;
   const pages = Math.max(1, Math.ceil(d.total / addrState.pageSize));
@@ -881,15 +897,15 @@ async function impStats(){
   const text = $('#impText').value;
   if (!text.trim()){ toast('先粘贴地址'); return; }
   const d = await post('/api/addresses/import_stats', { text });
-  if (!d.ok){ $('#impInfo').textContent = '失败: ' + (d.detail||''); return; }
-  $('#impInfo').textContent = `共 ${d.count} · 可入 ${d.valid} · 重复 ${d.duplicates} · 非法 ${d.invalid}`;
+  if (!d.ok){ $('#impNote').textContent = '失败: ' + (d.detail||''); return; }
+  $('#impNote').textContent = `共 ${d.count} · 可入 ${d.valid} · 重复 ${d.duplicates} · 非法 ${d.invalid}`;
 }
 async function impCommit(){
   const text = $('#impText').value;
   if (!text.trim()){ toast('先粘贴地址'); return; }
   const d = await post('/api/addresses/import_commit', { text, username: '' });
-  if (!d.ok){ $('#impInfo').textContent = '失败: ' + (d.detail||''); return; }
-  $('#impInfo').textContent = `✅ 新增 ${d.inserted} / 重复 ${d.duplicates} / 非法 ${d.invalid}`;
+  if (!d.ok){ $('#impNote').textContent = '失败: ' + (d.detail||''); return; }
+  $('#impNote').textContent = `✅ 新增 ${d.inserted} / 重复 ${d.duplicates} / 非法 ${d.invalid}`;
   loadAddr();
 }
 async function genAlias(){
@@ -1034,8 +1050,8 @@ async function olkAliasRegister() {
   const count = parseInt(document.getElementById('olkAliasRegisterCount').value || '0', 10);
   const workers = parseInt(document.getElementById('olkAliasRegisterWorkers').value || '0', 10);
   const result = document.getElementById('olkAliasRegisterResult');
-  if (count < 1 || count > 100 || workers < 1 || workers > 3) {
-    toast('注册数量须为 1–100，线程范围为 1–3');
+  if (count < 1 || count > 50 || workers < 1 || workers > 3) {
+    toast('注册数量须为 1–50，线程范围为 1–3');
     return;
   }
   const info = document.getElementById('olkReadyInfo');
@@ -1096,21 +1112,23 @@ async function olkAliasRefresh() {
 async function doExtract(){
   const n = +$('#extCount').value;
   const base = location.origin;
+  // 链接由后端生成（真实 extract_token 不进前端——掩码后 direct 拼会 401）
   const lk = await j(`${base}/api/extract/link?count=${n}`);
-  if (!lk.ok){ $('#extInfo').textContent = '失败: ' + (lk.detail||lk.text||''); return; }
+  if (!lk.ok){ $('#extNote').textContent = '失败: ' + ((lk.detail||lk.text||'')); return; }
   const link = base + lk.link;
-  $('#extLink').textContent = link;
-  $('#extInfo').textContent = '提取中…';
+  $('#extNote').textContent = '提取中…';
   const d = await j(link);
-  if (!d.ok){ $('#extInfo').textContent = '失败: ' + (d.detail||d.text||''); return; }
-  $('#extInfo').textContent = `✅ 提取 ${d.count} 个（剩余 ${d.remaining}）批次 ${d.batch} — 接码池中对应地址已变灰标记`;
+  if (!d.ok){ $('#extNote').textContent = '失败: ' + (d.detail||d.text||''); return; }
+  $('#extNote').textContent = `✅ 提取 ${d.count} 个（剩余 ${d.remaining}）批次 ${d.batch} — 接码池中对应地址已变灰标记`;
   $('#extResult').innerHTML = '';
   addrState.page = 1; loadAddr();
 }
 async function copyExtractLink(){
   const n = +$('#extCount').value;
+  if (!(n >= 1 && n <= 200)) { $('#extNote').textContent = '数量须在 1-200 之间'; return; }
   const lk = await j(`${location.origin}/api/extract/link?count=${n}`);
-  const link = lk.ok ? location.origin + lk.link : '';
+  if (!lk.ok){ $('#extNote').textContent = '获取链接失败: ' + ((lk.detail||lk.text||'')); return; }
+  const link = location.origin + lk.link;
   function fallback(){
     // clipboard API 不可用/被拒时降级：textarea + execCommand，附带选中反馈
     const ta = document.createElement('textarea');

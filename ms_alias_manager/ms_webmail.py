@@ -266,8 +266,19 @@ def _read_inbox_otp(page, sender_domain: str = "", wait_s: int = 30,
     while time.time() < deadline:
         if first_loop:
             first_loop = False
-            # 基线保护：至少等 5s 再读第一轮，防止收件箱秒开就命中历史旧 OTP
-            time.sleep(5)
+            # 基线保护：首轮只建立页面快照（先刷新一次），不提取 OTP——
+            # 否则收件箱历史旧 OTP 秒开即命中（此前 bug：首轮 body[:200]!=last_body("")
+            # 恒成立导致旧码被当本次验证码返回）。
+            try:
+                page.keyboard.press("F5")
+                time.sleep(8)
+            except Exception:
+                time.sleep(8)
+            try:
+                last_body = page.inner_text("body")[:200]
+            except Exception:
+                last_body = ""
+            continue
         try:
             body = page.inner_text("body")
         except Exception:

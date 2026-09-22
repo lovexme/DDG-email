@@ -419,6 +419,12 @@ def _gen_addresses_wrapper(task: Task, count: int):
 
 def _start_task(task: Task, fn, *args):
     with TASKS_LOCK:
+        # 清理已完成且超 10 分钟的历史任务，防 TASKS 无界增长（每个 Task 持有日志）
+        now = time.time()
+        stale = [k for k, t in TASKS.items()
+                 if t.status in ("done", "error", "cancelled") and (now - t.started_at) > 600]
+        for k in stale:
+            TASKS.pop(k, None)
         TASKS[task.id] = task
 
     def _runner():
@@ -1800,7 +1806,7 @@ def api_extracted(limit: int = 50):
     conn = _db()
     rows = conn.execute(
         "SELECT address, username, used_for, created_at FROM addresses "
-        "WHERE used_for IS NOT NULL AND used_for != '' "
+        "WHERE used_for LIKE 'extracted:%' "
         "ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
     # conn 由线程本地管理，无需 close
     now = time.time()

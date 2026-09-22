@@ -547,6 +547,7 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
 def _create_alias_on_page(page, prefix: str, email: str = "") -> tuple[bool, str]:
     recovery_email = recovery_email_for(email) if email else RECOVERY_EMAIL
     """在 Add a username 页面创建别名。返回 (成功, 完整别名或错误)。"""
+    last_code = ""  # 防重复：本轮已读过的验证码（中途安全验证分支用）
     for attempt in range(6):
         try:
             body = page.inner_text("body")
