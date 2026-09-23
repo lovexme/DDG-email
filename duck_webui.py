@@ -197,6 +197,7 @@ class Task:
                 "total": self.total, "done": self.done, "ok": self.ok,
                 "fail": self.fail, "status": self.status,
                 "log": list(self.log[-80:]),
+                "started_at": self.started_at,
                 "elapsed": round(time.time() - self.started_at, 1),
             }
 
@@ -450,6 +451,7 @@ def _start_task(task: Task, fn, *args):
 # ── 自动供给（生产-消费闭环） ──
 
 SUPPLY_LOCK = threading.Lock()
+SUPPLY_WAKE = threading.Event()   # 可唤醒的补货间隔等待：配置改动/手动触发后立即醒来
 SUPPLY_STATE = {"running": False, "last_at": 0, "last_result": "", "last_log": []}
 
 
@@ -504,7 +506,10 @@ def _supply_loop():
     """守护线程：周期检查水位，低了自动补货。"""
     while True:
         try:
-            time.sleep(load_config().get("supply_interval", 120))
+            # 先 clear 再 wait：保证 wait 期间发生的 set 必被捕获；信号已消费不会空转
+            SUPPLY_WAKE.clear()
+            interval = max(5, int(load_config().get("supply_interval", 120)))
+            SUPPLY_WAKE.wait(timeout=interval)
             cfg = load_config()
             if not cfg.get("auto_supply"):
                 continue
@@ -516,19 +521,23 @@ def _supply_loop():
                 free = _unused_count()
                 if free < cfg.get("supply_min", 20):
                     res = _do_supply()
-                    SUPPLY_STATE["last_at"] = time.time()
-                    SUPPLY_STATE["last_result"] = f"补货完成，未用 {_unused_count()}"
-                    SUPPLY_STATE["last_log"] = res["log"][-12:]
+                    with SUPPLY_LOCK:
+                        SUPPLY_STATE["last_at"] = time.time()
+                        SUPPLY_STATE["last_result"] = f"补货完成，未用 {_unused_count()}"
+                        SUPPLY_STATE["last_log"] = res["log"][-12:]
                 else:
-                    SUPPLY_STATE["last_result"] = f"水位正常 ({free})"
+                    with SUPPLY_LOCK:
+                        SUPPLY_STATE["last_result"] = f"水位正常 ({free})"
             finally:
-                SUPPLY_STATE["running"] = False
+                with SUPPLY_LOCK:
+                    SUPPLY_STATE["running"] = False
         except Exception as e:
-            SUPPLY_STATE["last_result"] = f"补货异常: {str(e)[:120]}"
-            try:
-                SUPPLY_STATE["running"] = False
-            except Exception:
-                pass
+            with SUPPLY_LOCK:
+                SUPPLY_STATE["last_result"] = f"补货异常: {str(e)[:120]}"
+                try:
+                    SUPPLY_STATE["running"] = False
+                except Exception:
+                    pass
 
 
 # 启动守护线程（FastAPI import 时启动一次）
@@ -893,22 +902,30 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
     src_name = {"cf": "CF", "fmail": "fmail", "outlook": "Outlook", "tempmail": "Temp-Mail"}.get(mail_source, mail_source)
     # 修复：起批前清理过期半成品，防止恢复路径白吃名额（恢复不 pick 新号却 bump ok，
     # 导致 count 名额被旧半成品消耗、outlook 号残留 available）
+    # 时间窗：只清本任务开始前遗留的（updated_at < 任务开始），不清并发任务正在跑的
+    task_start_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(task.started_at))
     try:
         conn = _db()
         cur = conn.execute(
             "UPDATE attempts SET stage='failed' WHERE stage IN "
-            "('signup_created','recovering','wait_mail','verified')")
+            "('signup_created','recovering','wait_mail','verified') AND updated_at < ?",
+            (task_start_s,))
         conn.commit()
         if cur.rowcount:
             task.add_log(f"[清理] 过期半成品 {cur.rowcount} 条 → failed（防恢复路径吃名额）")
-        # 释放任务停止遗留的 in_use 认领
+        # Release only Outlook mailboxes associated with stale attempts older than this task.
         if mail_source == "outlook":
-            cur2 = conn.execute(
-                "UPDATE outlook_accounts SET status='available', fail_reason=NULL "
-                "WHERE status='in_use'")
-            conn.commit()
-            if cur2.rowcount:
-                task.add_log(f"[清理] 释放 in_use 认领 {cur2.rowcount} 个")
+            stale_emails = [r[0] for r in conn.execute(
+                "SELECT email FROM attempts WHERE stage='failed' AND mail_source='outlook' "
+                "AND updated_at < ?", (task_start_s,)).fetchall()]
+            if stale_emails:
+                ph = ",".join("?" for _ in stale_emails)
+                cur2 = conn.execute(
+                    f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                    f"WHERE status='in_use' AND email IN ({ph})", stale_emails)
+                conn.commit()
+                if cur2.rowcount:
+                    task.add_log(f"[清理] 释放本任务关联认领 {cur2.rowcount} 个")
     except Exception as e:
         task.add_log(f"[!] 半成品清理失败(继续): {e}")
     task.add_log(f"开始注册 {count} 个账号，出口轮换 {len(proxies)} 个，绑定 {src_name}")
@@ -968,16 +985,23 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         futs = [ex.submit(_try_one, i) for i in range(count)]
         for f in futs:
             f.result()
-    # 收尾：释放任务中途遗留的 in_use 认领（异常退出/超时等），避免下次被恢复路径吃掉
+    # Only release Outlook addresses recorded by unfinished attempts older than this task;
+    # never update the whole pool or touch concurrent tasks' in-flight accounts.
     try:
         conn = _db()
         if mail_source == "outlook":
-            cur = conn.execute(
-                "UPDATE outlook_accounts SET status='available', fail_reason=NULL "
-                "WHERE status='in_use'")
-            conn.commit()
-            if cur.rowcount:
-                task.add_log(f"[收尾] 释放遗留 in_use 认领 {cur.rowcount} 个")
+            claimed = [r[0] for r in conn.execute(
+                "SELECT email FROM attempts WHERE mail_source='outlook' AND stage IN "
+                "('signup_created','recovering','wait_mail','verified') AND updated_at < ?",
+                (task_start_s,)).fetchall()]
+            if claimed:
+                ph = ", ".join("?" for _ in claimed)
+                cur = conn.execute(
+                    f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                    f"WHERE status='in_use' AND email IN ({ph})", claimed)
+                conn.commit()
+                if cur.rowcount:
+                    task.add_log(f"[收尾] 释放本任务关联认领 {cur.rowcount} 个")
     except Exception as e:
         task.add_log(f"[!] 收尾清理失败: {e}")
     if task.status != "cancelled":
@@ -1007,7 +1031,7 @@ def api_gen_addresses(req: GenReq):
 def api_tasks():
     with TASKS_LOCK:
         items = [t.progress() for t in TASKS.values()]
-    items.sort(key=lambda x: x["started_at"] if False else 0)
+    items.sort(key=lambda x: x["started_at"], reverse=True)
     return {"ok": True, "items": items}
 
 
@@ -1334,8 +1358,8 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
 
     # 1099 住宅链每连接换 IP；前端可选 1-10，默认 5。
     plus_concurrency = min(max(int(workers), 1), 10)
-
     conn = _db()
+    # Each base is atomically leased below to prevent cross-process reuse.
     done_bases = [r[0] for r in conn.execute(
         "SELECT email FROM outlook_accounts WHERE status='done' AND email NOT LIKE '%+%'").fetchall()]
     # 今天已裂过的基底（DDG 每基底每日限 1 个注册，明天自动恢复可裂）
@@ -1344,9 +1368,14 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
         "SELECT email FROM accounts WHERE email LIKE '%+%' AND email LIKE '%@outlook.com' "
         "AND date(created_at) = date('now','localtime')").fetchall()}
     bases = [e for e in done_bases if e not in used]
+    _random.shuffle(bases)
     if count and count > 0:
         bases = bases[:count]
-    _random.shuffle(bases)
+    leases = [(base, duck_pool.acquire_lease("plus_split", base, f"webui:{task.id}", ttl=1800))
+              for base in bases]
+    leases = [(base, lease_id) for base, lease_id in leases if lease_id]
+    conn.commit()
+    bases = [base for base, _ in leases]
     task.total = len(bases)
     task.add_log(f"开始 +tag 分裂 {len(bases)} 个 done 基底号（{plus_concurrency} 线程，proxy={proxy}）")
     if not bases:
@@ -1440,8 +1469,8 @@ def api_outlook_plus_split(req: PlusSplitReq):
 
 
 class AliasGenReq(BaseModel):
-    count: int = 10        # 生成的别名个数（不超过可用基底数）
-    workers: int = 2       # 并发（微软创建别名有风控，建议 1-3）
+    count: int = Field(10, ge=1, le=100, description="生成的别名个数（1-100）")
+    workers: int = Field(2, ge=1, le=3)   # 并发（微软创建别名有风控，建议 1-3）
     proxy: str = "socks5h://127.0.0.1:1099"
     base_email: str = ""   # 指定基底（留空 = 自动选 done + 有密码 + 未满别名上限的）
 
@@ -1466,7 +1495,7 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
               -- 只选无成功别名的账号（用户规则：生成过的标注跳过；
               -- 实测已 used 账号再建第2个别名 AddAssocId 提交被微软拒绝）
               AND (SELECT COUNT(*) FROM outlook_aliases a WHERE a.base_email=o.email
-                   AND a.status IN ('used','ready')) = 0
+                   AND a.status IN ('used','ready','pending','in_use')) = 0
               AND o.email NOT IN (
                   'shhxdo6759@outlook.com','wsjemqb83233@outlook.com',
                   'gjrpki107141@outlook.com','mryweovq5815@outlook.com',
@@ -1493,7 +1522,7 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
         t0 = time.time()
         try:
             import sys as _sys
-            _sys.path.insert(0, "/root/ms_alias_manager")
+            _sys.path.insert(0, os.path.abspath(os.path.join(ROOT, "..", "ms_alias_manager")))
             from ms_autobot import create_alias, gen_alias_prefix
             conn = _db()
             row = conn.execute("SELECT password FROM outlook_accounts WHERE email=?", (base,)).fetchone()
@@ -1869,14 +1898,17 @@ def api_supply_run():
         if SUPPLY_STATE["running"]:
             return {"ok": False, "msg": "补货正在进行中"}
         SUPPLY_STATE["running"] = True
+    SUPPLY_WAKE.set()   # 唤醒守护线程立即按新状态处理
     try:
         res = _do_supply()
-        SUPPLY_STATE["last_at"] = time.time()
-        SUPPLY_STATE["last_result"] = f"补货完成，未用 {_unused_count()}"
-        SUPPLY_STATE["last_log"] = res["log"][-12:]
+        with SUPPLY_LOCK:
+            SUPPLY_STATE["last_at"] = time.time()
+            SUPPLY_STATE["last_result"] = f"补货完成，未用 {_unused_count()}"
+            SUPPLY_STATE["last_log"] = res["log"][-12:]
         return {"ok": True, "log": res["log"]}
     finally:
-        SUPPLY_STATE["running"] = False
+        with SUPPLY_LOCK:
+            SUPPLY_STATE["running"] = False
 
 
 @app.get("/api/prod")

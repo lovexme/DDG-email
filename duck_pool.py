@@ -259,7 +259,7 @@ def _db() -> sqlite3.Connection:
         except Exception:
             conn = None
     if conn is None:
-        conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=30000")
@@ -700,7 +700,7 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
 
 def db_mark_used(address: str, used_for: str) -> None:
     conn = _db()
-    conn.execute("UPDATE addresses SET used_for=? WHERE address=?", (used_for, address))
+    conn.execute("UPDATE addresses SET used_for=? WHERE address=? AND (used_for IS NULL OR used_for='')", (used_for, address))
     conn.commit()
 
 
@@ -748,8 +748,13 @@ def import_addresses_stats(text: str) -> dict:
 
 def import_addresses_commit(text: str, username: str = "") -> dict:
     """批量导入子号并入库（带 username 关联）。返回三分类统计。"""
+    if not username or not username.strip():
+        raise ValueError("username 不能为空；请关联有效 DDG 账号后再导入")
+    username = username.strip()
     st = import_addresses_stats(text)
     conn = _db()
+    if not conn.execute("SELECT 1 FROM accounts WHERE username=?", (username,)).fetchone():
+        raise ValueError(f"username 不存在于账号池: {username}")
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     inserted = 0
     for full in st["items"]:
@@ -1082,29 +1087,48 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
 
 # ---------- CF 域名邮箱（创建 + 收信） ----------
 
-def _cf_session(proxy: str = CF_PROXY):
+def _cf_settings() -> dict:
+    """Read current WebUI CF settings on every operation; environment overrides are optional."""
+    settings = {}
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_webui.json")) as f:
+            settings = json.load(f)
+    except (OSError, ValueError):
+        pass
+    return {
+        "url": os.environ.get("CF_API_URL") or settings.get("cf_api_url") or CF_API_URL,
+        "token": os.environ.get("CF_ADMIN_TOKEN") or settings.get("cf_admin_token") or CF_ADMIN_TOKEN,
+        "domain": os.environ.get("CF_DOMAIN") or settings.get("cf_domain") or CF_DOMAIN,
+        "proxy": os.environ.get("CF_PROXY") or settings.get("cf_proxy") or CF_PROXY,
+    }
+
+
+def _cf_session(proxy: str | None = None):
     """访问自有 Worker API 用 requests。"""
     import requests
+    cfg = _cf_settings()
+    proxy = cfg["proxy"] if proxy is None else proxy
     s = requests.Session()
     s.headers.update({
         "User-Agent": UA,
         "Content-Type": "application/json",
-        "x-admin-auth": CF_ADMIN_TOKEN,
+        "x-admin-auth": cfg["token"],
     })
     if proxy:
         s.proxies = {"http": proxy, "https": proxy}
     return s
 
 
-def cf_create_email(proxy: str = CF_PROXY) -> str:
+def cf_create_email(proxy: str | None = None) -> str:
     """POST /admin/new_address 创建邮箱，返回 email 地址。"""
     import requests
+    cfg = _cf_settings()
     s = _cf_session(proxy)
     try:
         local = "duk" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
         r = s.post(
-            f"{CF_API_URL}/admin/new_address",
-            data=json.dumps({"enablePrefix": True, "name": local, "domain": CF_DOMAIN}),
+            f"{cfg['url']}/admin/new_address",
+            data=json.dumps({"enablePrefix": True, "name": local, "domain": cfg["domain"]}),
             timeout=20)
         if r.status_code != 200:
             raise RuntimeError(f"CF new_address 失败 {r.status_code}: {r.text[:200]}")
@@ -1128,14 +1152,14 @@ def _decode_mail_raw(raw) -> str:
         return str(raw)
 
 
-def cf_wait_confirm_mail(email: str, proxy: str = CF_PROXY,
+def cf_wait_confirm_mail(email: str, proxy: str | None = None,
                          timeout: int = 300) -> str:
     """轮询 /admin/mails 等 DDG 确认邮件，指数退避，返回 OTP。
 
     注意：worker 返回的 subject 字段解析坏（'Reply-To: To: From:'），
     不能依赖 subject 匹配——对所有新邮件 decode + extract_otp 即可。
     """
-    import requests
+    cfg = _cf_settings()
     s = _cf_session(proxy)
     deadline = time.time() + timeout
     seen: set[str] = set()
@@ -1145,7 +1169,7 @@ def cf_wait_confirm_mail(email: str, proxy: str = CF_PROXY,
         while time.time() < deadline:
             try:
                 r = s.get(
-                    f"{CF_API_URL}/admin/mails",
+                    f"{cfg['url']}/admin/mails",
                     params={"limit": 20, "offset": 0, "address": email},
                     timeout=15)
                 if r.status_code == 200:

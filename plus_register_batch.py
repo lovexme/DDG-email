@@ -504,6 +504,23 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
     if not password or password == "x":
         return False, "基底号无密码（无法网页登录创建别名）"
 
+    # ── M1 幂等（前置）：该基底若已有 done 注册记录（此前崩溃于落库后标记前），
+    # 直接按已有别名补标 used 返回，避免重复注册/重复消费别名 ──
+    _conn_probe0 = sqlite3.connect(DB, timeout=30)
+    try:
+        _done_row = _conn_probe0.execute(
+            "SELECT a.alias_email FROM outlook_aliases a "
+            "WHERE a.base_email=? AND a.status='used' LIMIT 1", (base,)).fetchone()
+        if _done_row and _done_row[0]:
+            _marked = _conn_probe0.execute(
+                "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
+                (_done_row[0],))
+            _conn_probe0.commit()
+            logger.info(f"[{base}] 已有 used 别名 {_done_row[0]}（rowcount={_marked.rowcount}），跳过重复注册")
+            return True, f"repeat-guard: {base} 已注册过（{_done_row[0]}）"
+    finally:
+        _conn_probe0.close()
+
     # ── 1. 创建别名（Playwright，复用 ms_alias_manager）──
     created_here = False
     if not alias_email:
@@ -638,7 +655,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                     try:
                         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))
                         from ms_webmail import fetch_otp_web
-                        ok_w, otp, detail_w = fetch_otp_web(base, password, "duckduckgo.com", wait_s=120)
+                        ok_w, otp, detail_w = fetch_otp_web(base, password, "duckduckgo.com", wait_s=120, started_at=signup_issued_at)
                         if not ok_w or not otp:
                             raise TimeoutError(f"网页收信也失败: {detail_w}")
                     except Exception as e:

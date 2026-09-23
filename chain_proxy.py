@@ -10,9 +10,13 @@ import threading
 import argparse
 import selectors
 import os
+import logging
 
 # ── 链式配置 ──
 HOP1 = ("127.0.0.1", int(os.getenv("DDG_CHAIN_HOP1_PORT", "1080")))   # 第一跳: 本地 SOCKS5 出口
+HOP1_USER = os.environ.get("DDG_CHAIN_HOP1_USER", "")
+HOP1_PASS = os.environ.get("DDG_CHAIN_HOP1_PASS", "")
+logger = logging.getLogger("chain_proxy")
 _UP_HOST = os.getenv("DDG_CHAIN_UP_HOST", "YOUR_UPSTREAM_PROXY_HOST")
 _UP_PORT = int(os.getenv("DDG_CHAIN_UP_PORT", "6666"))
 UP = (_UP_HOST, _UP_PORT)                    # 第二跳: 住宅代理
@@ -119,14 +123,18 @@ def handle(client):
             return
         up = socket.create_connection(HOP1, timeout=CLIENT_TIMEOUT)
         up.settimeout(CLIENT_TIMEOUT)
-        socks5_handshake(up, UP[0], UP[1])
+        socks5_handshake(up, UP[0], UP[1], HOP1_USER or None, HOP1_PASS or None)
         socks5_handshake(up, host, port, UP_USER, UP_PASS)
         client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         client.settimeout(None)
         up.settimeout(None)
         pipe(client, up)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("proxy connection failed: %s", exc)
+        try:
+            client.sendall(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
+        except OSError:
+            pass
     finally:
         for sock in (up, client):
             if sock:
@@ -147,9 +155,11 @@ def main():
     ap.add_argument("--listen-port", type=int, default=1099)
     ap.add_argument("--hop1", default="127.0.0.1:1080")
     args = ap.parse_args()
-    global HOP1
+    global HOP1, HOP1_USER, HOP1_PASS
     h, p = args.hop1.split(":")
     HOP1 = (h, int(p))
+    HOP1_USER = os.environ.get("DDG_CHAIN_HOP1_USER", "")
+    HOP1_PASS = os.environ.get("DDG_CHAIN_HOP1_PASS", "")
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", args.listen_port))
