@@ -87,7 +87,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db
 CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
 CF_ADMIN_TOKEN = "cfadmin"
 CF_DOMAIN = "rs-hub.com"
-CF_PROXY = "socks5h://127.0.0.1:1080"
+CF_PROXY = "socks5h://127.0.0.1:1081"
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
 # Temp-Mail 反代（创建走 VM 反代住宅 IP，收信走 hy2 1084 池）
@@ -556,13 +556,15 @@ def _bad_binds_from_gpt() -> set:
         # 实测 95 个失败绑定全是"一次性坏号"（每绑定仅 1 个地址被提就失败），
         # 等累计 3/5 次才排除会让坏号的剩余地址继续被提出白等 90s 烧号。
         # 临时保护只影响当轮提号（不写 DB），24h 后自动恢复评估，偶发误伤影响小。
+        # 2026-09-24：主号保健康只动子号+tag，OTP timeout 只对子号临时排除。
         for b, (cnt, last_ts) in tally.items():
-            if cnt >= 1 and last_ts > now - 86400:
+            if cnt >= 1 and last_ts > now - 86400 and "+" in b.split("@")[0]:
                 bad.add(b)
-        # 持久禁用：累计 >=5 且最近失败在 24h 内（写独立连接，幂等）
+        # 持久禁用：累计 >=5 且最近失败在 24h 内（写独立连接，幂等；只禁子号+tag）
         disable_list = [
             (b, c_) for (b, (c_, last_ts)) in tally.items()
             if c_ >= DISABLE_BIND_THRESHOLD and last_ts > now - 86400
+            and "+" in b.split("@")[0]
         ]
         if disable_list:
             dconn = _sq.connect(DB_PATH, timeout=30)
@@ -666,6 +668,8 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
             "SELECT a.address, a.username FROM addresses a "
             "JOIN accounts ac ON ac.username = a.username "
             "WHERE (a.used_for IS NULL OR a.used_for='') "
+            # 2026-09-24 v4：DDG 全局风控 duck 前缀用户名，提号只保留非 duck 账号。
+            "AND ac.username NOT LIKE 'duck%' "
         )
         params: list = []
         if bad:
@@ -815,7 +819,8 @@ def db_unused_count() -> int:
 # ---------- DDG API ----------
 
 def gen_username() -> str:
-    return "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+    # 2026-09-24：DDG 对 duck 前缀用户名返回 418。
+    return "".join(random.choices(string.ascii_lowercase, k=11))
 
 
 def gen_fmail_email() -> tuple[str, str, str]:

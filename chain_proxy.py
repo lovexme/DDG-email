@@ -10,7 +10,14 @@ import threading
 import argparse
 import selectors
 import os
+import re
 import logging
+
+
+def _session_type(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise argparse.ArgumentTypeError("--session 仅允许 1-64 位字母、数字、下划线或连字符")
+    return value
 
 # ── 链式配置 ──
 HOP1 = ("127.0.0.1", int(os.getenv("DDG_CHAIN_HOP1_PORT", "1080")))   # 第一跳: 本地 SOCKS5 出口
@@ -154,8 +161,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen-port", type=int, default=1099)
     ap.add_argument("--hop1", default="127.0.0.1:1080")
+    ap.add_argument("--session", type=_session_type, default=None,
+                    help="上游代理 sticky session 名：同名 session 保持固定出口 IP")
     args = ap.parse_args()
-    global HOP1, HOP1_USER, HOP1_PASS
+    global HOP1, HOP1_USER, HOP1_PASS, UP_USER
+    if args.session:
+        UP_USER = f"{UP_USER.rstrip('.')}.session-{args.session}"
     h, p = args.hop1.split(":")
     HOP1 = (h, int(p))
     HOP1_USER = os.environ.get("DDG_CHAIN_HOP1_USER", "")
