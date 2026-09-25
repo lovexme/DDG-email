@@ -74,6 +74,33 @@ UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36")
 # DuckDuckGo 官方浏览器 Android UA（2026-09-16 实测：DDG 风控对本 UA 放行，
 # 而 Windows Chrome UA + 无 impersonate 触发 ERR_BN_LIMIT 418）
+# 2026-09-25：指纹随机化后 UA 必须与 impersonate 联动（UA↔指纹矛盾会被风控识别）。
+# _HTTP 内用 self._ua；全局 UA 保留给非注册路径（面板/收信等）。
+
+
+def _ua_for(imp: str) -> str:
+    """按 impersonate 指纹生成匹配 UA（Windows/Mac 桌面，不用 Android 旧 UA）。"""
+    try:
+        if imp.startswith("chrome"):
+            ver = imp.replace("chrome", "")
+            return (f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    f"(KHTML, like Gecko) Chrome/{ver}.0.0.0 Safari/537.36")
+        if imp.startswith("firefox"):
+            ver = imp.replace("firefox", "")
+            return (f"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:{ver}.0) "
+                    f"Gecko/20100101 Firefox/{ver}.0")
+        if imp.startswith("edge"):
+            ver = imp.replace("edge", "")
+            main = int(ver) if ver.isdigit() else 101
+            return (f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    f"(KHTML, like Gecko) Chrome/{main}.0.0.0 Safari/537.36 Edg/{ver}.0")
+        if imp.startswith("safari"):
+            ver = imp.replace("safari", "").replace("_", ".").rstrip(".")
+            return (f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+                    f"(KHTML, like Gecko) Version/{ver} Safari/605.1.15")
+    except Exception:
+        pass
+    return UA
 FM_BASE = "https://fmail.men"
 FM_DOMAINS = [
     "emailxo.pro", "mail-temp.pro", "emailab.xyz", "mail-temp.shop",
@@ -87,7 +114,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db
 CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
 CF_ADMIN_TOKEN = "cfadmin"
 CF_DOMAIN = "rs-hub.com"
-CF_PROXY = "socks5h://127.0.0.1:1081"
+CF_PROXY = "socks5h://127.0.0.1:1081"  # 1080 独角鲸挂(09-24)，统一走健康 hy2 1081
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
 # Temp-Mail 反代（创建走 VM 反代住宅 IP，收信走 hy2 1084 池）
@@ -172,13 +199,24 @@ class _HTTP:
             import curl_cffi.requests as cr
             # 2026-09-16 修复：必须 impersonate（真实 Chrome TLS 指纹），否则 DDG
             # 风控 dry_run 直接 418 ERR_BN_LIMIT（curl 原生 JA3 指纹 = bot 特征）
+            # 2026-09-25 修复：DDG 按指纹累计标记——同指纹注册 ~850 个后 418 ERR_BN_LIMIT，
+            # 随机换指纹（chrome 系/firefox/edge/safari）即恢复 200。每号随机选一个。
+            _FP = os.environ.get(
+                "DUCK_FINGERPRINTS",
+                "chrome110,chrome116,chrome120,chrome124,chrome131,chrome136,firefox133,edge101,safari17_0,safari18_0",
+            ).split(",")
+            _FP = [x.strip() for x in _FP if x.strip()]
             try:
-                self._cc = cr.Session(impersonate="chrome131")
+                self._imp = random.choice(_FP)
+                self._cc = cr.Session(impersonate=self._imp)
             except Exception:
                 try:
+                    self._imp = "chrome124"
                     self._cc = cr.Session(impersonate="chrome124")
                 except Exception:
+                    self._imp = "chrome120"
                     self._cc = cr.Session(impersonate="chrome120")
+            self._ua = _ua_for(self._imp)
             if proxy:
                 self._cc.proxies = {
                     "http": proxy.replace("socks5://", "socks5h://"),
@@ -201,7 +239,7 @@ class _HTTP:
 
     def req(self, url: str, method: str = "GET", body: object = None,
             headers: Optional[dict] = None, timeout: int = 30) -> tuple[int, dict]:
-        h = {"User-Agent": UA, "Accept": "application/json"}
+        h = {"User-Agent": getattr(self, "_ua", UA), "Accept": "application/json"}
         if headers:
             h.update(headers)
         if self._cc is not None:
@@ -237,9 +275,9 @@ class _HTTP:
 
     def get_bin(self, url: str, timeout: int = 30) -> bytes:
         if self._cc is not None:
-            r = self._cc.get(url, headers={"User-Agent": UA}, timeout=timeout)
+            r = self._cc.get(url, headers={"User-Agent": getattr(self, "_ua", UA)}, timeout=timeout)
             return r.content
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        req = urllib.request.Request(url, headers={"User-Agent": getattr(self, "_ua", UA)})
         with self._opener.open(req, timeout=timeout) as resp:
             return resp.read()
 
@@ -556,7 +594,8 @@ def _bad_binds_from_gpt() -> set:
         # 实测 95 个失败绑定全是"一次性坏号"（每绑定仅 1 个地址被提就失败），
         # 等累计 3/5 次才排除会让坏号的剩余地址继续被提出白等 90s 烧号。
         # 临时保护只影响当轮提号（不写 DB），24h 后自动恢复评估，偶发误伤影响小。
-        # 2026-09-24：主号保健康只动子号+tag，OTP timeout 只对子号临时排除。
+        # 2026-09-24 主人策略：主号保健康只动子号——主号(+tag)是裂号母机且无独立收件箱，
+        # OTP timeout 只对子号(+tag)临时排除，主号不参与。
         for b, (cnt, last_ts) in tally.items():
             if cnt >= 1 and last_ts > now - 86400 and "+" in b.split("@")[0]:
                 bad.add(b)
@@ -668,8 +707,9 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
             "SELECT a.address, a.username FROM addresses a "
             "JOIN accounts ac ON ac.username = a.username "
             "WHERE (a.used_for IS NULL OR a.used_for='') "
-            # 2026-09-24 v4：DDG 全局风控 duck 前缀用户名，提号只保留非 duck 账号。
-            "AND ac.username NOT LIKE 'duck%' "
+            # 2026-09-25 主人指示：放开 duck 前缀过滤，用 duck 前缀账号的存量地址试注册 GPT。
+            # （9-24 的 418 风控只影响新生成地址；存量地址是有效 @duck.com 地址可收信）
+            # 原过滤：AND ac.username NOT LIKE 'duck%'
         )
         params: list = []
         if bad:
@@ -819,7 +859,8 @@ def db_unused_count() -> int:
 # ---------- DDG API ----------
 
 def gen_username() -> str:
-    # 2026-09-24：DDG 对 duck 前缀用户名返回 418。
+    # 2026-09-24 修复：duck 前缀被 DDG 全局风控（实测 duckXXX dry_run=418 ERR_BN_LIMIT，
+    # uXXX/纯随机=200 valid）。批量工具都爱用 duck+随机命名 → DDG 直接拒。
     return "".join(random.choices(string.ascii_lowercase, k=11))
 
 
@@ -1125,15 +1166,26 @@ def _cf_session(proxy: str | None = None):
 
 
 def cf_create_email(proxy: str | None = None) -> str:
-    """POST /admin/new_address 创建邮箱，返回 email 地址。"""
+    """POST /admin/new_address 创建邮箱，返回 email 地址。
+
+    2026-09-25：绑定邮箱命名指纹化——原来固定 tmpduk 前缀，批量特征明显。
+    现在随机前缀池 + enablePrefix 随机（~70% 带 tmp），长度 8-10 随机。
+    """
     import requests
     cfg = _cf_settings()
     s = _cf_session(proxy)
     try:
-        local = "duk" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+        _prefixes = os.environ.get(
+            "CF_BIND_PREFIXES",
+            "duk,mvx,qza,wpn,xkl,gvt,rsh,mpl,cny,vbd,hon,kir",
+        ).split(",")
+        _prefixes = [x.strip() for x in _prefixes if x.strip()]
+        local = random.choice(_prefixes) + "".join(
+            random.choices(string.ascii_lowercase + string.digits, k=random.randint(8, 10)))
+        enable = random.random() < 0.7
         r = s.post(
             f"{cfg['url']}/admin/new_address",
-            data=json.dumps({"enablePrefix": True, "name": local, "domain": cfg["domain"]}),
+            data=json.dumps({"enablePrefix": enable, "name": local, "domain": cfg["domain"]}),
             timeout=20)
         if r.status_code != 200:
             raise RuntimeError(f"CF new_address 失败 {r.status_code}: {r.text[:200]}")
