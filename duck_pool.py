@@ -113,7 +113,9 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db
 # Cloudflare 域名邮箱（自建 worker，比 fmail 公共站稳定）
 CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
 CF_ADMIN_TOKEN = "cfadmin"
-CF_DOMAIN = "rs-hub.com"
+# 2026-09-27：默认域名对齐实际验证过的绑定池（glbgd.com/tztnmoz.com），
+# 避免无配置时新绑定邮箱落在 rs-hub.com 导致 DDG 静默拒发。
+CF_DOMAIN = "tztnmoz.com"
 CF_PROXY = "socks5h://127.0.0.1:1081"  # 1080 独角鲸挂(09-24)，统一走健康 hy2 1081
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
@@ -201,11 +203,19 @@ class _HTTP:
             # 风控 dry_run 直接 418 ERR_BN_LIMIT（curl 原生 JA3 指纹 = bot 特征）
             # 2026-09-25 修复：DDG 按指纹累计标记——同指纹注册 ~850 个后 418 ERR_BN_LIMIT，
             # 随机换指纹（chrome 系/firefox/edge/safari）即恢复 200。每号随机选一个。
-            _FP = os.environ.get(
+            # 2026-09-27：白名单校验 DUCK_FINGERPRINTS，非法值丢弃，空列表回退默认。
+            _SUPPORTED_FP = {
+                "chrome110", "chrome116", "chrome120", "chrome124", "chrome131", "chrome136",
+                "firefox133", "edge101", "safari17_0", "safari18_0",
+            }
+            _FP_RAW = os.environ.get(
                 "DUCK_FINGERPRINTS",
                 "chrome110,chrome116,chrome120,chrome124,chrome131,chrome136,firefox133,edge101,safari17_0,safari18_0",
-            ).split(",")
-            _FP = [x.strip() for x in _FP if x.strip()]
+            )
+            _FP = [x.strip() for x in _FP_RAW.split(",") if x.strip() and x.strip() in _SUPPORTED_FP]
+            if not _FP:
+                _FP = sorted(_SUPPORTED_FP)
+                logger.warning("[fp] DUCK_FINGERPRINTS 无效或为空，回退默认白名单")
             try:
                 self._imp = random.choice(_FP)
                 self._cc = cr.Session(impersonate=self._imp)
@@ -222,7 +232,8 @@ class _HTTP:
                     "http": proxy.replace("socks5://", "socks5h://"),
                     "https": proxy.replace("socks5://", "socks5h://"),
                 }
-        except Exception:
+        except Exception as e:
+            logger.warning("[http] curl_cffi 初始化失败，回退 urllib（无 TLS 指纹，UA 固定 Android）: %s", e)
             self._cc = None
         self._opener = None
         if self._cc is None:
@@ -402,6 +413,18 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         owner TEXT NOT NULL)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_operations_active "
                  "ON operations(op_type, base_email, status, expires_at)")
+    # 2026-09-27：高频查询索引（恢复、提号、禁用名单、Outlook 取号/列表）
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_recover "
+                     "ON attempts(stage, updated_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_addresses_extract "
+                     "ON addresses(used_for, created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_binds_health "
+                     "ON bind_mailboxes(health_status, email)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_outlook_pick "
+                     "ON outlook_accounts(status, last_used_at)")
+    except Exception:
+        pass
     # 轻量迁移：主号邮箱 Token 测活状态（与业务占用 status 分离）
     try:
         ocols = [r[1] for r in conn.execute("PRAGMA table_info(outlook_accounts)").fetchall()]
@@ -518,12 +541,19 @@ def bind_mailbox_upsert(email: str, source: str, credential: str = "") -> None:
 
 
 def db_add_account(username: str, email: str, at: str) -> None:
+    """登记 DDG 母号。红线：已存在的 access_token 一律不覆盖（防止错误 token 换掉有效凭证）。
+
+    2026-09-27 交叉验证修复：改为原子条件 UPSERT——只有旧 token 为空时才写入新 token，
+    消除 SELECT+INSERT 的 TOCTOU 竞态（两个并发进程同时读到空 token 时后者覆盖前者）。
+    """
     conn = _db()
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO accounts(username,email,access_token,personal_duck,created_at) "
         "VALUES(?,?,?,?,?) "
         "ON CONFLICT(username) DO UPDATE SET email=excluded.email, "
-        "access_token=excluded.access_token, personal_duck=excluded.personal_duck",
+        "access_token=CASE WHEN COALESCE(accounts.access_token,'')!='' "
+        "   THEN accounts.access_token ELSE excluded.access_token END, "
+        "personal_duck=excluded.personal_duck",
         (username, email, at, f"{username}@duck.com",
          time.strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
@@ -646,7 +676,7 @@ def list_disabled_binds() -> list[tuple[str, str, str]]:
 
 
 def enable_bind_mailbox(email: str) -> int:
-    """手动解除禁用（用于误杀后恢复）。返回受影响行数。
+    """恢复绑定邮箱（解除禁用）。大小写不敏感。
 
     恢复语义（v3）：清空 health_status 后，仅当该绑定「又累计 >=5 次失败且
     最近一次失败在 24h 内」才会被再次自动禁用；如果号已恢复（24h 无新失败）
@@ -654,10 +684,9 @@ def enable_bind_mailbox(email: str) -> int:
     """
     conn = _db()
     cur = conn.execute(
-        "UPDATE bind_mailboxes SET health_status='', health_reason='', health_checked_at=NULL "
-        "WHERE email=?", (email,))
+        "UPDATE bind_mailboxes SET health_status='', health_reason=NULL "
+        "WHERE lower(email)=lower(?)", (email,))
     conn.commit()
-    conn.close()
     return cur.rowcount
 
 
@@ -707,6 +736,9 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
             "SELECT a.address, a.username FROM addresses a "
             "JOIN accounts ac ON ac.username = a.username "
             "WHERE (a.used_for IS NULL OR a.used_for='') "
+            # 2026-09-27 交叉验证：软删除(bind_lost/deleted)母号的地址不应被提取
+            # （绑定邮箱已失效，提出去必 OTP 超时，白烧号）
+            "AND COALESCE(ac.status,'') NOT IN ('deleted','bind_lost') "
             # 2026-09-25 主人指示：放开 duck 前缀过滤，用 duck 前缀账号的存量地址试注册 GPT。
             # （9-24 的 418 风控只影响新生成地址；存量地址是有效 @duck.com 地址可收信）
             # 原过滤：AND ac.username NOT LIKE 'duck%'
@@ -746,6 +778,71 @@ def db_mark_used(address: str, used_for: str) -> None:
     conn = _db()
     conn.execute("UPDATE addresses SET used_for=? WHERE address=? AND (used_for IS NULL OR used_for='')", (used_for, address))
     conn.commit()
+
+
+def db_soft_delete_addresses(addresses: list[str]) -> dict:
+    """软删除一批未用地址（保留行，标记 used_for='deleted:<ts>'）。
+
+    红线：只处理未用(used_for 空)地址——已提取/已消费(gpt/extracted/claimed)的
+    一律 skipped 保护，绝不触碰。返回 {deleted, skipped}。
+    """
+    if not addresses:
+        return {"deleted": 0, "skipped": 0}
+    conn = _db()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    deleted = skipped = 0
+    for addr in addresses:
+        cur = conn.execute(
+            "UPDATE addresses SET used_for=?, remark=COALESCE(remark,'')||' [deleted]' "
+            "WHERE address=? AND (used_for IS NULL OR used_for='')",
+            (f"deleted:{now}", addr))
+        if cur.rowcount:
+            deleted += 1
+        else:
+            skipped += 1
+    conn.commit()
+    return {"deleted": deleted, "skipped": skipped}
+
+
+def db_clear_unused_addresses() -> int:
+    """软删除全部未用地址（保留行）。返回删除数。"""
+    conn = _db()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    cur = conn.execute(
+        "UPDATE addresses SET used_for=?, remark=COALESCE(remark,'')||' [deleted]' "
+        "WHERE used_for IS NULL OR used_for=''", (f"deleted:{now}",))
+    conn.commit()
+    return cur.rowcount
+
+
+def db_release_address(address: str) -> bool:
+    """将已提取(extracted:)但下游未成功消费的地址恢复为未用库存。
+
+    2026-09-27：地址提取后若消费失败/崩溃，extracted 标记会让地址永久丢失。
+    该函数供恢复流程显式调用：只释放 extracted 前缀的标记，不影响已消费地址。
+    """
+    conn = _db()
+    cur = conn.execute(
+        "UPDATE addresses SET used_for=NULL, remark=NULL "
+        "WHERE address=? AND used_for LIKE 'extracted:%'", (address,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def db_release_extracted_batch(prefix: str = "") -> int:
+    """批量释放一批 extracted 地址（prefix 为空=全部已提取未消费）。返回释放数。"""
+    conn = _db()
+    if prefix:
+        cur = conn.execute(
+            "UPDATE addresses SET used_for=NULL, remark=NULL "
+            "WHERE used_for LIKE 'extracted:%' AND remark=?",
+            (prefix,))
+    else:
+        cur = conn.execute(
+            "UPDATE addresses SET used_for=NULL, remark=NULL "
+            "WHERE used_for LIKE 'extracted:%'")
+    conn.commit()
+    return cur.rowcount
 
 
 # ---------- 子号元数据 + 批量导入统计 + 反向别名（Qwacky/Duckmail 借鉴） ----------
@@ -1141,12 +1238,21 @@ def _cf_settings() -> dict:
             settings = json.load(f)
     except (OSError, ValueError):
         pass
-    return {
+    cfg = {
         "url": os.environ.get("CF_API_URL") or settings.get("cf_api_url") or CF_API_URL,
         "token": os.environ.get("CF_ADMIN_TOKEN") or settings.get("cf_admin_token") or CF_ADMIN_TOKEN,
         "domain": os.environ.get("CF_DOMAIN") or settings.get("cf_domain") or CF_DOMAIN,
         "proxy": os.environ.get("CF_PROXY") or settings.get("cf_proxy") or CF_PROXY,
     }
+    # 2026-09-27：弱口令告警——落到源码默认 cfadmin 时提醒配置覆盖
+    if cfg["token"] == CF_ADMIN_TOKEN and not os.environ.get("CF_ADMIN_TOKEN") \
+            and not settings.get("cf_admin_token"):
+        try:
+            logger.warning("[cf] 正在使用源码默认 admin token（cfadmin），"
+                           "建议通过 CF_ADMIN_TOKEN 环境变量或 duck_webui.json 覆盖")
+        except Exception:
+            pass
+    return cfg
 
 
 def _cf_session(proxy: str | None = None):
@@ -1193,6 +1299,11 @@ def cf_create_email(proxy: str | None = None) -> str:
         email = d.get("address") or d.get("email") or ""
         if not email:
             raise RuntimeError(f"CF new_address 响应缺地址: {d}")
+        # 2026-09-27：校验返回地址域名与配置一致（防配置漂移串域）
+        domain = cfg["domain"].lower().lstrip("@")
+        got = (email or "").split("@")[-1].lower()
+        if got != domain:
+            raise RuntimeError(f"CF new_address 返回域名 {got} != 配置 {domain}")
         return email
     finally:
         s.close()
@@ -1250,6 +1361,13 @@ def cf_wait_confirm_mail(email: str, proxy: str | None = None,
                             continue
                         seen.add(mid)
                         raw = _decode_mail_raw(str(m.get("raw") or ""))
+                        # 2026-09-27：限定目标收件人（防串号）——worker 按 address 过滤了，
+                        # 这里再对 raw 头做二次确认；同时只处理 DDG 转发（source 含 duck.com）。
+                        if email and email.lower() not in raw.lower()[:2000]:
+                            continue
+                        src = str(m.get("source") or "") or str(m.get("from") or "")
+                        if src and "duck.com" not in src.lower():
+                            continue
                         otp = extract_otp(raw)
                         if otp:
                             return otp
@@ -1286,7 +1404,12 @@ def fmail_check(http: _HTTP, user: str, host: str, want_subject: str,
 # DDG 确认信链接格式（2026-09-15 实测变体，兼容新旧）：
 #   旧: verify?otp=xxx&user=xxx
 #   新: https://duckduckgo.com/email/login?otp=xxx&amp;user=xxx  (HTML 实体 &amp;)
-OTP_RE = re.compile(r"(?:verify\?|/email/login\?)otp=([a-z0-9-]+)", re.I)
+# 2026-09-27：从「只能匹配 otp 是第一个 query 参数」改为「query 参数边界」，
+# 可匹配 ?user=x&otp=... 以及 &amp;otp=... 等变体。
+# 交叉验证修复：主正则要求 verify|/email/login 后必须跟 ? 或 &amp; 边界（不能是裸 otp=），
+# 兜底正则 OTP_ALT_RE 处理 otp 非首参数场景（先 unescape 后已无 &amp;）。
+OTP_RE = re.compile(r"(?:verify|/email/login)\?(?:[^&#]*&)*(?:&amp;)?otp=([a-z0-9-]+)", re.I)
+OTP_ALT_RE = re.compile(r"[?&]otp=([a-z0-9-]+)", re.I)
 
 
 def extract_otp(mail: object) -> str:
@@ -1300,6 +1423,9 @@ def extract_otp(mail: object) -> str:
         # HTML 正文中 &amp; 等实体会干扰 &user= 类后续解析，先统一 unescape
         text = _html.unescape(text)
         m = OTP_RE.search(text)
+        if m:
+            return m.group(1)
+        m = OTP_ALT_RE.search(text)
         if m:
             return m.group(1)
         # 备用：one-time passphrase 文本行
@@ -1401,6 +1527,15 @@ def outlook_pick_account() -> dict:
     conn = _db()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # 2026-09-27：回收超时 in_use（进程崩溃/被杀后的孤儿占用，30 分钟未还视为过期）
+        try:
+            conn.execute(
+                "UPDATE outlook_accounts SET status='available' "
+                "WHERE status='in_use' AND last_used_at IS NOT NULL "
+                "AND last_used_at < ?",
+                (time.time() - 1800,))
+        except Exception:
+            pass
         row = conn.execute(
             "SELECT email,password,client_id,refresh_token FROM outlook_accounts "
             "WHERE status='available' ORDER BY last_used_at IS NOT NULL, "
@@ -1421,16 +1556,19 @@ def outlook_pick_account() -> dict:
 
 
 def outlook_release(email: str, ok: bool = True, reason: str = "") -> None:
-    """用完释放：成功→回 available；失败→标记 failed。"""
+    """用完释放：成功→回 available；失败→标记 failed。
+
+    ok=True 只处理 in_use（防止误把 done/failed 复活）；失败释放仅标记不可用。
+    """
     conn = _db()
     if ok:
         conn.execute(
             "UPDATE outlook_accounts SET status='available', fail_reason=NULL "
-            "WHERE email=?", (email,))
+            "WHERE email=? AND status='in_use'", (email,))
     else:
         conn.execute(
             "UPDATE outlook_accounts SET status='failed', fail_reason=? "
-            "WHERE email=?", (reason[:200] or "unknown", email))
+            "WHERE email=? AND status='in_use'", (reason[:200] or "unknown", email))
     conn.commit()
 
 
@@ -1469,32 +1607,51 @@ def outlook_check_tokens(emails: list[str]) -> dict:
 
 
 def outlook_delete_cascade(emails: list[str]) -> dict:
-    """仅删除已确认 Token 失效的主号及其绑定 DDG 母号、子号和 attempts 残留。"""
+    """软禁用已确认 Token 失效的主号（红线：不删除任何行/凭据/注册数据）。
+
+    2026-09-27 修复：原实现 DELETE attempts/accounts/addresses/outlook_accounts/
+    bind_mailboxes，会清掉已注册 DDG 母号 token 与地址池，触犯红线
+    「任何自动路径不允许删 registered 行或清凭证」。改为仅标记：
+    outlook_accounts.status='failed'（不再被取号）、health_status='failed'、
+    accounts.status='bind_lost'、bind_mailboxes.health_status='disabled'。
+    """
     conn = _db()
     emails = list(dict.fromkeys(e.lower().strip() for e in emails if e and e.strip()))[:100]
     if not emails:
         return {"outlook": 0, "accounts": 0, "addresses": 0, "attempts": 0}
-    ph = ",".join("?" * len(emails))
+    ph = ", ".join("?" * len(emails))
     bad = {r[0] for r in conn.execute(
         f"SELECT email FROM outlook_accounts WHERE email IN ({ph}) AND health_status='failed'", emails).fetchall()}
     if bad != set(emails):
         raise ValueError("只能清理已 Token 测活明确失效的勾选主号")
+    now = time.time()
     with conn:
-        users = [r[0] for r in conn.execute(f"SELECT username FROM accounts WHERE email IN ({ph})", emails).fetchall()]
-        attempts = conn.execute(f"DELETE FROM attempts WHERE email IN ({ph})", emails).rowcount
-        accounts = conn.execute(f"DELETE FROM accounts WHERE email IN ({ph})", emails).rowcount
-        addresses = 0
-        if users:
-            uph = ",".join("?" * len(users))
-            addresses = conn.execute(f"DELETE FROM addresses WHERE username IN ({uph})", users).rowcount
-        outlook = conn.execute(f"DELETE FROM outlook_accounts WHERE email IN ({ph})", emails).rowcount
-        conn.execute(f"DELETE FROM bind_mailboxes WHERE email IN ({ph})", emails)
-    return {"outlook": outlook, "accounts": accounts, "addresses": addresses, "attempts": attempts}
+        outlook = conn.execute(
+            f"UPDATE outlook_accounts SET status='failed', fail_reason=COALESCE(fail_reason,'')||' [soft-delete]' "
+            f"WHERE email IN ({ph}) AND status!='done'", emails).rowcount
+        # 只软禁关联到「非 done」Outlook 号的母号与绑定邮箱（done=已完成注册，保护其状态）
+        active_emails = [r[0] for r in conn.execute(
+            f"SELECT email FROM outlook_accounts WHERE email IN ({ph}) AND status!='done'",
+            emails).fetchall()]
+        accounts = 0
+        if active_emails:
+            aph = ", ".join("?" * len(active_emails))
+            accounts = conn.execute(
+                f"UPDATE accounts SET status='bind_lost' WHERE email IN ({aph}) "
+                f"AND (status IS NULL OR status='' OR status='bind_lost')", active_emails).rowcount
+            conn.execute(
+                f"UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
+                f"health_reason=COALESCE(health_reason,'')||' [soft-delete]' WHERE email IN ({aph})",
+                (now, *active_emails))
+    return {"outlook": outlook, "accounts": accounts, "addresses": 0, "attempts": 0}
 
 
 def outlook_delete(email: str) -> bool:
+    """软禁用单个 outlook 号（红线：不删除行/凭据，仅标记 disabled 不再取号）。"""
     conn = _db()
-    cur = conn.execute("DELETE FROM outlook_accounts WHERE email=?", (email,))
+    cur = conn.execute(
+        "UPDATE outlook_accounts SET status='disabled', fail_reason=COALESCE(fail_reason,'')||' [soft-delete]' "
+        "WHERE email=? AND status!='done'", (email,))
     conn.commit()
     return cur.rowcount > 0
 
@@ -1712,8 +1869,10 @@ def _outlook_wait_imap(email: str, password: str, client_id: str,
                             raw = part.get_payload(decode=True) or b""
                             body += raw.decode(part.get_content_charset() or "utf-8", errors="replace")
                     match = re.search(r"(?:[?&]otp=)([a-z0-9-]+).*?(?:[?&]user=)([a-z0-9_-]+)", html.unescape(body), re.I | re.S)
-                    if match and expect_user and match.group(2).lower() == expect_user.lower():
-                        return match.group(1)
+                    # expect_user 为空时只按 sender+otp 提取（与 Graph 分支一致，避免白等）
+                    if not match or (expect_user and match.group(2).lower() != expect_user.lower()):
+                        continue
+                    return match.group(1)
         except Exception as e:
             logger.warning("    [outlook] IMAP 轮询异常: %s", e)
         finally:
@@ -2012,9 +2171,9 @@ def cmd_addresses(args) -> None:
         code, d = api_generate_address(http, row[0])
         if code in (200, 201) and d.get("address"):
             addr = f"{d['address']}@duck.com"
-            db_add_address(addr, args.user)
+            if db_add_address(addr, args.user):   # 2026-09-27：按实际入库计数（重复不虚增）
+                ok += 1
             logger.info(f"  {i+1}. {addr}")
-            ok += 1
         else:
             logger.warning(f"  [{i+1}] 失败 {code}: {d}")
         time.sleep(1)

@@ -47,9 +47,9 @@ app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
 DEFAULT_CONFIG = {
     "cf_api_url": "https://cf-temp-mail-101122.101122xyz.workers.dev",
     "cf_admin_token": "cfadmin",
-    "cf_domain": "rs-hub.com",
-    "cf_proxy": "socks5h://127.0.0.1:1080",
-    "proxies": ["socks5://127.0.0.1:1080", "socks5://127.0.0.1:1081",
+    "cf_domain": "tztnmoz.com",   # 2026-09-27：与 duck_pool.py 默认对齐（实际绑定池）
+    "cf_proxy": "socks5h://127.0.0.1:1081",
+    "proxies": ["socks5://127.0.0.1:1081", "socks5://127.0.0.1:1082",
                 "socks5://127.0.0.1:1082", "socks5://127.0.0.1:1084",
                 "socks5://127.0.0.1:1085", "socks5://127.0.0.1:1086",
                 "socks5://127.0.0.1:1088", "socks5://127.0.0.1:1090"],
@@ -758,13 +758,18 @@ class AcctDeleteReq(BaseModel):
 
 @app.post("/api/accounts/delete")
 def api_accounts_delete(req: AcctDeleteReq):
-    """删除勾选的母号（accounts 行）。子号(addresses)保留：已生成的可继续提号用。"""
+    """软删除勾选的母号（红线：不删行不清凭证，标记 status='deleted'）。
+
+    子号(addresses)保留：已生成的可继续提号用。
+    """
     us = (req.usernames or [])[:500]
     if not us:
         return {"ok": True, "deleted": 0}
     conn = _db()
-    ph = ",".join("?" * len(us))
-    cur = conn.execute(f"DELETE FROM accounts WHERE username IN ({ph})", us)
+    ph = ", ".join("?" * len(us))
+    cur = conn.execute(
+        f"UPDATE accounts SET status='deleted' WHERE username IN ({ph}) "
+        f"AND (status IS NULL OR status='' OR status='deleted')", us)
     conn.commit()
     return {"ok": True, "deleted": cur.rowcount}
 
@@ -1100,6 +1105,27 @@ def api_mark_used(address: str, req: MarkReq):
     return {"ok": True}
 
 
+class AddrDeleteReq(BaseModel):
+    addresses: list[str] = []
+
+
+@app.post("/api/addresses/delete")
+def api_addresses_delete(req: AddrDeleteReq):
+    """软删除勾选地址（仅未用；已提取/已消费的 skipped 保护，行与凭证保留）。"""
+    addrs = [a.strip() for a in (req.addresses or []) if a and a.strip()][:500]
+    if not addrs:
+        return {"ok": True, "deleted": 0, "skipped": 0}
+    r = duck_pool.db_soft_delete_addresses(addrs)
+    return {"ok": True, **r}
+
+
+@app.post("/api/addresses/clear_unused")
+def api_addresses_clear_unused():
+    """软删除全部未用地址（保留行；已消费地址不受影响）。"""
+    n = duck_pool.db_clear_unused_addresses()
+    return {"ok": True, "cleared": n}
+
+
 class MetaReq(BaseModel):
     tags: str = ""
     note: str = ""
@@ -1269,6 +1295,55 @@ def api_outlook_import(req: OutlookImportReq):
                       "available": duck_pool.outlook_count("available"),
                       "failed": duck_pool.outlook_count("failed"),
                       "done": duck_pool.outlook_count("done")}}
+
+
+class BindMailboxDeleteReq(BaseModel):
+    emails: list[str] = []
+
+
+class BindMailboxClearReq(BaseModel):
+    pass
+
+
+@app.post("/api/bind-mailboxes/delete")
+def api_bind_mailboxes_delete(req: BindMailboxDeleteReq):
+    """软禁用指定绑定邮箱；保留行及凭据，Outlook 号由其独立页面管理。"""
+    if not req.emails:
+        return {"ok": True, "disabled": 0}
+    conn = _db()
+    now = time.time()
+    disabled = 0
+    try:
+        for email in req.emails:
+            cur = conn.execute(
+                "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
+                "health_reason='[manual-delete]' WHERE lower(email)=lower(?)",
+                (now, email),
+            )
+            disabled += cur.rowcount
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    return {"ok": True, "disabled": disabled}
+
+
+@app.post("/api/bind-mailboxes/clear")
+def api_bind_mailboxes_clear(req: BindMailboxClearReq):
+    """软禁用全部绑定邮箱；保留行及凭据。"""
+    conn = _db()
+    try:
+        cur = conn.execute(
+            "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
+            "health_reason='[manual-clear]'",
+            (time.time(),),
+        )
+        disabled = cur.rowcount
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    return {"ok": True, "disabled": disabled}
 
 
 @app.get("/api/bind-mailboxes")

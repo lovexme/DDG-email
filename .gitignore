@@ -11,3 +11,6 @@ __pycache__/
 backups/
 samples_train/
 *.txt
+
+# 本地备份文件不入库
+*.bak*

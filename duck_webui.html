@@ -318,10 +318,13 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="field"><label>标签 <b>addrTag</b></label>
           <input type="text" id="addrTag" class="input-m" placeholder="如 clientA,vip"></div>
         <button class="btn" onclick="loadAddr()">刷新</button>
+        <button class="btn danger" onclick="addrDeleteSel()">删除勾选</button>
+        <button class="btn danger" onclick="addrClearUnused()">清空未用</button>
+        <span class="muted">删除=软删除（仅未用地址；已提取/已消费保护，行保留）</span>
       </div>
       <div class="tw">
         <table class="tb" id="addrTable">
-          <thead><tr><th>@duck.com 地址</th><th>账号</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="addrAll" class="chk" onclick="toggleAddrAll(this)"></th><th>@duck.com 地址</th><th>账号</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
           <tbody id="addrBody"></tbody>
         </table>
       </div>
@@ -389,7 +392,11 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="hd"><span class="idx">L-02</span><h2>全部绑定主邮箱</h2><span class="tip">所有来源的持久收信台账（凭据不展示）</span></div>
     <div class="bd" style="padding-bottom:0"><div class="note on" id="bindInfo">绑定主邮箱加载中…</div></div>
     <div class="bd">
-      <div class="tw"><table class="tb"><thead><tr><th>邮箱</th><th>来源</th><th>关联母号</th><th>收信状态</th><th>原因</th></tr></thead><tbody id="bindBody"></tbody></table></div>
+      <div class="frow" style="margin-bottom:12px">
+        <button class="btn danger" onclick="bindDeleteSel()">删除勾选</button><button class="btn danger" onclick="bindClearAll()">清空全部</button><span class="muted">删除=软禁用（保留行与凭据，不再用于收信/提号）</span>
+      </div>
+      <div class="tw"><table class="tb"><thead><tr><th><input type="checkbox" id="bindAll" class="chk" onclick="toggleBindAll(this)"></th><th>邮箱</th><th>来源</th><th>关联母号</th><th>收信状态</th><th>原因</th></tr></thead><tbody id="bindBody"></tbody></table></div>
+      <div class="pager"><button onclick="bindPage(-1)">‹</button><span id="bindPages"></span><button onclick="bindPage(1)">›</button><span class="mut" id="bindPg"></span></div>
     </div>
   </div>
 
@@ -726,8 +733,9 @@ async function loadAccts(){
 }
 function toggleAcctOne(u, c){ if (c) acctState.checked.add(u); else acctState.checked.delete(u); }
 function toggleAcctAll(el){
+  const target = el.checked;
   [...document.querySelectorAll('#acctBody input[data-u]')].forEach(b => {
-    b.checked = el.checked; toggleAcctOne(b.dataset.u, el.checked);
+    b.checked = target; toggleAcctOne(b.dataset.u, target);
   });
 }
 function acctPage(delta){ acctState.page = Math.max(1, acctState.page + delta); loadAccts(); }
@@ -850,13 +858,13 @@ async function disableProxy(u){
   loadProxies();
 }
 
-let addrState = { page: 1, pageSize: 25, total: 0 };
+let addrState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
 async function loadAddr(){
   const flt = $('#addrFilter').value, q = $('#addrSearch').value.trim(), tg = $('#addrTag').value.trim();
   const off = (addrState.page - 1) * addrState.pageSize;
   const d = await j(`/api/addresses?limit=${addrState.pageSize}&offset=${off}&filt=${flt}&search=${encodeURIComponent(q)}&tag=${encodeURIComponent(tg)}`);
   if (!d || !d.ok) {
-    $('#addrBody').innerHTML = `<tr><td colspan="6" style="text-align:center;color:#c33">加载失败: ${(d && (d.detail || d.text)) || '未知错误'}</td></tr>`;
+    $('#addrBody').innerHTML = `<tr><td colspan="8" style="text-align:center;color:#c33">加载失败: ${(d && (d.detail || d.text)) || '未知错误'}</td></tr>`;
     return;
   }
   $('#stAddr').textContent = d.total;
@@ -866,16 +874,21 @@ async function loadAddr(){
   $('#addrTotal').textContent = `共 ${d.total} 条`;
   $('#addrPg').textContent = `${addrState.page}/${pages}`;
   $('#addrPages').innerHTML = pageBtns(addrState.page, pages, 'addrGoTo');
-  $('#addrBody').innerHTML = d.items.map(a => {
+  const items = d.items || [];
+  $('#addrBody').innerHTML = items.map(a => {
     const ext = (a.used_for || '').startsWith('extracted:');
     const gpt = (a.used_for || '').startsWith('gpt_registered:');
+    const del = (a.used_for || '').startsWith('deleted:');
     const tag = a.used_for
       ? (ext ? '<span class="tag used">已提取</span>'
          : gpt ? '<span class="tag run">GPT已用</span>'
+         : del ? '<span class="tag err">已删除</span>'
          : `<span class="tag used">${esc(a.used_for)}</span>`)
       : '<span class="muted">未用</span>';
     const tags = (a.tags || '').split(',').filter(Boolean).map(t => `<span class="tag ok" style="font-size:11px">${esc(t)}</span>`).join(' ') || '<span class="muted">-</span>';
+    const checked = addrState.checked.has(a.address) ? 'checked' : '';
     return `<tr class="${ext ? 'used-row' : ''}">
+    <td><input type="checkbox" data-a="${esc(a.address)}" ${checked} onchange="toggleAddrOne(this.dataset.a, this.checked)"></td>
     <td class="mono">${esc(a.address)}</td>
     <td class="mono">${esc(a.username)}</td>
     <td>${esc(a.created_at)}</td>
@@ -885,12 +898,33 @@ async function loadAddr(){
     <td><button data-addr="${esc(a.address)}" onclick="inbox(this.dataset.addr)">收件箱</button>
         <button class="ok" data-addr="${esc(a.address)}" onclick="markUsed(this.dataset.addr)">标记已用</button>
         <button data-addr="${esc(a.address)}" onclick="editMeta(this.dataset.addr)">标签</button></td></tr>`;
-  }).join('') || '<tr><td colspan="7" class="muted">暂无地址</td></tr>';
+  }).join('') || '<tr><td colspan="8" class="muted">暂无地址</td></tr>';
+  const cb = document.getElementById('addrAll');
+  if (cb) cb.checked = items.length && items.every(x => addrState.checked.has(x.address));
 }
 function addrPage(delta){ addrState.page = Math.max(1, addrState.page + delta); loadAddr(); }
 function addrGoTo(n){ addrState.page = Math.max(1, n); loadAddr(); }
 function addrJumpGo(){ const n = parseInt($('#addrJump').value); if (n && n >= 1) addrGoTo(n); }
 function addrPageTo(p){ addrState.page = p; loadAddr(); }
+function toggleAddrAll(cb){ const target = cb.checked; document.querySelectorAll('#addrBody input[type=checkbox][data-a]').forEach(x => { x.checked = target; toggleAddrOne(x.dataset.a, target); }); }
+function toggleAddrOne(addr, on){ if (on) addrState.checked.add(addr); else addrState.checked.delete(addr); }
+async function addrDeleteSel(){
+  const sel = [...addrState.checked];
+  if (!sel.length){ toast('先勾选要删除的地址'); return; }
+  if (!confirm(`软删除 ${sel.length} 个勾选地址？仅未用地址会删除（已提取/已消费保护），行保留。继续？`)) return;
+  const d = await post('/api/addresses/delete', { addresses: sel });
+  if (!d.ok){ toast('删除失败: ' + (d.detail||d.text||'')); return; }
+  toast(`已软删除 ${d.deleted||0} 个（保护 ${d.skipped||0} 个已用）`);
+  addrState.checked.clear(); loadAddr(); refreshStats();
+}
+async function addrClearUnused(){
+  if (!confirm('危险操作：软删除全部未用地址？已提取/已消费地址不受影响，行保留。继续？')) return;
+  if (!confirm('再次确认：这将清空当前所有未用库存地址！')) return;
+  const d = await post('/api/addresses/clear_unused', {});
+  if (!d.ok){ toast('清空失败: ' + (d.detail||d.text||'')); return; }
+  toast(`已软删除 ${d.cleared||0} 个未用地址`);
+  addrState.checked.clear(); loadAddr(); refreshStats();
+}
 
 async function editMeta(addr){
   const tags = prompt(`为 ${addr} 设置标签（逗号分隔，如 clientA,vip）`, '');
@@ -929,16 +963,46 @@ async function startReg(){
 }
 
 // ── Outlook 号池 ──
+let bindState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
 let olkState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
 async function loadBindMailboxes(){
-  const d = await j('/api/bind-mailboxes?limit=100');
-  if (!d.ok) { $('#bindInfo').textContent = '绑定主邮箱加载失败'; return; }
+  const d = await j(`/api/bind-mailboxes?limit=${bindState.pageSize}&offset=${(bindState.page-1)*bindState.pageSize}`);
+  if (!d || !d.ok) { $('#bindInfo').textContent = '绑定主邮箱加载失败'; return; }
+  bindState.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(bindState.total / bindState.pageSize));
+  if (bindState.page > pages) { bindState.page = pages; return loadBindMailboxes(); }
+  const items = d.items || [];
   const label = {cf:'CF 自建域', outlook:'Outlook', tempmail:'Temp-Mail', fmail:'fmail'};
-  $('#bindInfo').textContent = `共 ${d.total} 个绑定主邮箱 · Temp-Mail 保存收信 Token · fmail 按地址持续收信`;
-  $('#bindBody').innerHTML = (d.items||[]).map(x => {
+  $('#bindInfo').textContent = `共 ${bindState.total} 个绑定主邮箱 · 当前第 ${bindState.page}/${pages} 页 · Temp-Mail 保存收信 Token · fmail 按地址持续收信`;
+  $('#bindPg').textContent = `${bindState.page}/${pages}`;
+  $('#bindPages').innerHTML = pageBtns(bindState.page, pages, 'bindGoTo');
+  $('#bindBody').innerHTML = items.map(x => {
     const health = x.health_status === 'ok' ? '<span class="tag ok">正常</span>' : x.health_status === 'disabled' ? `<span class="tag err" title="${esc(x.health_reason||'自动禁用')}">已禁用</span>` : x.health_status === 'failed' ? '<span class="tag err">失效</span>' : x.health_status === 'unknown' ? '<span class="tag warn">待补凭据</span>' : '<span class="muted">未测</span>';
-    return `<tr><td class="mono">${esc(x.email)}</td><td>${esc(label[x.source]||x.source)}</td><td>${x.mothers}</td><td>${health}</td><td class="muted">${esc(x.health_reason||'')}</td></tr>`;
-  }).join('') || '<tr><td colspan="5" class="muted">暂无绑定主邮箱</td></tr>';
+    return `<tr><td><input type="checkbox" data-e="${esc(x.email)}" ${bindState.checked.has(x.email) ? 'checked' : ''} onchange="toggleBindOne(this.dataset.e, this.checked)"></td><td class="mono">${esc(x.email)}</td><td>${esc(label[x.source]||x.source)}</td><td>${x.mothers}</td><td>${health}</td><td class="muted">${esc(x.health_reason||'')}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="muted">暂无绑定主邮箱</td></tr>';
+  $('#bindAll').checked = items.length && items.every(x => bindState.checked.has(x.email));
+}
+function bindPage(delta){ bindState.page = Math.max(1, bindState.page + delta); loadBindMailboxes(); }
+function bindGoTo(n){ bindState.page = Math.max(1, n); loadBindMailboxes(); }
+function toggleBindAll(cb){ const target = cb.checked; document.querySelectorAll('#bindBody input[type=checkbox]').forEach(x => { x.checked = target; toggleBindOne(x.dataset.e, target); }); }
+function toggleBindOne(email, on){
+  if (on) bindState.checked.add(email); else bindState.checked.delete(email);
+  const boxes = [...document.querySelectorAll('#bindBody input[type=checkbox]')];
+  $('#bindAll').checked = boxes.length && boxes.every(x => bindState.checked.has(x.dataset.e));
+}
+async function bindDeleteSel(){
+  const emails = [...bindState.checked];
+  if (!emails.length){ toast('先勾选要删除的绑定邮箱'); return; }
+  if (!confirm(`确认软禁用 ${emails.length} 个绑定邮箱？将保留行与凭据，但不再用于收信/提号。`)) return;
+  const d = await post('/api/bind-mailboxes/delete', {emails});
+  if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  else toast('失败: ' + (d.detail||''));
+}
+async function bindClearAll(){
+  if (!confirm('危险：确认软禁用全部绑定邮箱？将保留行与凭据，但不再用于收信/提号。')) return;
+  const d = await post('/api/bind-mailboxes/clear', {});
+  if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  else toast('失败: ' + (d.detail||''));
 }
 async function loadOlk(){
   const d = await j(`/api/outlook/accounts?limit=${olkState.pageSize}&offset=${(olkState.page-1)*olkState.pageSize}`);
@@ -978,7 +1042,7 @@ async function loadOlk(){
 }
 function olkPage(delta){ olkState.page = Math.max(1, olkState.page + delta); loadOlk(); }
 function olkGoTo(n){ olkState.page = Math.max(1, n); loadOlk(); }
-function toggleOlkAll(cb){ document.querySelectorAll('#olkBody input[type=checkbox]').forEach(x => { x.checked = cb.checked; if (cb.checked) olkState.checked.add(x.dataset.e); else olkState.checked.delete(x.dataset.e); }); }
+function toggleOlkAll(cb){ const target = cb.checked; document.querySelectorAll('#olkBody input[type=checkbox]').forEach(x => { x.checked = target; if (target) olkState.checked.add(x.dataset.e); else olkState.checked.delete(x.dataset.e); }); }
 function toggleOlkOne(email, on){ if (on) olkState.checked.add(email); else olkState.checked.delete(email); }
 async function olkImport(){
   const txt = $('#olkImportText').value;
