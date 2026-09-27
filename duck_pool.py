@@ -721,26 +721,16 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
     # 先算好排除名单（顺带完成禁用写入），再开事务提号。
     bad = _bad_binds_from_gpt()
     # 2026-09-19 补充：_bad_binds_from_gpt 只按 24h 内失败统计，
-    # 已持久禁用(health_status='disabled')的绑定若无新失败记录会被漏掉再提出；
-    # 且坏 cid(无 Graph mail 权限)的 outlook base 提了必 OTP 超时。一并排除。
+    # 已持久禁用(health_status='disabled')的绑定若无新失败记录会被漏掉再提出，一并排除。
+    # 2026-09-27 主人指令：取消坏 cid(无 Graph mail 权限)排除——IMAP 通道已通
+    # （_ddg_sender_ok 放宽发件人），dbc8e03a 系列 Outlook 号实测可正常注册收信，
+    # 坏 cid 排除只会误杀可用母号绑定（曾导致提号接口返回空）。
     try:
         dconn = sqlite3.connect(DB_PATH, timeout=10)
         for (em,) in dconn.execute(
                 "SELECT email FROM bind_mailboxes WHERE health_status='disabled'").fetchall():
             if em:
                 bad.add(em.lower())
-        bad_bases = [r[0].lower() for r in dconn.execute(
-            "SELECT email FROM outlook_accounts WHERE client_id LIKE 'dbc8e03a%'").fetchall()]
-        if bad_bases:
-            base_set = set(bad_bases)
-            for (em,) in dconn.execute("SELECT email FROM accounts").fetchall():
-                eml = (em or "").lower()
-                if "@" not in eml:
-                    continue
-                local, dom = eml.split("@", 1)
-                base = f"{local.split('+')[0]}@{dom}"
-                if base in base_set:
-                    bad.add(eml)
         dconn.close()
     except Exception as _e:
         try:
@@ -1773,6 +1763,22 @@ def outlook_wait_confirm_mail(email: str, password: str, client_id: str,
         raise
 
 
+def _ddg_sender_ok(sender: str, expected: str) -> bool:
+    """DDG 确认信发件人判断：精确匹配 expected 或任何 @duck.com 域。
+
+    2026-09-27 实测：DDG 确认信 From 为 support@duck.com / support-reply@duck.com /
+    forwarded-by@duck.com 等多种——旧代码只匹配 expected_sender 导致确认信到了却被
+    过滤掉（Graph/IMAP 都白等超时）。只要邮件的发件人是 duck.com 官方域就接受，
+    再用 expect_user 精确防串号。
+    """
+    s = (sender or "").strip().lower()
+    if not s:
+        return False
+    if expected and s == expected.lower():
+        return True
+    return s.endswith("@duck.com") or s.endswith("duck.com.")
+
+
 def _outlook_wait_graph(email: str, client_id: str, refresh_token: str,
                         timeout: int = 300, *, issued_after: float | None = None,
                         expected_sender: str = "forwarded-by@duck.com", expect_user: str = "") -> str:
@@ -1819,7 +1825,7 @@ def _outlook_wait_graph(email: str, client_id: str, refresh_token: str,
                 if ts < baseline - 5:
                     continue
                 sender = (((msg.get("from") or {}).get("emailAddress") or {}).get("address") or "").lower()
-                if sender != expected_sender.lower():
+                if not _ddg_sender_ok(sender, expected_sender):
                     continue
                 body = (msg.get("body") or {}).get("content", "") or msg.get("bodyPreview", "") or ""
                 match = re.search(r"(?:[?&]otp=)([a-z0-9-]+).*?(?:[?&]user=)([a-z0-9_-]+)", html.unescape(body), re.I | re.S)
@@ -1884,7 +1890,8 @@ def _outlook_wait_imap(email: str, password: str, client_id: str,
                     except Exception: continue
                     try: ts = parsedate_to_datetime(msg.get("Date", "")).timestamp()
                     except Exception: continue
-                    if ts < baseline - 5 or parseaddr(msg.get("From", ""))[1].lower() != expected_sender.lower():
+                    if ts < baseline - 5 or not _ddg_sender_ok(
+                            parseaddr(msg.get("From", ""))[1], expected_sender):
                         continue
                     body = ""
                     for part in msg.walk():
