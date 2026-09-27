@@ -334,7 +334,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
 </section>
 <!-- ===== 页 3：主账号邮箱 ===== -->
 <section class="page" id="pg-mailbox" data-pg="mailbox">
-  <div class="pagehead"><h1>绑定主邮箱</h1><p>CF / Outlook / Temp-Mail / fmail · 绑定来源与持续收信凭据统一归档</p></div>
+  <div class="pagehead"><h1>绑定主邮箱</h1><p>CF / Outlook / Hotmail / iCloud · 绑定来源与持续收信凭据统一归档</p></div>
 
   <div class="sec">
     <div class="hd"><span class="idx">S-01</span><h2>号池统计</h2></div>
@@ -397,8 +397,8 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <span class="mut" style="margin-left:8px">按来源清空：</span>
         <button class="btn" onclick="bindClearSource('cf')">清空 CF</button>
         <button class="btn" onclick="bindClearSource('outlook')">清空 Outlook</button>
-        <button class="btn" onclick="bindClearSource('tempmail')">清空 Temp-Mail</button>
-        <button class="btn" onclick="bindClearSource('fmail')">清空 fmail</button>
+        <button class="btn" onclick="bindClearSource('hotmail')">清空 Hotmail</button>
+        <button class="btn" onclick="bindClearSource('icloud')">清空 iCloud</button>
       </div>
       <div class="tw"><table class="tb"><thead><tr><th><input type="checkbox" id="bindAll" class="chk" onclick="toggleBindAll(this)"></th><th>邮箱</th><th>来源</th><th>关联母号</th><th>收信状态</th><th>原因</th></tr></thead><tbody id="bindBody"></tbody></table></div>
       <div class="pager"><button onclick="bindPage(-1)">‹</button><span id="bindPages"></span><button onclick="bindPage(1)">›</button><span class="mut" id="bindPg"></span></div>
@@ -421,6 +421,39 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         </table>
       </div>
       <div class="pager"><button onclick="olkPage(-1)">‹</button><span id="olkPages"></span><button onclick="olkPage(1)">›</button><span class="mut" id="olkPg"></span></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-04</span><h2>Hotmail 号池</h2><span class="tip">4 段格式：email----password----client_id----refresh_token</span></div>
+    <div class="bd">
+      <textarea id="hotmailImportText" rows="4" placeholder="hotmail1@hotmail.com----P@ssw0rd----client_id----refresh_token"></textarea>
+      <div class="frow" style="margin-top:10px">
+        <button class="btn pri" onclick="hotmailImport()">导入号码</button>
+        <button class="btn" onclick="hotmailCheckSel()">测活勾选</button>
+        <button class="btn" onclick="hotmailCheckPage()">测活本页</button>
+        <button class="btn" onclick="hotmailResetFailed()">重置失败</button>
+      </div>
+      <div class="note on" id="hotmailInfo" style="margin-top:10px">Hotmail 号池加载中…</div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th><input type="checkbox" id="hotmailAll" class="chk" onclick="toggleHotmailAll(this)"></th><th>邮箱</th><th>业务状态</th><th>OAuth 测活</th><th>导入时间</th><th>最近使用</th><th>失败原因</th></tr></thead><tbody id="hotmailBody"></tbody></table></div>
+      <div class="pager"><button onclick="hotmailPage(-1)">‹</button><span id="hotmailPages"></span><button onclick="hotmailPage(1)">›</button><span class="mut" id="hotmailPg"></span></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-05</span><h2>iCloud 隐藏邮箱</h2><span class="tip">relay 链接为敏感凭据，导入后不回显</span></div>
+    <div class="bd">
+      <textarea id="icloudImportText" rows="4" placeholder="alias@icloud.com----https://relay.example/messages/TOKEN/alias%40icloud.com"></textarea>
+      <div class="note warn" style="margin-top:8px">relay 链接敏感不回显；台账仅显示邮箱、状态和检测结果。</div>
+      <div class="frow" style="margin-top:10px">
+        <button class="btn pri" onclick="icloudImport()">导入 iCloud 隐藏邮箱</button>
+        <button class="btn" onclick="icloudCheckSel()">预检勾选</button>
+        <button class="btn" onclick="icloudCheckPage()">预检本页</button>
+        <button class="btn" onclick="icloudResetFailed()">重置失败</button>
+      </div>
+      <div class="note on" id="icloudInfo" style="margin-top:10px">iCloud 隐藏邮箱加载中…</div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th><input type="checkbox" id="icloudAll" class="chk" onclick="toggleIcloudAll(this)"></th><th>邮箱</th><th>业务状态</th><th>中转预检</th><th>导入时间</th><th>最近使用</th><th>失败原因</th></tr></thead><tbody id="icloudBody"></tbody></table></div>
+      <div class="pager"><button onclick="icloudPage(-1)">‹</button><span id="icloudPages"></span><button onclick="icloudPage(1)">›</button><span class="mut" id="icloudPg"></span></div>
     </div>
   </div>
 </section>
@@ -476,12 +509,12 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="frow" style="gap:16px">
           <label class="sw"><input type="checkbox" id="cfgEnableCf" onchange="saveCfg()" checked><i></i>CF Worker</label>
           <label class="sw"><input type="checkbox" id="cfgEnableOutlook" onchange="saveCfg()" checked><i></i>Outlook 号池</label>
-          <label class="sw"><input type="checkbox" id="cfgEnableTempmail" onchange="saveCfg()"><i></i>Temp-Mail</label>
-          <label class="sw"><input type="checkbox" id="cfgEnableFmail" onchange="saveCfg()"><i></i>fmail 临时邮箱</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableHotmail" onchange="saveCfg()" checked><i></i>Hotmail 号池</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableIcloud" onchange="saveCfg()" checked><i></i>iCloud 隐藏邮箱</label>
         </div>
         <div class="frow" style="margin-top:12px">
           <div class="field"><label>默认邮箱源</label>
-            <select id="cfgMailSource" class="input-m"><option>CF Worker</option><option>Outlook 号池</option><option disabled>Temp-Mail（未启用）</option><option disabled>fmail 临时邮箱（未启用）</option></select></div>
+            <select id="cfgMailSource" class="input-m"><option value="cf">CF Worker</option><option value="outlook">Outlook 号池</option><option value="hotmail">Hotmail 号池</option><option value="icloud">iCloud 隐藏邮箱</option></select></div>
           <div style="display:flex;align-items:flex-end"><button class="btn pri" onclick="saveCfg()">保存配置</button></div>
         </div>
       </div>
@@ -495,10 +528,6 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
           <div class="field" style="flex:1;min-width:220px"><label>Admin Token <b>cfgToken</b></label><input type="password" id="cfgToken" class="input-m" style="width:100%" value="" placeholder="由配置回填"></div>
           <div class="field"><label>收信域名 <b>cfgDomain</b></label><input type="text" id="cfgDomain" class="input-m"></div>
           <div class="field"><label>CF 代理 <b>cfgCfProxy</b></label><input type="text" id="cfgCfProxy" class="input-s"></div>
-        </div>
-        <div class="frow" style="margin-top:12px">
-          <div class="field" style="flex:1;min-width:220px"><label>Temp-Mail 反代 <b>cfgTmBase</b></label><input type="text" id="cfgTmBase" class="input-m" style="width:100%"></div>
-          <div class="field"><label>收信代理 <b>cfgTmSocks</b></label><input type="text" id="cfgTmSocks" class="input-m"></div>
         </div>
         <div class="frow" style="margin-top:14px"><button class="btn pri" onclick="saveCfg()">保存配置</button></div>
       </div>
@@ -604,7 +633,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.tab').forEach(x => x.classList.remove('on'));
   document.querySelectorAll('.page').forEach(x => x.classList.remove('on'));
   t.classList.add('on'); const tgt = document.getElementById('p-' + t.dataset.p) || document.getElementById('pg-' + t.dataset.p); if (tgt) tgt.classList.add('on'); closeSidebar();
-  if (t.dataset.p === 'mailbox') { loadOlk(); loadBindMailboxes(); }
+  if (t.dataset.p === 'mailbox') { loadOlk(); loadHotmail(); loadIcloud(); loadBindMailboxes(); }
   if (t.dataset.p === 'accounts') { loadAccts(); fillRegSource(); }
   if (t.dataset.p === 'tasks') loadTasks();
   if (t.dataset.p === 'config') loadCfg();
@@ -618,13 +647,12 @@ async function loadCfg(){
   CFG = d.config;
   $('#cfgApi').value = CFG.cf_api_url; $('#cfgToken').value = CFG.cf_admin_token;
   $('#cfgDomain').value = CFG.cf_domain; $('#cfgCfProxy').value = CFG.cf_proxy;
-  $('#cfgTmBase').value = CFG.tempmail_proxy_base || ''; $('#cfgTmSocks').value = CFG.tempmail_socks5 || '';
   $('#cfgMailSource').value = CFG.mail_source || 'cf';
-  const enabled = CFG.mail_sources_enabled || {cf:true, outlook:true, tempmail:true, fmail:true};
+  const enabled = CFG.mail_sources_enabled || {cf:true, outlook:true, hotmail:true, icloud:true};
   $('#cfgEnableCf').checked = enabled.cf !== false;
   $('#cfgEnableOutlook').checked = enabled.outlook !== false;
-  $('#cfgEnableTempmail').checked = enabled.tempmail !== false;
-  $('#cfgEnableFmail').checked = enabled.fmail !== false;
+  $('#cfgEnableHotmail').checked = enabled.hotmail !== false;
+  $('#cfgEnableIcloud').checked = enabled.icloud !== false;
   const v = (CFG.vision || {});
   $('#cfgVisionBase').value = v.base || '';
   $('#cfgVisionModel').value = v.model || '';
@@ -637,8 +665,8 @@ async function loadCfg(){
 }
 // 配置页默认源下拉：禁用未启用方案对应的 option，避免「默认源名不副实」
 function syncCfgMailSourceOptions(){
-  const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, tempmail:true, fmail:true};
-  const map = {cf:`CF Worker 临时邮箱 (${((CFG && CFG.cf_domain) || '未配置域名').replace(/[<>&"']/g, c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]))})`, outlook:'Outlook 号池', tempmail:'Temp-Mail 临时邮箱', fmail:'fmail 临时邮箱'};
+  const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, hotmail:true, icloud:true};
+  const map = {cf:`CF Worker 临时邮箱 (${((CFG && CFG.cf_domain) || '未配置域名').replace(/[<>&"']/g, c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]))})`, outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'};
   const sel = $('#cfgMailSource');
   sel.innerHTML = Object.keys(map).map(k => `<option value="${k}" ${enabled[k] === false ? 'disabled' : ''}>${map[k]}</option>`).join('');
   if (CFG && CFG.mail_source && enabled[CFG.mail_source] !== false) sel.value = CFG.mail_source;
@@ -646,10 +674,10 @@ function syncCfgMailSourceOptions(){
 function fillRegSource(){
   const select = $('#regSource'), hint = $('#regSourceHint');
   if (!CFG) { hint.textContent = '配置加载中…'; return; }
-  const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, tempmail:true, fmail:true};
+  const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, hotmail:true, icloud:true};
   // 显示全部源，未启用的 disabled + （未启用）后缀（与配置页一致，
   // 避免"只有一个选择"困惑，2026-09-16 改）
-  const sources = [['cf','CF Worker'], ['outlook','Outlook 号池'], ['tempmail','Temp-Mail'], ['fmail','fmail 临时邮箱']];
+  const sources = [['cf','CF Worker'], ['outlook','Outlook 号池'], ['hotmail','Hotmail 号池'], ['icloud','iCloud 隐藏邮箱']];
   select.innerHTML = sources.map(([value, text]) =>
     `<option value="${value}" ${enabled[value] === false ? 'disabled' : ''}>${text}${enabled[value] === false ? '（未启用）' : ''}</option>`).join('');
   const usable = sources.filter(([value]) => enabled[value] !== false);
@@ -667,11 +695,9 @@ async function saveCfg(){
   const d = await post('/api/config', { config:{
     mail_source: $('#cfgMailSource').value,
     mail_sources_enabled: {cf:$('#cfgEnableCf').checked, outlook:$('#cfgEnableOutlook').checked,
-      tempmail:$('#cfgEnableTempmail').checked, fmail:$('#cfgEnableFmail').checked},
+      hotmail:$('#cfgEnableHotmail').checked, icloud:$('#cfgEnableIcloud').checked},
     cf_api_url:$('#cfgApi').value.trim(), cf_admin_token:$('#cfgToken').value.trim(),
     cf_domain:$('#cfgDomain').value.trim(), cf_proxy:$('#cfgCfProxy').value.trim(),
-    tempmail_proxy_base:$('#cfgTmBase').value.trim() || 'http://127.0.0.1:1094',
-    tempmail_socks5:$('#cfgTmSocks').value.trim() || 'socks5h://127.0.0.1:1084',
     vision:{base:$('#cfgVisionBase').value.trim(), model:$('#cfgVisionModel').value.trim(),
       api_key:$('#cfgVisionKey').value.trim()} }});
   if (d.ok) { CFG = d.config; syncCfgMailSourceOptions(); fillRegSource(); toast('已保存'); } else toast('保存失败');
@@ -978,8 +1004,8 @@ async function loadBindMailboxes(){
   const pages = Math.max(1, Math.ceil(bindState.total / bindState.pageSize));
   if (bindState.page > pages) { bindState.page = pages; return loadBindMailboxes(); }
   const items = d.items || [];
-  const label = {cf:'CF 自建域', outlook:'Outlook', tempmail:'Temp-Mail', fmail:'fmail'};
-  $('#bindInfo').textContent = `共 ${bindState.total} 个绑定主邮箱 · 当前第 ${bindState.page}/${pages} 页 · Temp-Mail 保存收信 Token · fmail 按地址持续收信`;
+  const label = {cf:'CF 自建域', outlook:'Outlook', hotmail:'Hotmail', icloud:'iCloud'};
+  $('#bindInfo').textContent = `共 ${bindState.total} 个绑定主邮箱 · 当前第 ${bindState.page}/${pages} 页 · Hotmail 使用 OAuth 持续收信 · iCloud 使用中转持续收信`;
   $('#bindPg').textContent = `${bindState.page}/${pages}`;
   $('#bindPages').innerHTML = pageBtns(bindState.page, pages, 'bindGoTo');
   $('#bindBody').innerHTML = items.map(x => {
@@ -1011,7 +1037,7 @@ async function bindClearAll(){
   else toast('失败: ' + (d.detail||''));
 }
 async function bindClearSource(src){
-  const label = {cf:'CF 绑定箱', outlook:'Outlook 号池', tempmail:'Temp-Mail', fmail:'fmail'}[src] || src;
+  const label = {cf:'CF 绑定箱', outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'}[src] || src;
   if (!confirm(`危险：确认软禁用全部 ${label}？将保留行与凭据，但不再用于收信/提号。`)) return;
   const d = await post('/api/bind-mailboxes/clear', { source: src });
   if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个 ${label}`); bindState.checked.clear(); loadBindMailboxes(); }
@@ -1113,6 +1139,105 @@ async function olkDeleteSel(){
     olkState.checked.delete(e);
   }
   toast(`已删除 ${okc}/${sel.length}`); loadOlk();
+}
+
+// ── Hotmail / iCloud 号池 ──
+let hotmailState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+let icloudState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+function poolStatusTag(status){
+  return status === 'available' ? '<span class="tag free">可用</span>'
+    : status === 'in_use' ? '<span class="tag run">使用中</span>'
+    : status === 'failed' ? '<span class="tag err">失败</span>'
+    : status === 'done' ? '<span class="tag used">已用</span>'
+    : `<span class="muted">${esc(status)}</span>`;
+}
+function poolHealthTag(account, label){
+  return account.health_status === 'ok' ? `<span class="tag ok">${label}正常</span>`
+    : account.health_status === 'failed' ? `<span class="tag err" title="${esc(account.health_reason||'')}">${label}失效</span>`
+    : '<span class="muted">未测</span>';
+}
+function renderPoolRows(items, state, bodyId, allId, healthLabel){
+  $(bodyId).innerHTML = items.map(a => `<tr>
+    <td><input type="checkbox" data-e="${esc(a.email)}" ${state.checked.has(a.email) ? 'checked' : ''}></td>
+    <td class="mono">${esc(a.email)}</td><td>${poolStatusTag(a.status)}</td><td>${poolHealthTag(a, healthLabel)}</td>
+    <td>${a.imported_at ? new Date(a.imported_at*1000).toLocaleString() : ''}</td>
+    <td>${a.last_used_at ? new Date(a.last_used_at*1000).toLocaleString() : ''}</td>
+    <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis" title="${esc(a.health_reason||a.fail_reason||'')}">${esc(a.health_reason||a.fail_reason||'')}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">暂无号码</td></tr>';
+  $(bodyId).querySelectorAll('input[data-e]').forEach(input => input.onchange = () => {
+    if (input.checked) state.checked.add(input.dataset.e); else state.checked.delete(input.dataset.e);
+    const boxes = [...$(bodyId).querySelectorAll('input[data-e]')];
+    $(allId).checked = boxes.length && boxes.every(x => state.checked.has(x.dataset.e));
+  });
+  $(allId).checked = items.length && items.every(a => state.checked.has(a.email));
+}
+function poolInfo(total, stats){ return `总数 ${total||0} · 可用 ${stats.available||0} · 使用中 ${stats.in_use||0} · 失败 ${stats.failed||0} · 已用 ${stats.done||0}`; }
+async function loadHotmail(){
+  const d = await j(`/api/hotmail/accounts?limit=${hotmailState.pageSize}&offset=${(hotmailState.page-1)*hotmailState.pageSize}`);
+  if (!d || !d.ok) { $('#hotmailInfo').textContent = 'Hotmail 列表加载失败: ' + ((d && (d.detail||d.text)) || '接口异常'); return; }
+  hotmailState.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(hotmailState.total / hotmailState.pageSize));
+  if (hotmailState.page > pages) { hotmailState.page = pages; return loadHotmail(); }
+  $('#hotmailInfo').textContent = poolInfo(d.total, d.stats || {}); $('#hotmailPg').textContent = `${hotmailState.page}/${pages}`;
+  $('#hotmailPages').innerHTML = pageBtns(hotmailState.page, pages, 'hotmailGoTo');
+  renderPoolRows(d.items || [], hotmailState, '#hotmailBody', '#hotmailAll', 'OAuth ');
+}
+function hotmailPage(delta){ hotmailState.page = Math.max(1, hotmailState.page + delta); loadHotmail(); }
+function hotmailGoTo(n){ hotmailState.page = Math.max(1, n); loadHotmail(); }
+function toggleHotmailAll(cb){ [...document.querySelectorAll('#hotmailBody input[data-e]')].forEach(x => { x.checked = cb.checked; if (cb.checked) hotmailState.checked.add(x.dataset.e); else hotmailState.checked.delete(x.dataset.e); }); }
+async function hotmailImport(){
+  const text = $('#hotmailImportText').value;
+  if (!text.trim()) { toast('粘贴 Hotmail 号码再导入'); return; }
+  const d = await post('/api/hotmail/import', {text});
+  if (d.ok) { toast(`导入完成：新增 ${d.inserted||0}，更新 ${d.updated||0}，跳过 ${d.skipped||0}`); $('#hotmailImportText').value = ''; loadHotmail(); }
+  else toast('失败: ' + (d.detail||d.text||''));
+}
+async function hotmailCheck(emails){
+  if (!emails.length) { toast('先勾选 Hotmail 号'); return; }
+  if (emails.length > 100) { toast('单次最多测 100 个'); return; }
+  const d = await post('/api/hotmail/check', {emails});
+  if (!d.ok) { toast('测活失败: ' + (d.detail||d.text||'')); return; }
+  const rs = Object.values(d.results||{}); toast(`OAuth 测活：${rs.filter(x=>x.status==='ok').length} 正常 / ${rs.filter(x=>x.status==='failed').length} 失效`); loadHotmail();
+}
+function hotmailCheckSel(){ hotmailCheck([...hotmailState.checked]); }
+function hotmailCheckPage(){ hotmailCheck([...document.querySelectorAll('#hotmailBody input[data-e]')].map(x => x.dataset.e)); }
+async function hotmailResetFailed(){
+  if (!confirm('重置所有失败状态的 Hotmail 号为可用？')) return;
+  const d = await post('/api/hotmail/reset_failed', {});
+  if (d.ok) { toast('已重置 ' + (d.reset||0) + ' 个'); loadHotmail(); } else toast('失败: ' + (d.detail||d.text||''));
+}
+async function loadIcloud(){
+  const d = await j(`/api/icloud/accounts?limit=${icloudState.pageSize}&offset=${(icloudState.page-1)*icloudState.pageSize}`);
+  if (!d || !d.ok) { $('#icloudInfo').textContent = 'iCloud 列表加载失败: ' + ((d && (d.detail||d.text)) || '接口异常'); return; }
+  icloudState.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(icloudState.total / icloudState.pageSize));
+  if (icloudState.page > pages) { icloudState.page = pages; return loadIcloud(); }
+  $('#icloudInfo').textContent = poolInfo(d.total, d.stats || {}); $('#icloudPg').textContent = `${icloudState.page}/${pages}`;
+  $('#icloudPages').innerHTML = pageBtns(icloudState.page, pages, 'icloudGoTo');
+  renderPoolRows(d.items || [], icloudState, '#icloudBody', '#icloudAll', '中转');
+}
+function icloudPage(delta){ icloudState.page = Math.max(1, icloudState.page + delta); loadIcloud(); }
+function icloudGoTo(n){ icloudState.page = Math.max(1, n); loadIcloud(); }
+function toggleIcloudAll(cb){ [...document.querySelectorAll('#icloudBody input[data-e]')].forEach(x => { x.checked = cb.checked; if (cb.checked) icloudState.checked.add(x.dataset.e); else icloudState.checked.delete(x.dataset.e); }); }
+async function icloudImport(){
+  const text = $('#icloudImportText').value;
+  if (!text.trim()) { toast('粘贴 iCloud 隐藏邮箱再导入'); return; }
+  const d = await post('/api/icloud/import', {text});
+  if (d.ok) { toast(`导入完成：新增 ${d.inserted||0}，更新 ${d.updated||0}，跳过 ${d.skipped||0}`); $('#icloudImportText').value = ''; loadIcloud(); }
+  else toast('失败: ' + (d.detail||d.text||''));
+}
+async function icloudCheck(emails){
+  if (!emails.length) { toast('先勾选 iCloud 隐藏邮箱'); return; }
+  if (emails.length > 100) { toast('单次最多预检 100 个'); return; }
+  const d = await post('/api/icloud/check', {emails});
+  if (!d.ok) { toast('预检失败: ' + (d.detail||d.text||'')); return; }
+  const rs = Object.values(d.results||{}); toast(`中转预检：${rs.filter(x=>x.status==='ok').length} 正常 / ${rs.filter(x=>x.status==='failed').length} 失效`); loadIcloud();
+}
+function icloudCheckSel(){ icloudCheck([...icloudState.checked]); }
+function icloudCheckPage(){ icloudCheck([...document.querySelectorAll('#icloudBody input[data-e]')].map(x => x.dataset.e)); }
+async function icloudResetFailed(){
+  if (!confirm('重置所有失败状态的 iCloud 隐藏邮箱为可用？')) return;
+  const d = await post('/api/icloud/reset_failed', {});
+  if (d.ok) { toast('已重置 ' + (d.reset||0) + ' 个'); loadIcloud(); } else toast('失败: ' + (d.detail||d.text||''));
 }
 
 // ── 生成正式别名（F-08，顶层作用域供内联 onclick 调用）──

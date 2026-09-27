@@ -3,7 +3,7 @@
 """
 duck_pool.py — DuckDuckGo Email Protection 邮箱池自动化
 =========================================================
-自动注册 DDG Email Protection 账号（CF Worker / fmail 集群做绑定邮箱）+ 生成 @duck.com 私密地址池。
+自动注册 DDG Email Protection 账号（CF Worker / Outlook / Hotmail / iCloud 隐藏邮箱做绑定邮箱）+ 生成 @duck.com 私密地址池。
 
 流程（每账号）:
   1. dry_run 预检 user/email
@@ -101,16 +101,11 @@ def _ua_for(imp: str) -> str:
     except Exception:
         pass
     return UA
-FM_BASE = "https://fmail.men"
-FM_DOMAINS = [
-    "emailxo.pro", "mail-temp.pro", "emailab.xyz", "mail-temp.shop",
-    "canicasbrawl.com", "deislerlive.com", "exolinker.com", "gootsijs.com",
-]
 MMGE_BASE = "http://121.43.185.215:3000/v1"
 MMGE_MODEL = "agnes-3.0-flash"
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 
-# Cloudflare 域名邮箱（自建 worker，比 fmail 公共站稳定）
+# Cloudflare 域名邮箱（自建 worker，稳定可控）
 CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
 CF_ADMIN_TOKEN = "cfadmin"
 # 2026-09-27：默认域名对齐实际验证过的绑定池（glbgd.com/tztnmoz.com），
@@ -119,9 +114,23 @@ CF_DOMAIN = "tztnmoz.com"
 CF_PROXY = "socks5h://127.0.0.1:1081"  # 1080 独角鲸挂(09-24)，统一走健康 hy2 1081
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
-# Temp-Mail 反代（创建走 VM 反代住宅 IP，收信走 hy2 1084 池）
-TEMPMAIL_PROXY_BASE = "http://127.0.0.1:1094"
-TEMPMAIL_SOCKS5 = "socks5h://127.0.0.1:1084"
+# Hotmail 号池（2026-09-27 新增，替代 fmail/Temp-Mail）：hotmail 专属域。
+# 注意：outlook.com/live.com/msn.com 归 outlook 池（不在此集合），
+# 否则 outlook 源排除 hotmail 域后会被掏空（实测用户 10 个号全是 outlook.com 域）。
+HOTMAIL_DOMAINS = {
+    "hotmail.com", "hotmail.co.uk", "hotmail.fr", "hotmail.de",
+    "hotmail.es", "hotmail.it", "hotmail.com.br", "hotmail.com.ar",
+}
+# 微软消费者域全集（outlook 池 = 全集 - HOTMAIL_DOMAINS）。注册时 outlook 源排除 hotmail 域，池隔离。
+OUTLOOK_ALL_DOMAINS = HOTMAIL_DOMAINS | {
+    "outlook.com", "outlook.co.uk", "outlook.fr", "outlook.de",
+    "outlook.es", "outlook.it", "outlook.com.br",
+    "live.com", "live.fr", "live.de", "msn.com",
+}
+
+# iCloud 隐藏邮箱号池（2026-09-27 新增，替代 fmail/Temp-Mail）：
+# 一号一链接中转取件。alias@icloud.com----https://relay.example/messages/TOKEN/alias%40icloud.com
+ICLOUD_DOMAINS = {"icloud.com", "me.com", "mac.com", "privaterelay.appleid.com"}
 
 # Outlook 号池（绑定邮箱方案：邮箱----密码----client_id----refresh_token）
 OUTLOOK_IMAP_SERVERS = ["outlook.live.com", "outlook.office365.com"]
@@ -401,6 +410,18 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         refresh_token TEXT, status TEXT DEFAULT 'available',
         imported_at REAL, last_used_at REAL, fail_reason TEXT,
         health_status TEXT DEFAULT '', health_checked_at REAL, health_reason TEXT)""")
+    # iCloud 隐藏邮箱号池（2026-09-27 新增，替代 fmail/Temp-Mail）：一号一链接中转取件。
+    # relay_url 是敏感凭据（中转 token），UI/API 永不回显。
+    conn.execute("""CREATE TABLE IF NOT EXISTS icloud_accounts(
+        email TEXT PRIMARY KEY, relay_url TEXT NOT NULL,
+        status TEXT DEFAULT 'available',
+        imported_at REAL, last_used_at REAL, fail_reason TEXT,
+        health_status TEXT DEFAULT '', health_checked_at REAL, health_reason TEXT)""")
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_icloud_pick "
+                     "ON icloud_accounts(status, last_used_at)")
+    except Exception:
+        pass
     conn.execute("""CREATE TABLE IF NOT EXISTS bind_mailboxes(
         email TEXT PRIMARY KEY, source TEXT NOT NULL, credential TEXT DEFAULT '',
         created_at TEXT, health_status TEXT DEFAULT '', health_checked_at REAL,
@@ -446,17 +467,34 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE outlook_accounts ADD COLUMN {col} {ddl}")
     except Exception:
         pass
-    # 迁移旧绑定：从历史 accounts/attempts 回填来源；老 Temp-Mail 没保存 token，标为不可恢复而不误当可用。
+    # 迁移旧绑定：从历史 accounts/attempts 回填来源。
+    # 2026-09-27：fmail/Temp-Mail 源已下线——历史 fmail/tempmail 绑定标 retired 不可用，
+    # 未知来源不再默认为 fmail（避免错误网络访问）。
     try:
         rows = conn.execute("SELECT a.email, COALESCE((SELECT t.mail_source FROM attempts t WHERE t.username=a.username ORDER BY t.updated_at DESC LIMIT 1), '') FROM accounts a").fetchall()
         for email, source in rows:
             email = (email or "").lower()
-            is_outlook = conn.execute("SELECT 1 FROM outlook_accounts WHERE email=?", (email,)).fetchone()
-            source = "outlook" if is_outlook else (source or ("cf" if email.endswith("@rs-hub.com") else "fmail"))
+            is_outlook = conn.execute("SELECT 1 FROM outlook_accounts WHERE email=? OR lower(email)=lower(?)", (email, email)).fetchone()
+            is_icloud = conn.execute("SELECT 1 FROM icloud_accounts WHERE email=?", (email,)).fetchone()
+            if is_outlook:
+                source = "outlook"
+                hs, reason = "", ""
+            elif is_icloud:
+                source = "icloud"
+                hs, reason = "", ""
+            elif source in ("fmail", "tempmail"):
+                source = source
+                hs, reason = "retired", "已下线：fmail/Temp-Mail 源不再支持"
+            elif source:
+                source = source
+                hs, reason = "", ""
+            else:
+                source = "legacy_unknown"
+                hs, reason = "retired", "历史未知来源（fmail 已下线，不推断）"
             conn.execute("INSERT OR IGNORE INTO bind_mailboxes(email,source,credential,created_at,health_status,health_reason) VALUES(?,?,?,?,?,?)",
-                         (email, source, "", "", "unknown" if source == "tempmail" else "", "历史 Temp-Mail 未保存 token" if source == "tempmail" else ""))
-        # 旧表曾按 attempts 回填，Outlook +tag 可能被旧 attempt 覆盖为 fmail；以主号库基底邮箱为准纠正。
-        conn.execute("""UPDATE bind_mailboxes AS b SET source='outlook'
+                         (email, source, "", "", hs, reason))
+        # 旧表曾按 attempts 回填，Outlook +tag 可能被旧 attempt 覆盖；以主号库基底邮箱为准纠正。
+        conn.execute("""UPDATE bind_mailboxes AS b SET source='outlook', health_status='', health_reason=NULL
                       WHERE EXISTS (
                         SELECT 1 FROM outlook_accounts o
                         WHERE lower(o.email) = lower(b.email)
@@ -464,6 +502,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                              substr(b.email, 1, instr(b.email, '+') - 1) || substr(b.email, instr(b.email, '@'))
                            )
                       )""")
+        conn.execute("""UPDATE bind_mailboxes AS b SET source='icloud', health_status='', health_reason=NULL
+                      WHERE EXISTS (SELECT 1 FROM icloud_accounts o WHERE lower(o.email)=lower(b.email))""")
     except Exception:
         pass
     # 轻量迁移：老库补 status 列（accounts.status 供测活标记用）
@@ -520,9 +560,11 @@ def attempt_find_recoverable() -> Optional[tuple]:
     conn = _db()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # 2026-09-27：只认领当前四源半成品；fmail/tempmail 已下线，历史半成品不抢名额
         row = conn.execute(
             "SELECT username,email,mail_source,retry_count FROM attempts "
             "WHERE stage IN ('signup_created','verified','wait_mail') "
+            "AND mail_source IN ('cf','outlook','hotmail','icloud') "
             "AND updated_at > ? AND (retry_count IS NULL OR retry_count < ?) "
             "ORDER BY updated_at DESC LIMIT 1",
             (cutoff, ATTEMPT_MAX_RETRY)).fetchone()
@@ -545,7 +587,7 @@ def attempt_find_recoverable() -> Optional[tuple]:
 
 
 def bind_mailbox_upsert(email: str, source: str, credential: str = "") -> None:
-    """持久化绑定主邮箱的来源与收信凭据。fmail/CF 无私密凭据时 credential 为空。"""
+    """持久化绑定主邮箱的来源与收信凭据。CF/Hotmail 无私密凭据时 credential 为空；iCloud 存 relay_url。"""
     conn = _db()
     conn.execute(
         "INSERT INTO bind_mailboxes(email,source,credential,created_at) VALUES(?,?,?,?) "
@@ -974,12 +1016,6 @@ def gen_username() -> str:
     return "".join(random.choices(string.ascii_lowercase, k=11))
 
 
-def gen_fmail_email() -> tuple[str, str, str]:
-    host = random.choice(FM_DOMAINS)
-    user = "u" + "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
-    return f"{user}@{host}", user, host
-
-
 def api_dry_run(http: _HTTP, user: str, email: str) -> tuple[int, dict]:
     body = urllib.parse.urlencode({
         "user": user, "email": email,
@@ -1393,28 +1429,7 @@ def cf_wait_confirm_mail(email: str, proxy: str | None = None,
     raise TimeoutError(f"CF 确认邮件超时 {timeout}s: {email}")
 
 
-# ---------- fmail 收信 ----------
-
-def fmail_check(http: _HTTP, user: str, host: str, want_subject: str,
-                timeout: int = 180) -> Optional[dict]:
-    deadline = time.time() + timeout
-    poll_interval = 4.0
-    max_interval = 12.0
-    while time.time() < deadline:
-        code, d = http.req(f"{FM_BASE}/api/inbox/{user}?domain={host}", "GET")
-        if code == 200:
-            for m in (d.get("emails") or []):
-                if want_subject in (m.get("subject") or ""):
-                    tok = m.get("token")
-                    c2, m2 = http.req(f"{FM_BASE}/api/email/{tok}", "GET")
-                    if c2 == 200:
-                        return m2
-        time.sleep(poll_interval)
-        poll_interval = min(max_interval, poll_interval * 1.2)
-    return None
-
-
-# DDG 确认信链接格式（2026-09-15 实测变体，兼容新旧）：
+# ---------- DDG 确认信链接格式（2026-09-15 实测变体，兼容新旧）： ----------
 #   旧: verify?otp=xxx&user=xxx
 #   新: https://duckduckgo.com/email/login?otp=xxx&amp;user=xxx  (HTML 实体 &amp;)
 # 2026-09-27：从「只能匹配 otp 是第一个 query 参数」改为「query 参数边界」，
@@ -1535,9 +1550,18 @@ def outlook_count(status: str = "") -> int:
     return conn.execute("SELECT count(*) FROM outlook_accounts").fetchone()[0]
 
 
-def outlook_pick_account() -> dict:
-    """轮换取一个可用 outlook 号。并发安全：BEGIN IMMEDIATE 认领。"""
+def outlook_pick_account(domains: set | None = None) -> dict:
+    """轮换取一个可用 outlook 号。并发安全：BEGIN IMMEDIATE 认领。
+
+    domains: 域名过滤集合（用于 hotmail 池隔离；None=全部微软域）。
+    """
     conn = _db()
+    dom_where = ""
+    dom_params: list = []
+    if domains:
+        ph = ",".join("?" * len(domains))
+        dom_where = f" AND substr(email, instr(email,'@')+1) IN ({ph})"
+        dom_params = sorted(domains)
     conn.execute("BEGIN IMMEDIATE")
     try:
         # 2026-09-27：回收超时 in_use（进程崩溃/被杀后的孤儿占用，30 分钟未还视为过期）
@@ -1551,8 +1575,8 @@ def outlook_pick_account() -> dict:
             pass
         row = conn.execute(
             "SELECT email,password,client_id,refresh_token FROM outlook_accounts "
-            "WHERE status='available' ORDER BY last_used_at IS NOT NULL, "
-            "last_used_at ASC LIMIT 1").fetchone()
+            f"WHERE status='available'{dom_where} ORDER BY last_used_at IS NOT NULL, "
+            "last_used_at ASC LIMIT 1", dom_params).fetchone()
         if not row:
             conn.rollback()
             raise RuntimeError("Outlook 号池为空，先导入 outlook 号")
@@ -1566,6 +1590,11 @@ def outlook_pick_account() -> dict:
         raise
     return {"email": email, "password": password or "",
             "client_id": client_id, "refresh_token": refresh}
+
+
+def hotmail_pick_account() -> dict:
+    """轮换取一个可用 hotmail 号（限定 HOTMAIL_DOMAINS，与 outlook 池隔离）。"""
+    return outlook_pick_account(domains=HOTMAIL_DOMAINS)
 
 
 def outlook_release(email: str, ok: bool = True, reason: str = "") -> None:
@@ -1913,58 +1942,357 @@ def _outlook_wait_imap(email: str, password: str, client_id: str,
     raise TimeoutError(f"Outlook 确认邮件超时 {timeout}s: {email}")
 
 
-def tempmail_create_mailbox() -> tuple[str, str]:
-    """走反代创建 Temp-Mail，返回 (email, email_token) 以便后续持续收信。"""
+# ---------- Hotmail 号池（复用微软 OAuth/IMAP 通道，替代 fmail/Temp-Mail） ----------
+
+def hotmail_import_accounts(lines: list[str]) -> dict:
+    """导入 hotmail 4 段号（email----password----client_id----refresh_token）。
+
+    与 outlook 共用 outlook_accounts 表（微软域统一通道），按域名区分台账。
+    """
+    import sqlite3 as _sq
+    conn = _db()
+    inserted = updated = skipped = 0
+    now = time.time()
+    for line in lines:
+        line = (line or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("----")
+        if len(parts) != 4:
+            continue
+        email, password, client_id, refresh = (p.strip() for p in parts)
+        email = email.lower()
+        if not email or "@" not in email or not client_id or len(refresh) < 20:
+            continue
+        dom = email.split("@")[-1].lower()
+        if dom not in HOTMAIL_DOMAINS:
+            continue
+        row = conn.execute(
+            "SELECT refresh_token FROM outlook_accounts WHERE email=?", (email,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO outlook_accounts(email,password,client_id,refresh_token,"
+                "status,imported_at) VALUES(?,?,?,?,'available',?)",
+                (email, password, client_id, refresh, now))
+            inserted += 1
+        elif row[0] != refresh:
+            conn.execute(
+                "UPDATE outlook_accounts SET password=?, client_id=?, refresh_token=?,"
+                "status='available', imported_at=?, fail_reason=NULL WHERE email=?",
+                (password, client_id, refresh, now, email))
+            updated += 1
+        else:
+            skipped += 1
+    conn.commit()
+    return {"inserted": inserted, "updated": updated, "skipped": skipped}
+
+
+def hotmail_count(status: str = "") -> int:
+    conn = _db()
+    if status:
+        return conn.execute(
+            "SELECT count(*) FROM outlook_accounts WHERE status=? AND "
+            "substr(email, instr(email,'@')+1) IN (" + ",".join("?" * len(HOTMAIL_DOMAINS)) + ")",
+            (status, *sorted(HOTMAIL_DOMAINS))).fetchone()[0]
+    return conn.execute(
+        "SELECT count(*) FROM outlook_accounts WHERE "
+        "substr(email, instr(email,'@')+1) IN (" + ",".join("?" * len(HOTMAIL_DOMAINS)) + ")",
+        tuple(sorted(HOTMAIL_DOMAINS))).fetchone()[0]
+
+
+def hotmail_list(limit: int = 50, offset: int = 0) -> list[dict]:
+    conn = _db()
+    rows = conn.execute(
+        "SELECT email,status,imported_at,last_used_at,fail_reason,"
+        "COALESCE(health_status,''),health_checked_at,COALESCE(health_reason,'') "
+        "FROM outlook_accounts WHERE "
+        "substr(email, instr(email,'@')+1) IN (" + ",".join("?" * len(HOTMAIL_DOMAINS)) + ") "
+        "ORDER BY imported_at DESC LIMIT ? OFFSET ?",
+        (*sorted(HOTMAIL_DOMAINS), limit, offset)).fetchall()
+    return [{"email": r[0], "status": r[1], "imported_at": r[2],
+             "last_used_at": r[3], "fail_reason": r[4], "health_status": r[5],
+             "health_checked_at": r[6], "health_reason": r[7]} for r in rows]
+
+
+def hotmail_check_tokens(emails: list[str]) -> dict:
+    """只验证 hotmail refresh_token 能否换 Graph access token。"""
+    return outlook_check_tokens(emails)
+
+
+def hotmail_reset_failed() -> int:
+    return outlook_reset_failed()
+
+
+def hotmail_delete(email: str) -> bool:
+    return outlook_delete(email)
+
+
+# ---------- iCloud 隐藏邮箱号池（一号一链接中转取件，替代 fmail/Temp-Mail） ----------
+
+def icloud_import_accounts(lines: list[str]) -> dict:
+    """导入 iCloud 隐藏邮箱 2 段号（alias@icloud.com----relay_url）。relay_url 是敏感凭据。"""
+    conn = _db()
+    inserted = updated = skipped = 0
+    now = time.time()
+    for line in lines:
+        line = (line or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("----")
+        if len(parts) != 2:
+            continue
+        email, relay_url = (p.strip() for p in parts)
+        email = email.lower()
+        if not email or "@" not in email or not relay_url.startswith(("http://", "https://")):
+            continue
+        dom = email.split("@")[-1].lower()
+        if dom not in ICLOUD_DOMAINS:
+            continue
+        row = conn.execute(
+            "SELECT relay_url FROM icloud_accounts WHERE email=?", (email,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO icloud_accounts(email,relay_url,status,imported_at) "
+                "VALUES(?,?,'available',?)", (email, relay_url, now))
+            inserted += 1
+        elif row[0] != relay_url:
+            conn.execute(
+                "UPDATE icloud_accounts SET relay_url=?, status='available', "
+                "imported_at=?, fail_reason=NULL WHERE email=?",
+                (relay_url, now, email))
+            updated += 1
+        else:
+            skipped += 1
+    conn.commit()
+    return {"inserted": inserted, "updated": updated, "skipped": skipped}
+
+
+def icloud_count(status: str = "") -> int:
+    conn = _db()
+    if status:
+        return conn.execute(
+            "SELECT count(*) FROM icloud_accounts WHERE status=?", (status,)).fetchone()[0]
+    return conn.execute("SELECT count(*) FROM icloud_accounts").fetchone()[0]
+
+
+def icloud_pick_account() -> dict:
+    """轮换取一个可用 iCloud 号。并发安全：BEGIN IMMEDIATE 认领。"""
+    conn = _db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # 回收超时 in_use（30 分钟未还视为过期）
+        try:
+            conn.execute(
+                "UPDATE icloud_accounts SET status='available' "
+                "WHERE status='in_use' AND last_used_at IS NOT NULL "
+                "AND last_used_at < ?", (time.time() - 1800,))
+        except Exception:
+            pass
+        row = conn.execute(
+            "SELECT email, relay_url FROM icloud_accounts "
+            "WHERE status='available' ORDER BY last_used_at IS NOT NULL, "
+            "last_used_at ASC LIMIT 1").fetchone()
+        if not row:
+            conn.rollback()
+            raise RuntimeError("iCloud 号池为空，先导入 iCloud 隐藏邮箱")
+        email, relay_url = row
+        conn.execute(
+            "UPDATE icloud_accounts SET status='in_use', last_used_at=? "
+            "WHERE email=?", (time.time(), email))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"email": email, "relay_url": relay_url}
+
+
+def icloud_release(email: str, ok: bool = True, reason: str = "") -> None:
+    """用完释放：成功→回 available；失败→标记 failed。ok=True 只处理 in_use。"""
+    conn = _db()
+    if ok:
+        conn.execute(
+            "UPDATE icloud_accounts SET status='available', fail_reason=NULL "
+            "WHERE email=? AND status='in_use'", (email,))
+    else:
+        conn.execute(
+            "UPDATE icloud_accounts SET status='failed', fail_reason=? "
+            "WHERE email=? AND status='in_use'", (reason[:200] or "unknown", email))
+    conn.commit()
+
+
+def icloud_check_relay(email: str) -> dict:
+    """预检 iCloud 中转链接可访问性（不判空邮箱为故障）。"""
     import requests
-    r = requests.get(f"{TEMPMAIL_PROXY_BASE}/create", timeout=60)
-    if r.status_code != 200:
-        raise RuntimeError(f"Temp-Mail 反代创建失败 {r.status_code}: {r.text[:200]}")
-    d = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-    email = d.get("email") or d.get("address") or (r.text.strip() if "@" in r.text else "")
-    token = d.get("token") or d.get("email_token") or ""
-    if not email or "@" not in email or not token:
-        raise RuntimeError(f"Temp-Mail 创建响应缺地址或收信 token: {r.text[:200]}")
-    return email, token
+    conn = _db()
+    row = conn.execute("SELECT relay_url FROM icloud_accounts WHERE email=?", (email,)).fetchone()
+    if not row:
+        return {"status": "missing", "reason": "账号不存在"}
+    try:
+        r = requests.get(row[0], timeout=20)
+        if r.status_code in (200, 204):
+            status, reason = "ok", ""
+        elif r.status_code in (401, 403, 404, 410):
+            status, reason = "failed", f"relay 失效 HTTP {r.status_code}"
+        else:
+            status, reason = "unknown", f"HTTP {r.status_code}"
+    except Exception as e:
+        status, reason = "unknown", str(e)[:200]
+    conn.execute(
+        "UPDATE icloud_accounts SET health_status=?, health_checked_at=?, health_reason=? "
+        "WHERE email=?", (status, time.time(), reason or None, email))
+    conn.commit()
+    return {"status": status, "reason": reason}
 
 
-def tempmail_create_email() -> str:
-    """兼容旧调用：仅返回地址。新绑定主邮箱流程必须用 tempmail_create_mailbox。"""
-    return tempmail_create_mailbox()[0]
+def icloud_check_tokens(emails: list[str]) -> dict:
+    """iCloud 预检：逐个 relay 可访问性。"""
+    result = {}
+    for email in emails:
+        result[email] = icloud_check_relay(email)
+    return result
 
 
-def tempmail_wait_confirm_mail(email: str, timeout: int = 300) -> str:
-    """轮询反代收信接口，提取 DDG 确认 OTP。"""
+def icloud_list(limit: int = 50, offset: int = 0) -> list[dict]:
+    conn = _db()
+    rows = conn.execute(
+        "SELECT email,status,imported_at,last_used_at,fail_reason,"
+        "COALESCE(health_status,''),health_checked_at,COALESCE(health_reason,'') "
+        "FROM icloud_accounts ORDER BY imported_at DESC LIMIT ? OFFSET ?",
+        (limit, offset)).fetchall()
+    return [{"email": r[0], "status": r[1], "imported_at": r[2],
+             "last_used_at": r[3], "fail_reason": r[4], "health_status": r[5],
+             "health_checked_at": r[6], "health_reason": r[7]} for r in rows]
+
+
+def icloud_delete(email: str) -> bool:
+    """软禁用单个 iCloud 号（红线：不删行/凭据，仅标记 disabled）。"""
+    conn = _db()
+    cur = conn.execute(
+        "UPDATE icloud_accounts SET status='disabled', fail_reason=COALESCE(fail_reason,'')||' [soft-delete]' "
+        "WHERE email=? AND status!='done'", (email,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def icloud_wait_confirm_mail(email: str, relay_url: str,
+                             timeout: int = 300, issued_after: float | None = None) -> str:
+    """轮询 iCloud relay 取件，提取 DDG 确认 OTP。
+
+    relay_url 是隐藏邮箱专属中转页（HTML 或 JSON pickup URL）。只接受 DDG 发件人，
+    用 extract_otp 提取链接 OTP。401/403/404/410 判 relay 失效；429/网络异常继续轮询。
+    """
     import requests
-    s = requests.Session()
-    s.proxies = {"http": TEMPMAIL_SOCKS5, "https": TEMPMAIL_SOCKS5}
+    import re as _re
+    from email.utils import parsedate_to_datetime, parseaddr
     deadline = time.time() + timeout
+    baseline = issued_after if issued_after is not None else time.time() - 90
     seen: set = set()
     poll_interval = 4.0
     max_interval = 15.0
+    s = requests.Session()
+    s.proxies = {"http": duck_cf_proxy(), "https": duck_cf_proxy()} if False else {}
     try:
         while time.time() < deadline:
             try:
-                r = s.get(f"{TEMPMAIL_PROXY_BASE}/inbox/{email}", timeout=20)
-                if r.status_code == 200:
-                    d = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-                    mails = d.get("messages") or d.get("results") or d.get("emails") or []
-                    for m in mails:
-                        mid = m.get("id") or m.get("_id") or ""
-                        if not mid or mid in seen:
-                            continue
-                        seen.add(mid)
-                        body = (m.get("body_text") or m.get("bodyHtml") or m.get("body_html")
-                                or m.get("raw") or m.get("body") or "")
+                r = s.get(relay_url, timeout=20, params={"limit": 20})
+                if r.status_code in (401, 403, 404, 410):
+                    raise RuntimeError(f"iCloud relay 失效 HTTP {r.status_code}")
+                if r.status_code == 429:
+                    time.sleep(poll_interval)
+                    poll_interval = min(max_interval, poll_interval * 1.3)
+                    continue
+                if r.status_code != 200:
+                    time.sleep(poll_interval)
+                    poll_interval = min(max_interval, poll_interval * 1.3)
+                    continue
+                # 解析：优先 JSON，否则 HTML
+                messages = _icloud_parse_messages(r)
+                for m in messages:
+                    mid = m.get("id") or m.get("uid") or f"{m.get('ts','')}-{m.get('subject','')}"
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    ts = m.get("ts") or 0
+                    if ts and ts < baseline - 5:
+                        continue
+                    sender = (m.get("from") or "").lower()
+                    if not (sender.endswith("@duck.com") or sender.endswith("duck.com.")):
+                        continue
+                    body = m.get("body") or ""
+                    try:
                         otp = extract_otp(body)
-                        if otp:
-                            return otp
+                    except Exception:
+                        # 单封邮件未含 OTP（普通 Duck 通知/无效块）→ 继续遍历本页其余邮件，
+                        # 不让一条非确认信中断本轮（2026-09-27 交叉验证修复）
+                        continue
+                    if otp:
+                        return otp
             except Exception as e:
-                logger.warning(f"    [tempmail] 轮询异常: {e}")
+                logger.warning(f"    [icloud] relay 轮询异常: {e}")
             time.sleep(poll_interval)
             poll_interval = min(max_interval, poll_interval * 1.3)
     finally:
         s.close()
-    raise TimeoutError(f"Temp-Mail 确认邮件超时 {timeout}s: {email}")
+    raise TimeoutError(f"iCloud 确认邮件超时 {timeout}s: {email}")
+
+
+def _icloud_parse_messages(resp) -> list[dict]:
+    """从 relay 响应解析邮件列表：JSON 通用扫描 + HTML 兜底。"""
+    import json as _json
+    import html as _html
+    import re as _re
+    out: list[dict] = []
+    try:
+        d = _json.loads(resp.text)
+    except Exception:
+        d = None
+    if isinstance(d, dict):
+        # 递归找 messages/items/results 数组
+        def _walk(o):
+            if isinstance(o, dict):
+                for v in o.values():
+                    _walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    if isinstance(v, dict) and any(k in v for k in ("from", "sender", "body", "subject", "text")):
+                        out.append({
+                            "id": str(v.get("id") or v.get("uid") or ""),
+                            "from": str(v.get("from") or v.get("sender") or ""),
+                            "subject": str(v.get("subject") or ""),
+                            "body": str(v.get("body") or v.get("text") or v.get("bodyHtml") or ""),
+                            "ts": _parse_any_ts(v.get("date") or v.get("timestamp") or v.get("receivedAt") or v.get("created_at")),
+                        })
+                    _walk(v)
+        _walk(d)
+    if out:
+        return out
+    # HTML 兜底：剥样式/脚本后按邮件卡片找
+    text = _html.unescape(re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", resp.text))
+    text = re.sub(r"<[^>]+>", "\n", text)
+    # 粗提取：找含 @duck.com 的块作为疑似邮件
+    for blk in re.split(r"\n\s*\n", text):
+        if "@duck.com" in blk or "duckduckgo" in blk.lower() or "confirm" in blk.lower():
+            out.append({"id": "", "from": "support@duck.com", "subject": "",
+                        "body": blk[:2000], "ts": 0})
+    return out
+
+
+def _parse_any_ts(v) -> float:
+    if not v:
+        return 0.0
+    import datetime
+    try:
+        if isinstance(v, (int, float)):
+            return float(v) if v > 1e12 else float(v)
+        s = str(v).replace("Z", "+00:00")
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def duck_cf_proxy() -> str:
+    """默认收信代理（CF/worker 场景）。"""
+    return CF_PROXY
 
 
 # ---------- 注册单账号 ----------
@@ -1991,32 +2319,49 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
                 if mail_source == "outlook":
                     row = _db().execute(
                         "SELECT password,client_id,refresh_token FROM outlook_accounts "
-                        "WHERE email=?", (email,)).fetchone()
+                        "WHERE email=? AND "
+                        "substr(email, instr(email,'@')+1) NOT IN (" + ",".join("?" * len(HOTMAIL_DOMAINS)) + ")",
+                        (email, *sorted(HOTMAIL_DOMAINS))).fetchone()
                     if not row:
                         raise RuntimeError(f"恢复失败: outlook 号 {email} 不在池中")
                     outlook_acc = {"email": email, "password": row[0] or "",
                                    "client_id": row[1], "refresh_token": row[2]}
-                elif mail_source == "tempmail":
-                    row = _db().execute("SELECT credential FROM bind_mailboxes WHERE email=?", (email,)).fetchone()
-                    mail_credential = (row[0] if row else "") or ""
-                    if not mail_credential:
-                        raise RuntimeError(f"恢复失败: Temp-Mail 收信 token 缺失: {email}")
+                elif mail_source == "hotmail":
+                    row = _db().execute(
+                        "SELECT password,client_id,refresh_token FROM outlook_accounts "
+                        "WHERE email=? AND "
+                        "substr(email, instr(email,'@')+1) IN (" + ",".join("?" * len(HOTMAIL_DOMAINS)) + ")",
+                        (email, *sorted(HOTMAIL_DOMAINS))).fetchone()
+                    if not row:
+                        raise RuntimeError(f"恢复失败: hotmail 号 {email} 不在池中")
+                    outlook_acc = {"email": email, "password": row[0] or "",
+                                   "client_id": row[1], "refresh_token": row[2]}
+                elif mail_source == "icloud":
+                    row = _db().execute(
+                        "SELECT relay_url FROM icloud_accounts WHERE email=?", (email,)).fetchone()
+                    if not row or not row[0]:
+                        raise RuntimeError(f"恢复失败: iCloud 号 {email} 不在池中")
+                    mail_credential = row[0]
         if rec is None:
             if mail_source == "cf":
                 email = cf_create_email()
                 log(f"[0/6] CF 邮箱: {email}")
             elif mail_source == "outlook":
-                outlook_acc = outlook_pick_account()
+                outlook_acc = outlook_pick_account(domains=set(OUTLOOK_ALL_DOMAINS) - HOTMAIL_DOMAINS)
                 email = outlook_acc["email"]
                 log(f"[0/6] Outlook 绑定邮箱: {email}")
-            elif mail_source == "tempmail":
-                email, mail_credential = tempmail_create_mailbox()
-                # signup 后若中断，attempt 恢复仍需要此 token 才能继续收确认信。
-                bind_mailbox_upsert(email, "tempmail", mail_credential)
-                log(f"[0/6] Temp-Mail 邮箱: {email}")
+            elif mail_source == "hotmail":
+                outlook_acc = hotmail_pick_account()
+                email = outlook_acc["email"]
+                log(f"[0/6] Hotmail 绑定邮箱: {email}")
+            elif mail_source == "icloud":
+                icloud_acc = icloud_pick_account()
+                email = icloud_acc["email"]
+                mail_credential = icloud_acc["relay_url"]
+                bind_mailbox_upsert(email, "icloud", mail_credential)
+                log(f"[0/6] iCloud 隐藏邮箱: {email}")
             else:
-                email, fmail_user, fmail_host = gen_fmail_email()
-                log(f"[0/6] fmail 邮箱: {email}")
+                raise ValueError(f"未知 mail_source: {mail_source}（仅 cf/outlook/hotmail/icloud）")
             user = gen_username()
 
             log(f"[1/6] 预检 user={user} email={email}")
@@ -2083,7 +2428,7 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
         log("[3/6] 等确认邮件")
         if mail_source == "cf":
             otp = cf_wait_confirm_mail(email)
-        elif mail_source == "outlook":
+        elif mail_source in ("outlook", "hotmail"):
             try:
                 otp = outlook_wait_confirm_mail(
                     email, outlook_acc["password"], outlook_acc["client_id"],
@@ -2092,16 +2437,15 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
                 # 收信失败：号标记失败，避免下次再轮到这个废号
                 outlook_release(email, ok=False, reason="收信失败")
                 raise
-        elif mail_source == "tempmail":
-            otp = tempmail_wait_confirm_mail(email)
+        elif mail_source == "icloud":
+            try:
+                otp = icloud_wait_confirm_mail(
+                    email, mail_credential, issued_after=issued_after)
+            except Exception:
+                icloud_release(email, ok=False, reason="收信失败")
+                raise
         else:
-            fmail_user = email.split("@")[0]
-            fmail_host = email.split("@")[-1]
-            mail = fmail_check(mail_http, fmail_user, fmail_host,
-                               "Confirm your forwarding address")
-            if not mail:
-                raise RuntimeError("等待确认邮件超时")
-            otp = extract_otp(mail)
+            raise ValueError(f"未知 mail_source: {mail_source}（仅 cf/outlook/hotmail/icloud）")
         log(f"    OTP: {(otp[:4] + '***') if otp else '***'}")
 
         log("[4/6] verify")
@@ -2129,12 +2473,20 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
             logger.warning("[注册] 母号 %s 无有效 TLS 指纹（可能回退 urllib），fingerprint 留空", user)
         db_add_account(user, email, at, reg_fp)
         attempt_record(user, email, "done", proxy, mail_source)
-        if mail_source == "outlook":
+        if mail_source in ("outlook", "hotmail"):
             # 绑定邮箱已绑该 DDG 账号，一个邮箱只能绑一个 → 标 done 不再复用
             outlook_release(email, ok=False, reason="已绑定(注册成功)")
             conn = _db()
             conn.execute(
                 "UPDATE outlook_accounts SET status='done', fail_reason=NULL "
+                "WHERE email=?", (email,))
+            conn.commit()
+        elif mail_source == "icloud":
+            # 绑定后不可复用（一个 iCloud 隐藏邮箱只绑一个 DDG 母号）
+            icloud_release(email, ok=False, reason="已绑定(注册成功)")
+            conn = _db()
+            conn.execute(
+                "UPDATE icloud_accounts SET status='done', fail_reason=NULL "
                 "WHERE email=?", (email,))
             conn.commit()
         log(f"✅ 注册成功: {user}@duck.com (绑定 {email})")
@@ -2258,9 +2610,9 @@ def main() -> None:
 
     r = sub.add_parser("register", help="注册新 DDG 账号")
     r.add_argument("--count", type=int, default=1)
-    r.add_argument("--mail-source", choices=["cf", "fmail", "outlook", "tempmail"],
+    r.add_argument("--mail-source", choices=["cf", "outlook", "hotmail", "icloud"],
                    default="cf",
-                   help="绑定邮箱来源：cf=Cloudflare自建(默认)，fmail=公共临时邮箱，outlook=Outlook号池，tempmail=Temp-Mail反代")
+                   help="绑定邮箱来源：cf=Cloudflare自建(默认)，outlook=Outlook号池，hotmail=Hotmail号池，icloud=iCloud隐藏邮箱")
     r.add_argument("--proxies", nargs="*",
                    help="出口代理列表（轮换），默认 [1080, 1091, 1084, 7890]")
     r.set_defaults(func=cmd_register)

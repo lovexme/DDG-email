@@ -54,10 +54,8 @@ DEFAULT_CONFIG = {
                 "socks5://127.0.0.1:1085", "socks5://127.0.0.1:1086",
                 "socks5://127.0.0.1:1088", "socks5://127.0.0.1:1090"],
     "concurrency": 3,
-    "mail_source": "cf",   # cf | fmail | outlook | tempmail
-    "mail_sources_enabled": {"cf": True, "outlook": True, "tempmail": True, "fmail": True},
-    "tempmail_proxy_base": "http://127.0.0.1:1094",
-    "tempmail_socks5": "socks5h://127.0.0.1:1084",
+    "mail_source": "cf",   # cf | outlook | hotmail | icloud
+    "mail_sources_enabled": {"cf": True, "outlook": True, "hotmail": True, "icloud": True},
     "extract_token": "duckpool2026",   # 提号 API 访问令牌
     "auto_supply": False,      # 自动供给开关：池子水位低时自动补货（注册账号+生成地址）
     "supply_min": 20,          # 未用地址低于此值触发补货
@@ -72,6 +70,15 @@ DEFAULT_CONFIG = {
 
 
 CONFIG_LOCK = threading.RLock()   # 配置文件读改写锁（防丢更新/半文件）
+
+# 2026-09-27：邮箱源统一白名单（fmail/Temp-Mail 已下线，替换为 hotmail/iCloud）
+SOURCE_SPECS = {
+    "cf": {"label": "CF 自建域", "has_pool": False},
+    "outlook": {"label": "Outlook 号池", "has_pool": True},
+    "hotmail": {"label": "Hotmail 号池", "has_pool": True},
+    "icloud": {"label": "iCloud 隐藏邮箱", "has_pool": True},
+}
+SOURCE_KEYS = tuple(SOURCE_SPECS.keys())
 
 
 def load_config() -> dict:
@@ -485,7 +492,7 @@ def _do_supply() -> dict:
             enabled = cfg.get("mail_sources_enabled") or {}
             src = cfg.get("mail_source") or "cf"
             if not enabled.get(src, True):
-                src = next((s for s in ("cf", "outlook", "tempmail", "fmail")
+                src = next((s for s in SOURCE_KEYS
                             if enabled.get(s, True)), None)
             if not src:
                 log.append("所有邮箱源均已禁用，跳过注册补货")
@@ -719,18 +726,20 @@ def api_save_config(req: ConfigReq):
         if str(merged_vis.get("api_key", "")).strip() in ("", "***"):
             merged_vis["api_key"] = old_vis.get("api_key", "")
         cfg["vision"] = merged_vis
-    # 归一化 mail_sources_enabled：强制 4 键 bool，防非 dict/字符串 "false" 混入
+    # 归一化 mail_sources_enabled：强制新源键 bool，防非 dict/字符串 "false" 混入
     ms = cfg.get("mail_sources_enabled")
     if not isinstance(ms, dict):
         ms = {}
     cfg["mail_sources_enabled"] = {
-        k: bool(ms.get(k, True)) for k in ("cf", "outlook", "tempmail", "fmail")
+        k: bool(ms.get(k, True)) for k in SOURCE_KEYS
     }
     # 默认源若被禁用 → 自动回退到第一个启用源，避免「默认源名不副实」
     cur = cfg.get("mail_source") or "cf"
+    if cur not in SOURCE_KEYS:
+        cur = "cf"
     if not cfg["mail_sources_enabled"].get(cur, True):
         cfg["mail_source"] = next(
-            (s for s in ("cf", "outlook", "tempmail", "fmail")
+            (s for s in SOURCE_KEYS
              if cfg["mail_sources_enabled"].get(s, True)),
             cur)
     save_config(cfg)
@@ -857,17 +866,17 @@ def api_accounts_check(req: AcctCheckReq):
 class RegisterReq(BaseModel):
     count: int = Field(1, ge=1, le=1000, description="注册数量，上限 1000")
     proxies: Optional[list[str]] = Field(None, max_length=50)
-    mail_source: str = "cf"   # cf | fmail | outlook | tempmail
+    mail_source: str = "cf"   # cf | outlook | hotmail | icloud
     concurrency: Optional[int] = Field(None, ge=1, le=20, description="注册并发 1-20")
 
 
 @app.post("/api/register")
 def api_register(req: RegisterReq):
-    if req.mail_source not in ("cf", "fmail", "outlook", "tempmail"):
-        raise HTTPException(400, f"不支持的邮箱来源: {req.mail_source}（可选 cf/fmail/outlook/tempmail）")
+    if req.mail_source not in SOURCE_KEYS:
+        raise HTTPException(400, f"不支持的邮箱来源: {req.mail_source}（可选 {'/'.join(SOURCE_KEYS)}）")
     cfg = load_config()
     enabled = cfg.get("mail_sources_enabled") or {}
-    if not any(enabled.get(source, True) for source in ("cf", "fmail", "outlook", "tempmail")):
+    if not any(enabled.get(source, True) for source in SOURCE_KEYS):
         raise HTTPException(400, "请先启用至少一个邮箱源")
     if not enabled.get(req.mail_source, True):
         raise HTTPException(400, "该邮箱源未启用，请到配置页启用")
@@ -911,7 +920,7 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
     """注册 count 个账号。每个名额自动轮换所有出口——失败换下一个 IP，
     直到成功或出口耗尽（DDG 每出口每天 1 个注册配额）。"""
     proxies = [p for p in proxies if p.strip()]
-    src_name = {"cf": "CF", "fmail": "fmail", "outlook": "Outlook", "tempmail": "Temp-Mail"}.get(mail_source, mail_source)
+    src_name = SOURCE_SPECS.get(mail_source, {}).get("label", mail_source)
     # 修复：起批前清理过期半成品，防止恢复路径白吃名额（恢复不 pick 新号却 bump ok，
     # 导致 count 名额被旧半成品消耗、outlook 号残留 available）
     # 时间窗：只清本任务开始前遗留的（updated_at < 任务开始），不清并发任务正在跑的
@@ -925,15 +934,39 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         conn.commit()
         if cur.rowcount:
             task.add_log(f"[清理] 过期半成品 {cur.rowcount} 条 → failed（防恢复路径吃名额）")
-        # Release only Outlook mailboxes associated with stale attempts older than this task.
-        if mail_source == "outlook":
+        # Release stale mailboxes associated with failed attempts older than this task.
+        # 2026-09-27 四源：outlook/hotmail 释放 outlook_accounts（hotmail 限定域），icloud 释放 icloud_accounts。
+        if mail_source in ("outlook", "hotmail"):
             stale_emails = [r[0] for r in conn.execute(
-                "SELECT email FROM attempts WHERE stage='failed' AND mail_source='outlook' "
+                "SELECT email FROM attempts WHERE stage='failed' AND mail_source=? "
+                "AND updated_at < ?", (mail_source, task_start_s)).fetchall()]
+            if stale_emails:
+                ph = ",".join("?" for _ in stale_emails)
+                if mail_source == "hotmail":
+                    dom_in = ",".join("?" * len(duck_pool.HOTMAIL_DOMAINS))
+                    cur2 = conn.execute(
+                        f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                        f"WHERE status='in_use' AND email IN ({ph}) AND "
+                        f"substr(email, instr(email,'@')+1) IN ({dom_in})",
+                        [*stale_emails, *sorted(duck_pool.HOTMAIL_DOMAINS)])
+                else:
+                    dom_ex = ",".join("?" * len(duck_pool.HOTMAIL_DOMAINS))
+                    cur2 = conn.execute(
+                        f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                        f"WHERE status='in_use' AND email IN ({ph}) AND "
+                        f"substr(email, instr(email,'@')+1) NOT IN ({dom_ex})",
+                        [*stale_emails, *sorted(duck_pool.HOTMAIL_DOMAINS)])
+                conn.commit()
+                if cur2.rowcount:
+                    task.add_log(f"[清理] 释放本任务关联认领 {cur2.rowcount} 个")
+        elif mail_source == "icloud":
+            stale_emails = [r[0] for r in conn.execute(
+                "SELECT email FROM attempts WHERE stage='failed' AND mail_source='icloud' "
                 "AND updated_at < ?", (task_start_s,)).fetchall()]
             if stale_emails:
                 ph = ",".join("?" for _ in stale_emails)
                 cur2 = conn.execute(
-                    f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                    f"UPDATE icloud_accounts SET status='available', fail_reason=NULL "
                     f"WHERE status='in_use' AND email IN ({ph})", stale_emails)
                 conn.commit()
                 if cur2.rowcount:
@@ -997,19 +1030,44 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         futs = [ex.submit(_try_one, i) for i in range(count)]
         for f in futs:
             f.result()
-    # Only release Outlook addresses recorded by unfinished attempts older than this task;
+    # Release mailboxes recorded by unfinished attempts older than this task;
     # never update the whole pool or touch concurrent tasks' in-flight accounts.
+    # 2026-09-27 四源：outlook/hotmail 释放 outlook_accounts（hotmail 限定域），icloud 释放 icloud_accounts。
     try:
         conn = _db()
-        if mail_source == "outlook":
+        if mail_source in ("outlook", "hotmail"):
             claimed = [r[0] for r in conn.execute(
-                "SELECT email FROM attempts WHERE mail_source='outlook' AND stage IN "
+                "SELECT email FROM attempts WHERE mail_source=? AND stage IN "
+                "('signup_created','recovering','wait_mail','verified') AND updated_at < ?",
+                (mail_source, task_start_s)).fetchall()]
+            if claimed:
+                ph = ", ".join("?" for _ in claimed)
+                if mail_source == "hotmail":
+                    dom_in = ",".join("?" * len(duck_pool.HOTMAIL_DOMAINS))
+                    cur = conn.execute(
+                        f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                        f"WHERE status='in_use' AND email IN ({ph}) AND "
+                        f"substr(email, instr(email,'@')+1) IN ({dom_in})",
+                        [*claimed, *sorted(duck_pool.HOTMAIL_DOMAINS)])
+                else:
+                    dom_ex = ",".join("?" * len(duck_pool.HOTMAIL_DOMAINS))
+                    cur = conn.execute(
+                        f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                        f"WHERE status='in_use' AND email IN ({ph}) AND "
+                        f"substr(email, instr(email,'@')+1) NOT IN ({dom_ex})",
+                        [*claimed, *sorted(duck_pool.HOTMAIL_DOMAINS)])
+                conn.commit()
+                if cur.rowcount:
+                    task.add_log(f"[收尾] 释放本任务关联认领 {cur.rowcount} 个")
+        elif mail_source == "icloud":
+            claimed = [r[0] for r in conn.execute(
+                "SELECT email FROM attempts WHERE mail_source='icloud' AND stage IN "
                 "('signup_created','recovering','wait_mail','verified') AND updated_at < ?",
                 (task_start_s,)).fetchall()]
             if claimed:
                 ph = ", ".join("?" for _ in claimed)
                 cur = conn.execute(
-                    f"UPDATE outlook_accounts SET status='available', fail_reason=NULL "
+                    f"UPDATE icloud_accounts SET status='available', fail_reason=NULL "
                     f"WHERE status='in_use' AND email IN ({ph})", claimed)
                 conn.commit()
                 if cur.rowcount:
@@ -1217,7 +1275,11 @@ def _api_inbox_impl(address: str):
     credential = meta[1] if meta else ""
     if not source:
         ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()
-        source = ar[0] if ar else "fmail"
+        source = ar[0] if ar else ""
+    if source in ("fmail", "tempmail"):
+        raise HTTPException(410, f"绑定源 {source} 已下线（2026-09-27），仅存档不可收信")
+    if not source:
+        raise HTTPException(410, "绑定源未知/已下线，仅存档不可收信")
     mails = []
     if source == "cf":
         import requests
@@ -1238,52 +1300,25 @@ def _api_inbox_impl(address: str):
                 otp = mm.group(1) if mm else ""
                 mails.append({"id": m.get("id"), "from": (m.get("source") or ""),
                               "otp": otp, "raw_len": len(raw)})
-    elif source == "outlook":
-        # Outlook 绑定号：接入号池 Graph/IMAP XOAUTH2 收信链路（与注册收信一致）
+    elif source in ("outlook", "hotmail"):
+        # Outlook/Hotmail 绑定号：接入号池 Graph/IMAP XOAUTH2 收信链路（与注册收信一致）
         orow = conn.execute("SELECT client_id, refresh_token FROM outlook_accounts WHERE email=?", (bind_email,)).fetchone()
         if orow:
             try:
                 otp = duck_pool.outlook_wait_confirm_mail(bind_email, "", orow[0], orow[1], timeout=18)
                 mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0})
             except Exception as e:
-                duck_pool.logger.warning(f"[inbox] outlook 收信失败 {bind_email}: {e}")
-    elif source == "tempmail":
-        if not credential:
-            raise HTTPException(409, "Temp-Mail 收信凭据缺失，无法恢复收件箱")
-        import curl_cffi.requests as cr
-        s = cr.Session(impersonate="chrome124")
-        px = cfg.get("tempmail_socks5") or "socks5h://127.0.0.1:1084"
-        s.proxies = {"http": px, "https": px}
-        r = s.get("https://web2.temp-mail.org/messages", headers={"Authorization": f"Bearer {credential}"}, timeout=15)
-        if r.status_code == 200:
-            for m in r.json().get("messages") or []:
-                mid = m.get("_id") or m.get("id")
-                raw = m.get("bodyHtml") or m.get("body_text") or m.get("bodyPreview") or ""
-                if mid:
-                    d = s.get(f"https://web2.temp-mail.org/messages/{mid}", headers={"Authorization": f"Bearer {credential}"}, timeout=15)
-                    if d.status_code == 200:
-                        dm = d.json(); raw = dm.get("bodyHtml") or dm.get("body_text") or raw
-                import re
-                otp = (re.search(r"\b(\d{4,8})\b", raw) or [""])[0]
-                mails.append({"id": mid or "", "from": m.get("from_email") or "", "otp": otp, "raw_len": len(raw)})
-    elif source == "fmail":
-        # fmail 无独立凭据，地址 user+domain 即为可恢复收件箱定位；与 GPT 面板相同协议。
-        user = bind_email.split("@", 1)[0]
-        import curl_cffi.requests as cr
-        s = cr.Session(impersonate="chrome124")
-        px = cfg.get("tempmail_socks5") or "socks5h://127.0.0.1:1084"
-        s.proxies = {"http": px, "https": px}
-        r = s.get(f"https://{dom}/api/inbox/{user}?domain={dom}", timeout=15)
-        if r.status_code == 200:
-            for m in r.json().get("emails") or []:
-                tok = m.get("token", ""); raw = ""
-                if tok:
-                    r2 = s.get(f"https://{dom}/api/email/{tok}", timeout=15)
-                    if r2.status_code == 200:
-                        m2 = r2.json(); raw = m2.get("body_html") or m2.get("body_text") or ""
-                import re
-                otp = (re.search(r"\b(\d{4,8})\b", raw) or [""])[0]
-                mails.append({"id": m.get("id", ""), "from": m.get("sender") or "", "otp": otp, "raw_len": len(raw)})
+                duck_pool.logger.warning(f"[inbox] {source} 收信失败 {bind_email}: {e}")
+    elif source == "icloud":
+        # iCloud 隐藏邮箱：relay_url 取件（credential 存 relay_url，API 不回显）
+        if credential:
+            try:
+                otp = duck_pool.icloud_wait_confirm_mail(bind_email, credential, timeout=18)
+                mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0})
+            except Exception as e:
+                duck_pool.logger.warning(f"[inbox] icloud 收信失败 {bind_email}: {e}")
+        else:
+            raise HTTPException(410, "iCloud relay 凭据缺失，无法恢复收件箱")
     else:
         raise HTTPException(400, f"未知绑定邮箱来源: {source}")
     return {"ok": True, "address": address, "bind_email": bind_email,
@@ -1313,7 +1348,7 @@ class BindMailboxDeleteReq(BaseModel):
 
 
 class BindMailboxClearReq(BaseModel):
-    source: str = ""   # 2026-09-27 分类清空：cf/outlook/tempmail/fmail；空=全部
+    source: str = ""   # 2026-09-27 分类清空：cf/outlook/hotmail/icloud；空=全部
 
 
 @app.post("/api/bind-mailboxes/delete")
@@ -1343,13 +1378,13 @@ def api_bind_mailboxes_delete(req: BindMailboxDeleteReq):
 def api_bind_mailboxes_clear(req: BindMailboxClearReq):
     """软禁用绑定邮箱（按来源或全部）；保留行及凭据。
 
-    source 为空=全部；可选 cf/outlook/tempmail/fmail（2026-09-27 分类清空）。
+    source 为空=全部；可选 cf/outlook/hotmail/icloud（2026-09-27 分类清空）。
     """
     conn = _db()
     src = (req.source or "").strip().lower()
-    # 2026-09-27: source 白名单校验（cf/outlook/tempmail/fmail/空），非法值 400
-    if src and src not in ("cf", "outlook", "tempmail", "fmail"):
-        raise HTTPException(400, f"未知来源: {src}（仅 cf/outlook/tempmail/fmail/空）")
+    # 2026-09-27: source 白名单校验（cf/outlook/hotmail/icloud/空），非法值 400
+    if src and src not in SOURCE_KEYS:
+        raise HTTPException(400, f"未知来源: {src}（仅 {'/'.join(SOURCE_KEYS)}/空）")
     try:
         now = time.time()
         if src:
@@ -1360,10 +1395,16 @@ def api_bind_mailboxes_clear(req: BindMailboxClearReq):
                 "WHERE lower(source)=lower(?)",
                 (now, src, src))
             disabled = cur.rowcount
-            # Outlook 额外处理 outlook_accounts 台账（api_bind_mailboxes UNION 的来源）
-            if src == "outlook":
+            # Outlook/Hotmail 额外处理 outlook_accounts 台账（api_bind_mailboxes UNION 的来源）
+            if src in ("outlook", "hotmail"):
                 cur2 = conn.execute(
                     "UPDATE outlook_accounts SET status='disabled', fail_reason="
+                    "COALESCE(fail_reason,'')||' [manual-clear]' "
+                    "WHERE status!='done'")
+                disabled += cur2.rowcount
+            elif src == "icloud":
+                cur2 = conn.execute(
+                    "UPDATE icloud_accounts SET status='disabled', fail_reason="
                     "COALESCE(fail_reason,'')||' [manual-clear]' "
                     "WHERE status!='done'")
                 disabled += cur2.rowcount
@@ -1378,6 +1419,11 @@ def api_bind_mailboxes_clear(req: BindMailboxClearReq):
                 "COALESCE(fail_reason,'')||' [manual-clear]' "
                 "WHERE status!='done'")
             disabled += cur2.rowcount
+            cur3 = conn.execute(
+                "UPDATE icloud_accounts SET status='disabled', fail_reason="
+                "COALESCE(fail_reason,'')||' [manual-clear]' "
+                "WHERE status!='done'")
+            disabled += cur3.rowcount
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -1387,7 +1433,7 @@ def api_bind_mailboxes_clear(req: BindMailboxClearReq):
 
 @app.get("/api/bind-mailboxes")
 def api_bind_mailboxes(limit: int = 50, offset: int = 0):
-    """全部绑定主邮箱台账：Outlook/CF/Temp-Mail/fmail，凭据绝不返回前端。"""
+    """全部绑定主邮箱台账：Outlook/Hotmail/CF/iCloud，凭据绝不返回前端。"""
     limit = min(max(1, limit), 200); offset = max(0, offset)
     conn = _db()
     rows = conn.execute("""
@@ -1454,6 +1500,95 @@ def api_outlook_delete_cascade(req: OutlookCascadeDeleteReq):
         return {"ok": True, **duck_pool.outlook_delete_cascade(req.emails)}
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+# ---------- Hotmail 号池 API（2026-09-27 新增，替代 fmail/Temp-Mail） ----------
+
+class HotmailImportReq(BaseModel):
+    text: str = Field(..., description="每行一个 hotmail 号：email----password----client_id----refresh_token")
+
+
+@app.post("/api/hotmail/import")
+def api_hotmail_import(req: HotmailImportReq):
+    r = duck_pool.hotmail_import_accounts(req.text.splitlines())
+    return {"ok": True, **r}
+
+
+@app.get("/api/hotmail/accounts")
+def api_hotmail_accounts(limit: int = 50, offset: int = 0):
+    items = duck_pool.hotmail_list(limit=limit, offset=offset)
+    return {"ok": True, "items": items, "total": duck_pool.hotmail_count(),
+            "stats": {"available": duck_pool.hotmail_count("available"),
+                      "in_use": duck_pool.hotmail_count("in_use"),
+                      "failed": duck_pool.hotmail_count("failed"),
+                      "done": duck_pool.hotmail_count("done")}}
+
+
+@app.delete("/api/hotmail/accounts/{email}")
+def api_hotmail_delete(email: str):
+    ok = duck_pool.hotmail_delete(email)
+    if not ok:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
+
+
+@app.post("/api/hotmail/reset_failed")
+def api_hotmail_reset_failed():
+    n = duck_pool.hotmail_reset_failed()
+    return {"ok": True, "reset": n}
+
+
+@app.post("/api/hotmail/check")
+def api_hotmail_check(req: OutlookCheckReq):
+    """hotmail 主号测活：验证 refresh_token 能否换取 Graph access token。"""
+    return {"ok": True, "results": duck_pool.hotmail_check_tokens(req.emails)}
+
+
+# ---------- iCloud 隐藏邮箱 API（2026-09-27 新增，替代 fmail/Temp-Mail） ----------
+
+class IcloudImportReq(BaseModel):
+    text: str = Field(..., description="每行一个 iCloud 隐藏邮箱：alias@icloud.com----relay_url（relay_url 敏感不回显）")
+
+
+@app.post("/api/icloud/import")
+def api_icloud_import(req: IcloudImportReq):
+    r = duck_pool.icloud_import_accounts(req.text.splitlines())
+    return {"ok": True, **r}
+
+
+@app.get("/api/icloud/accounts")
+def api_icloud_accounts(limit: int = 50, offset: int = 0):
+    items = duck_pool.icloud_list(limit=limit, offset=offset)
+    return {"ok": True, "items": items, "total": duck_pool.icloud_count(),
+            "stats": {"available": duck_pool.icloud_count("available"),
+                      "in_use": duck_pool.icloud_count("in_use"),
+                      "failed": duck_pool.icloud_count("failed"),
+                      "done": duck_pool.icloud_count("done")}}
+
+
+@app.delete("/api/icloud/accounts/{email}")
+def api_icloud_delete(email: str):
+    ok = duck_pool.icloud_delete(email)
+    if not ok:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
+
+
+@app.post("/api/icloud/reset_failed")
+def api_icloud_reset_failed():
+    # iCloud 失败多是 relay 失效，重置回 available 由预检把关
+    conn = _db()
+    cur = conn.execute(
+        "UPDATE icloud_accounts SET status='available', fail_reason=NULL "
+        "WHERE status='failed'")
+    conn.commit()
+    return {"ok": True, "reset": cur.rowcount}
+
+
+@app.post("/api/icloud/check")
+def api_icloud_check(req: OutlookCheckReq):
+    """iCloud 预检：逐个 relay 可访问性（不泄露 relay_url）。"""
+    return {"ok": True, "results": duck_pool.icloud_check_tokens(req.emails)}
 
 
 # ---------- Outlook +别名分裂母号 ----------
