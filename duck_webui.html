@@ -394,6 +394,11 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="bd">
       <div class="frow" style="margin-bottom:12px">
         <button class="btn danger" onclick="bindDeleteSel()">删除勾选</button><button class="btn danger" onclick="bindClearAll()">清空全部</button><span class="muted">删除=软禁用（保留行与凭据，不再用于收信/提号）</span>
+        <span class="mut" style="margin-left:8px">按来源清空：</span>
+        <button class="btn" onclick="bindClearSource('cf')">清空 CF</button>
+        <button class="btn" onclick="bindClearSource('outlook')">清空 Outlook</button>
+        <button class="btn" onclick="bindClearSource('tempmail')">清空 Temp-Mail</button>
+        <button class="btn" onclick="bindClearSource('fmail')">清空 fmail</button>
       </div>
       <div class="tw"><table class="tb"><thead><tr><th><input type="checkbox" id="bindAll" class="chk" onclick="toggleBindAll(this)"></th><th>邮箱</th><th>来源</th><th>关联母号</th><th>收信状态</th><th>原因</th></tr></thead><tbody id="bindBody"></tbody></table></div>
       <div class="pager"><button onclick="bindPage(-1)">‹</button><span id="bindPages"></span><button onclick="bindPage(1)">›</button><span class="mut" id="bindPg"></span></div>
@@ -1003,6 +1008,13 @@ async function bindClearAll(){
   if (!confirm('危险：确认软禁用全部绑定邮箱？将保留行与凭据，但不再用于收信/提号。')) return;
   const d = await post('/api/bind-mailboxes/clear', {});
   if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  else toast('失败: ' + (d.detail||''));
+}
+async function bindClearSource(src){
+  const label = {cf:'CF 绑定箱', outlook:'Outlook 号池', tempmail:'Temp-Mail', fmail:'fmail'}[src] || src;
+  if (!confirm(`危险：确认软禁用全部 ${label}？将保留行与凭据，但不再用于收信/提号。`)) return;
+  const d = await post('/api/bind-mailboxes/clear', { source: src });
+  if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个 ${label}`); bindState.checked.clear(); loadBindMailboxes(); }
   else toast('失败: ' + (d.detail||''));
 }
 async function loadOlk(){

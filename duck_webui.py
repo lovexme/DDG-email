@@ -1309,7 +1309,7 @@ class BindMailboxDeleteReq(BaseModel):
 
 
 class BindMailboxClearReq(BaseModel):
-    pass
+    source: str = ""   # 2026-09-27 分类清空：cf/outlook/tempmail/fmail；空=全部
 
 
 @app.post("/api/bind-mailboxes/delete")
@@ -1337,15 +1337,40 @@ def api_bind_mailboxes_delete(req: BindMailboxDeleteReq):
 
 @app.post("/api/bind-mailboxes/clear")
 def api_bind_mailboxes_clear(req: BindMailboxClearReq):
-    """软禁用全部绑定邮箱；保留行及凭据。"""
+    """软禁用绑定邮箱（按来源或全部）；保留行及凭据。
+
+    source 为空=全部；可选 cf/outlook/tempmail/fmail（2026-09-27 分类清空）。
+    """
     conn = _db()
+    src = (req.source or "").strip().lower()
     try:
-        cur = conn.execute(
-            "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
-            "health_reason='[manual-clear]'",
-            (time.time(),),
-        )
-        disabled = cur.rowcount
+        now = time.time()
+        if src:
+            # 按来源清空：bind_mailboxes 按 source 过滤
+            cur = conn.execute(
+                "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
+                "health_reason='[manual-clear:' || ? || ']' "
+                "WHERE lower(source)=lower(?)",
+                (now, src, src))
+            disabled = cur.rowcount
+            # Outlook 额外处理 outlook_accounts 台账（api_bind_mailboxes UNION 的来源）
+            if src == "outlook":
+                cur2 = conn.execute(
+                    "UPDATE outlook_accounts SET status='disabled', fail_reason="
+                    "COALESCE(fail_reason,'')||' [manual-clear]' "
+                    "WHERE status!='done'")
+                disabled += cur2.rowcount
+        else:
+            cur = conn.execute(
+                "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
+                "health_reason='[manual-clear]'",
+                (now,))
+            disabled = cur.rowcount
+            cur2 = conn.execute(
+                "UPDATE outlook_accounts SET status='disabled', fail_reason="
+                "COALESCE(fail_reason,'')||' [manual-clear]' "
+                "WHERE status!='done'")
+            disabled += cur2.rowcount
         conn.commit()
     except Exception as e:
         conn.rollback()
