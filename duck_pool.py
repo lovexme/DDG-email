@@ -268,7 +268,23 @@ class _HTTP:
             pass
 
     def req(self, url: str, method: str = "GET", body: object = None,
-            headers: Optional[dict] = None, timeout: int = 30) -> tuple[int, dict]:
+            headers: Optional[dict] = None, timeout: int = 30, retries: int = 2) -> tuple[int, dict]:
+        """统一请求。网络层错误（status 0，curl 97/28/35 等链路抖动）自动重试。
+
+        2026-09-28：住宅链 1099 间歇抖动（~1/3 连接 curl 97），产号/建号
+        链路常撞抖动窗口白烧注册机会。只重试网络层错误，4xx/5xx 业务错误不重试。
+        """
+        last: tuple = (0, {"err": "no attempt"})
+        for _attempt in range(retries + 1):
+            last = self._req_once(url, method, body, headers, timeout)
+            if last[0] != 0:
+                return last
+            if _attempt < retries:
+                time.sleep(2)
+        return last
+
+    def _req_once(self, url: str, method: str = "GET", body: object = None,
+                  headers: Optional[dict] = None, timeout: int = 30) -> tuple[int, dict]:
         h = {"User-Agent": getattr(self, "_ua", UA), "Accept": "application/json"}
         if headers:
             h.update(headers)
@@ -303,13 +319,22 @@ class _HTTP:
         except Exception as e:
             return 0, {"err": str(e)[:300]}
 
-    def get_bin(self, url: str, timeout: int = 30) -> bytes:
-        if self._cc is not None:
-            r = self._cc.get(url, headers={"User-Agent": getattr(self, "_ua", UA)}, timeout=timeout)
-            return r.content
-        req = urllib.request.Request(url, headers={"User-Agent": getattr(self, "_ua", UA)})
-        with self._opener.open(req, timeout=timeout) as resp:
-            return resp.read()
+    def get_bin(self, url: str, timeout: int = 30, retries: int = 2) -> bytes:
+        """下载二进制（验证码图片等）。网络抖动自动重试。"""
+        last_err: Optional[Exception] = None
+        for _attempt in range(retries + 1):
+            try:
+                if self._cc is not None:
+                    r = self._cc.get(url, headers={"User-Agent": getattr(self, "_ua", UA)}, timeout=timeout)
+                    return r.content
+                req = urllib.request.Request(url, headers={"User-Agent": getattr(self, "_ua", UA)})
+                with self._opener.open(req, timeout=timeout) as resp:
+                    return resp.read()
+            except Exception as e:
+                last_err = e
+                if _attempt < retries:
+                    time.sleep(2)
+        raise last_err if last_err else RuntimeError("download failed")
 
 
 # ---------- 数据库（线程级连接复用 + WAL） ----------
@@ -519,6 +544,10 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         if "fingerprint" not in cols:
             conn.execute(
                 "ALTER TABLE accounts ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
+        # 母号转发启用标记（2026-09-28）：提号只提转发已启用号（空壳号地址 DDG 550 拒收）
+        if "forwarding_enabled" not in cols:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN forwarding_enabled INTEGER DEFAULT 0")
     except Exception:
         pass
     conn.commit()
@@ -789,6 +818,10 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
             # 2026-09-27 交叉验证：软删除(bind_lost/deleted)母号的地址不应被提取
             # （绑定邮箱已失效，提出去必 OTP 超时，白烧号）
             "AND COALESCE(ac.status,'') NOT IN ('deleted','bind_lost') "
+            # 2026-09-28：只提转发已启用的母号（forwarding_enabled=1）。
+            # 老 284 母号仅 10 个转发启用（9-27 实测 550 拒收实锤），其余号产的
+            # 地址全是空壳：提出去 DDG 直接拒收，GPT 注册必 OTP timeout 烧号。
+            "AND COALESCE(ac.forwarding_enabled,0)=1 "
             # 2026-09-25 主人指示：放开 duck 前缀过滤，用 duck 前缀账号的存量地址试注册 GPT。
             # （9-24 的 418 风控只影响新生成地址；存量地址是有效 @duck.com 地址可收信）
             # 原过滤：AND ac.username NOT LIKE 'duck%'
