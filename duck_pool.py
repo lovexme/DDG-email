@@ -792,10 +792,14 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
         raise
 
 
-def db_mark_used(address: str, used_for: str) -> None:
+def db_mark_used(address: str, used_for: str) -> bool:
+    """标记地址已用；返回是否成功更新（False=地址不存在或已用，后端可回 404）。"""
     conn = _db()
-    conn.execute("UPDATE addresses SET used_for=? WHERE address=? AND (used_for IS NULL OR used_for='')", (used_for, address))
+    cur = conn.execute(
+        "UPDATE addresses SET used_for=? WHERE address=? AND (used_for IS NULL OR used_for='')",
+        (used_for, address))
     conn.commit()
+    return cur.rowcount > 0
 
 
 def db_soft_delete_addresses(addresses: list[str]) -> dict:
@@ -927,13 +931,14 @@ def import_addresses_commit(text: str, username: str = "") -> dict:
     return st
 
 
-def set_address_meta(address: str, tags: str = "", note: str = "") -> None:
-    """保存子号元数据：tags（逗号分隔字符串）+ note（remark 列）。"""
+def set_address_meta(address: str, tags: str = "", note: str = "") -> bool:
+    """保存子号元数据：tags（逗号分隔字符串）+ note（remark 列）。返回是否命中行。"""
     conn = _db()
-    conn.execute(
+    cur = conn.execute(
         "UPDATE addresses SET tags=?, remark=? WHERE address=?",
         (tags or "", note or "", address))
     conn.commit()
+    return cur.rowcount > 0
 
 
 def reverse_alias(recipient: str, duck_user: str) -> str:

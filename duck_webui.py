@@ -1108,7 +1108,9 @@ class MarkReq(BaseModel):
 
 @app.post("/api/addresses/{address}/mark")
 def api_mark_used(address: str, req: MarkReq):
-    duck_pool.db_mark_used(address, req.used_for)
+    # 2026-09-27: 地址不存在返回 404（避免前端假成功）
+    if not duck_pool.db_mark_used(address, req.used_for):
+        raise HTTPException(404, f"地址不存在: {address}")
     return {"ok": True}
 
 
@@ -1141,7 +1143,9 @@ class MetaReq(BaseModel):
 @app.post("/api/addresses/{address}/meta")
 def api_set_meta(address: str, req: MetaReq):
     """保存子号元数据：tags（逗号分隔）+ note。"""
-    duck_pool.set_address_meta(address, req.tags, req.note)
+    # 2026-09-27: 地址不存在返回 404（避免前端假成功）
+    if not duck_pool.set_address_meta(address, req.tags, req.note):
+        raise HTTPException(404, f"地址不存在: {address}")
     return {"ok": True}
 
 
@@ -1343,6 +1347,9 @@ def api_bind_mailboxes_clear(req: BindMailboxClearReq):
     """
     conn = _db()
     src = (req.source or "").strip().lower()
+    # 2026-09-27: source 白名单校验（cf/outlook/tempmail/fmail/空），非法值 400
+    if src and src not in ("cf", "outlook", "tempmail", "fmail"):
+        raise HTTPException(400, f"未知来源: {src}（仅 cf/outlook/tempmail/fmail/空）")
     try:
         now = time.time()
         if src:
@@ -2147,11 +2154,16 @@ def api_proxies_add(req: ProxiesAddReq):
 
 @app.delete("/api/proxies")
 def api_proxies_delete(url: str):
+    # 2026-09-27: 不存在返回 404（避免前端假成功）
     cfg = load_config()
+    before = len([p for p in cfg.get("proxies") or []
+                  if isinstance(p, dict) and p.get("url") == url])
+    if before == 0:
+        raise HTTPException(404, f"代理不存在: {url}")
     cfg["proxies"] = [p for p in cfg.get("proxies") or []
                       if isinstance(p, str) or p.get("url") != url]
     save_config(cfg)
-    return {"ok": True}
+    return {"ok": True, "deleted": before}
 
 
 @app.post("/api/proxies/check")
@@ -2162,6 +2174,7 @@ def api_proxies_check():
         now = time.time()
         targets = [p.get("url") for p in cfg.get("proxies") or []
                    if isinstance(p, dict) and p.get("enabled", True)
+                   and not p.get("never_disable")          # 2026-09-27: 白名单跳过（与 _proxy_loop 对齐）
                    and not (p.get("disabled_until", 0) or 0) > now]
     results = [(url, check_proxy_ok(url)) for url in targets]
     with CONFIG_LOCK:
@@ -2200,6 +2213,12 @@ class ProxyDisableReq(BaseModel):
 
 @app.post("/api/proxies/disable")
 def api_proxies_disable(req: ProxyDisableReq):
+    # 2026-09-27: 不存在返回 404（避免前端假成功）
+    cfg = load_config()
+    found = any(isinstance(p, dict) and p.get("url") == req.url
+                for p in cfg.get("proxies") or [])
+    if not found:
+        raise HTTPException(404, f"代理不存在: {req.url}")
     disable_proxy(req.url, "手动禁用", req.hours)
     return {"ok": True}
 
