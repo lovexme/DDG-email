@@ -369,7 +369,10 @@ def _gen_addresses_wrapper(task: Task, count: int):
             if ok_n >= task.total:
                 stop.set()
                 return
-            if local_ok >= max(1, task.total // len(accounts) + 1):
+            # 2026-09-27c：单号上限改为 DAILY_ADDR_LIMIT（实测 20/号/日），
+            # 不再按 total 均分——total 小（如 70/7 号）时旧逻辑每号只产 10 个。
+            # 全局配额（ok_n >= task.total）仍生效，任务按总数达标即停。
+            if local_ok >= duck_pool.DAILY_ADDR_LIMIT:
                 break
             code, d = api_generate_address(http, at)
             if code not in (200, 201) or not d.get("address"):

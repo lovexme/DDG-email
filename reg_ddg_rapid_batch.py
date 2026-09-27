@@ -21,7 +21,7 @@ HEADERS = {
     "x-rapidapi-host": "privatix-temp-mail-v1.p.rapidapi.com",
     "x-rapidapi-key": _RAPIDAPI_KEY,
 }
-ADDR_PER_ACCOUNT = 10
+ADDR_PER_ACCOUNT = 20  # 每账号产 20 个地址（对齐 DAILY_ADDR_LIMIT 实测日限 20，2026-09-27c 从 10 上调）
 
 lock = threading.Lock()
 PATCH_LOCK = threading.Lock()  # 串行化全局 monkey-patch + 注册，防并发域名串台
