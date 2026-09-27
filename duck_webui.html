@@ -446,7 +446,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
       </div>
       <div class="tw">
         <table class="tb" id="accTable">
-          <thead><tr><th><input type="checkbox" id="acctAll" class="chk" onclick="toggleAcctAll(this)"></th><th>@duck.com 账号</th><th>绑定邮箱</th><th>AT</th><th>状态</th><th>创建时间</th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="acctAll" class="chk" onclick="toggleAcctAll(this)"></th><th>@duck.com 账号</th><th>绑定邮箱</th><th>AT</th><th>状态</th><th>指纹</th><th>创建时间</th></tr></thead>
           <tbody id="acctBody"></tbody>
         </table>
       </div>
@@ -727,8 +727,9 @@ async function loadAccts(){
       <td class="mono">${esc(a.bind_email)}</td>
       <td>${a.at_len ? '✅' : '❌'}</td>
       <td>${st}</td>
+      <td class="mono" title="母号注册指纹（子号生成复用）">${esc(a.fingerprint || '历史未知(随机)')}</td>
       <td>${esc(a.created_at)}</td></tr>`;
-  }).join('') || '<tr><td colspan="6" class="muted">暂无账号</td></tr>';
+  }).join('') || '<tr><td colspan="7" class="muted">暂无账号</td></tr>';
   $('#acctAll').checked = d.items.length && d.items.every(a => acctState.checked.has(a.username));
 }
 function toggleAcctOne(u, c){ if (c) acctState.checked.add(u); else acctState.checked.delete(u); }

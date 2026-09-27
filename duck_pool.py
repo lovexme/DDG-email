@@ -192,9 +192,12 @@ def _mmge_key() -> str:
 # ---------- 网络层（curl_cffi，支持 http / socks5h 代理） ----------
 
 class _HTTP:
-    """统一请求封装。优先 curl_cffi（支持 socks5h），回退 urllib。"""
+    """统一请求封装。优先 curl_cffi（支持 socks5h），回退 urllib。
 
-    def __init__(self, proxy: str):
+    imp 参数：指定固定 TLS 指纹（母号绑定时用），None/非法时按 DUCK_FINGERPRINTS 随机。
+    """
+
+    def __init__(self, proxy: str, imp: Optional[str] = None):
         self.proxy = proxy
         self._cc = None
         try:
@@ -204,6 +207,7 @@ class _HTTP:
             # 2026-09-25 修复：DDG 按指纹累计标记——同指纹注册 ~850 个后 418 ERR_BN_LIMIT，
             # 随机换指纹（chrome 系/firefox/edge/safari）即恢复 200。每号随机选一个。
             # 2026-09-27：白名单校验 DUCK_FINGERPRINTS，非法值丢弃，空列表回退默认。
+            # 2026-09-27b：imp 参数支持母号指纹绑定——子号生成复用母号注册指纹。
             _SUPPORTED_FP = {
                 "chrome110", "chrome116", "chrome120", "chrome124", "chrome131", "chrome136",
                 "firefox133", "edge101", "safari17_0", "safari18_0",
@@ -217,7 +221,13 @@ class _HTTP:
                 _FP = sorted(_SUPPORTED_FP)
                 logger.warning("[fp] DUCK_FINGERPRINTS 无效或为空，回退默认白名单")
             try:
-                self._imp = random.choice(_FP)
+                if imp and imp in _SUPPORTED_FP:
+                    self._imp = imp   # 母号绑定：固定使用注册指纹
+                elif imp:
+                    logger.warning("[fp] 指定指纹 %s 不在白名单，回退随机", imp)
+                    self._imp = random.choice(_FP)
+                else:
+                    self._imp = random.choice(_FP)
                 self._cc = cr.Session(impersonate=self._imp)
             except Exception:
                 try:
@@ -370,7 +380,8 @@ def lease_owner(lease_id: str) -> str | None:
 def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TABLE IF NOT EXISTS accounts(
         username TEXT PRIMARY KEY, email TEXT, access_token TEXT,
-        personal_duck TEXT, created_at TEXT, status TEXT DEFAULT '')""")
+        personal_duck TEXT, created_at TEXT, status TEXT DEFAULT '',
+        fingerprint TEXT NOT NULL DEFAULT '')""")
     conn.execute("""CREATE TABLE IF NOT EXISTS addresses(
         address TEXT PRIMARY KEY, username TEXT, created_at TEXT,
         used_for TEXT, remark TEXT)""")
@@ -464,6 +475,10 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         if "addr_cooldown_until" not in cols:
             conn.execute(
                 "ALTER TABLE accounts ADD COLUMN addr_cooldown_until REAL DEFAULT 0")
+        # 母号指纹绑定（2026-09-27b）：注册时实际 TLS 指纹，子号生成复用
+        if "fingerprint" not in cols:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
     except Exception:
         pass
     conn.commit()
@@ -540,22 +555,25 @@ def bind_mailbox_upsert(email: str, source: str, credential: str = "") -> None:
     conn.commit()
 
 
-def db_add_account(username: str, email: str, at: str) -> None:
+def db_add_account(username: str, email: str, at: str, fingerprint: str = "") -> None:
     """登记 DDG 母号。红线：已存在的 access_token 一律不覆盖（防止错误 token 换掉有效凭证）。
 
     2026-09-27 交叉验证修复：改为原子条件 UPSERT——只有旧 token 为空时才写入新 token，
     消除 SELECT+INSERT 的 TOCTOU 竞态（两个并发进程同时读到空 token 时后者覆盖前者）。
+    2026-09-27b：fingerprint 记录母号注册时实际 TLS 指纹；已有非空指纹不覆盖（恢复/并发路径保护）。
     """
     conn = _db()
     cur = conn.execute(
-        "INSERT INTO accounts(username,email,access_token,personal_duck,created_at) "
-        "VALUES(?,?,?,?,?) "
+        "INSERT INTO accounts(username,email,access_token,personal_duck,created_at,fingerprint) "
+        "VALUES(?,?,?,?,?,?) "
         "ON CONFLICT(username) DO UPDATE SET email=excluded.email, "
         "access_token=CASE WHEN COALESCE(accounts.access_token,'')!='' "
         "   THEN accounts.access_token ELSE excluded.access_token END, "
-        "personal_duck=excluded.personal_duck",
+        "personal_duck=excluded.personal_duck, "
+        "fingerprint=CASE WHEN COALESCE(accounts.fingerprint,'')!='' "
+        "   THEN accounts.fingerprint ELSE excluded.fingerprint END",
         (username, email, at, f"{username}@duck.com",
-         time.strftime("%Y-%m-%d %H:%M:%S")))
+         time.strftime("%Y-%m-%d %H:%M:%S"), fingerprint))
     conn.commit()
 
 
@@ -2092,7 +2110,12 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
         log("[6/6] 存库")
         # 绑定主邮箱持久化：按来源保存收信恢复所需的凭据。
         bind_mailbox_upsert(email, mail_source, mail_credential)
-        db_add_account(user, email, at)
+        # 2026-09-27b：母号指纹绑定——保存实际 DDG 注册会话指纹（http 可能被 dry_run
+        # 网络错误重建，必须用当前实际实例的 _imp，不能用初始局部值）
+        reg_fp = getattr(http, "_imp", "") if getattr(http, "_cc", None) is not None else ""
+        if not reg_fp:
+            logger.warning("[注册] 母号 %s 无有效 TLS 指纹（可能回退 urllib），fingerprint 留空", user)
+        db_add_account(user, email, at, reg_fp)
         attempt_record(user, email, "done", proxy, mail_source)
         if mail_source == "outlook":
             # 绑定邮箱已绑该 DDG 账号，一个邮箱只能绑一个 → 标 done 不再复用
@@ -2160,11 +2183,13 @@ def cmd_register(args) -> None:
 def cmd_addresses(args) -> None:
     conn = _db()
     row = conn.execute(
-        "SELECT access_token FROM accounts WHERE username=?", (args.user,)).fetchone()
+        "SELECT access_token, COALESCE(fingerprint,'') FROM accounts WHERE username=?",
+        (args.user,)).fetchone()
     if not row:
         logger.error(f"[!] 找不到账号 {args.user}（先 register）")
         sys.exit(1)
-    http = _HTTP(args.proxy)
+    # 2026-09-27b：子号生成复用母号注册指纹（无指纹=老号，回退随机）
+    http = _HTTP(args.proxy, imp=(row[1] or None))
     n = args.count or 5
     ok = 0
     for i in range(n):

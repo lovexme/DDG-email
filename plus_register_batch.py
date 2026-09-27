@@ -19,7 +19,7 @@ from email.utils import parsedate_to_datetime
 import urllib.parse
 import urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))   # flock_utils 跨进程锁
+sys.path.insert(0, "/root/ms_alias_manager")   # flock_utils 跨进程锁
 import flock_utils
 import duck_pool
 duck_pool.setup_logging(logging.INFO)
@@ -462,7 +462,9 @@ def register_one_plus(base, tag, proxy):
                 last_err = f"access_token 空: {str(d)[:120]}"
                 break
             duck_pool.bind_mailbox_upsert(plus_email, "outlook", password)
-            duck_pool.db_add_account(user, plus_email, at)
+            # 2026-09-27b：母号指纹绑定——保存实际注册会话指纹（http 可能被重建，取当前实例）
+            _reg_fp = getattr(http, "_imp", "") if getattr(http, "_cc", None) is not None else ""
+            duck_pool.db_add_account(user, plus_email, at, _reg_fp)
             duck_pool.attempt_record(user, plus_email, "done", proxy, "outlook")
             return True, f"{user}@duck.com 绑定 {plus_email}"
         except TimeoutError:
@@ -529,7 +531,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             return False, "创建别名租约被其他进程占用"
         reserved_alias = ""
         try:
-            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))
+            sys.path.insert(0, "/root/ms_alias_manager")
             from ms_autobot import create_alias, gen_alias_prefix
             prefix = gen_alias_prefix(base)
             reserved, detail = _reserve_alias_pending(base, prefix)
@@ -556,6 +558,21 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             return False, f"别名格式错误: {alias_email}"
 
     reg_email = alias_email
+
+    # ── M1 幂等：若该别名已完成注册（此前崩溃于落库后标记前），直接补标 used 返回，避免重试重复消费别名 ──
+    _conn_probe = sqlite3.connect(DB, timeout=30)
+    try:
+        _existing = _conn_probe.execute(
+            "SELECT 1 FROM accounts WHERE email=? LIMIT 1", (reg_email,)).fetchone()
+        if _existing:
+            _conn_mark = _conn_probe.execute(
+                "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
+                (reg_email,))
+            _conn_probe.commit()
+            logger.info(f"[{base}] 别名 {reg_email} 已存在注册记录，补标 used（rowcount={_conn_mark.rowcount}），跳过重复注册")
+            return True, f"repeat-guard: {reg_email} 已注册（补标 used）"
+    finally:
+        _conn_probe.close()
 
     http = duck_pool._HTTP(proxy)
     user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
@@ -653,9 +670,10 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                 except TimeoutError:
                     logger.info(f"[{base}] 二次收信超时，走网页收信（仍保留 user={user}）")
                     try:
-                        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ms_alias_manager"))
+                        sys.path.insert(0, "/root/ms_alias_manager")
                         from ms_webmail import fetch_otp_web
-                        ok_w, otp, detail_w = fetch_otp_web(base, password, "duckduckgo.com", wait_s=120, started_at=signup_issued_at)
+                        ok_w, otp, detail_w = fetch_otp_web(base, password, "duckduckgo.com",
+                                                            wait_s=120, started_at=signup_issued_at)
                         if not ok_w or not otp:
                             raise TimeoutError(f"网页收信也失败: {detail_w}")
                     except Exception as e:
@@ -677,8 +695,12 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                 last_err = f"access_token 空: {str(d)[:120]}"
                 break
             duck_pool.bind_mailbox_upsert(reg_email, "outlook", password)
-            duck_pool.db_add_account(user, reg_email, at)
+            # 2026-09-27b：母号指纹绑定——保存实际注册会话指纹（http 可能被重建，取当前实例）
+            _reg_fp = getattr(http, "_imp", "") if getattr(http, "_cc", None) is not None else ""
+            duck_pool.db_add_account(user, reg_email, at, _reg_fp)
             duck_pool.attempt_record(user, reg_email, "done", proxy, "outlook")
+            # 标记别名为 used，防止重复使用（在 outlook_aliases 里）。
+            # 条件含 in_use：面板消费端已先原子认领（ready→in_use），否则内部标记必然 rowcount=0
             conn_mark = None
             try:
                 conn_mark = sqlite3.connect(DB, timeout=30)
@@ -686,7 +708,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                     "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
                     (reg_email,))
                 if cur.rowcount != 1:
-                    raise RuntimeError("别名状态不是 ready/in_use，拒绝标记为 used")
+                    raise RuntimeError("别名状态不是 ready，拒绝标记为 used")
                 conn_mark.commit()
             except Exception as e:
                 logger.warning(f"[{base}] 注册已入库，但标记别名 used 失败，待恢复: {type(e).__name__}: {e}")

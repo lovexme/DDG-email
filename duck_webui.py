@@ -314,7 +314,8 @@ def _gen_addresses_wrapper(task: Task, count: int):
     accounts = conn.execute(
         "SELECT a.username, a.access_token, "
         "COALESCE((SELECT count(*) FROM addresses ad "
-        "          WHERE ad.username=a.username AND ad.created_at LIKE ?),0) AS today_cnt "
+        "          WHERE ad.username=a.username AND ad.created_at LIKE ?),0) AS today_cnt, "
+        "COALESCE(a.fingerprint,'') AS fingerprint "
         "FROM accounts a "
         "WHERE a.access_token != '' AND (a.status IS NULL OR a.status='' OR a.status='ok') "
         "AND (a.addr_cooldown_until IS NULL OR a.addr_cooldown_until=0 "
@@ -347,8 +348,9 @@ def _gen_addresses_wrapper(task: Task, count: int):
     def _worker(acct, px):
         if task.stop_event.is_set():
             return
-        u, at, _ = acct
-        http = _HTTP(px.replace("socks5://", "socks5h://"))
+        u, at, _, fp = acct
+        # 2026-09-27b：子号生成复用母号注册指纹（无=老号回退随机）
+        http = _HTTP(px.replace("socks5://", "socks5h://"), imp=(fp or None))
         local_ok = 0
         dup_same = 0
         fail_reason = ""
@@ -742,12 +744,14 @@ def api_accounts(page: int = 1, page_size: int = 25):
     conn = _db()
     total = conn.execute("SELECT count(*) FROM accounts").fetchone()[0]
     rows = conn.execute(
-        "SELECT username, email, access_token, created_at, COALESCE(status,'') FROM accounts "
+        "SELECT username, email, access_token, created_at, COALESCE(status,''), "
+        "COALESCE(fingerprint,'') FROM accounts "
         "ORDER BY created_at DESC LIMIT ? OFFSET ?",
         (page_size, (page - 1) * page_size)).fetchall()
     # conn 由线程本地管理，无需 close
     items = [{"username": r[0], "bind_email": r[1],
-              "at_len": len(r[2] or ""), "created_at": r[3], "status": r[4]} for r in rows]
+              "at_len": len(r[2] or ""), "created_at": r[3], "status": r[4],
+              "fingerprint": r[5] or ""} for r in rows]
     return {"ok": True, "total": total, "page": page,
             "page_size": page_size, "items": items}
 
@@ -798,20 +802,23 @@ def api_accounts_check(req: AcctCheckReq):
         results = {}
         for i, u in enumerate(us):
             row = conn.execute(
-                "SELECT access_token, COALESCE(status,''), COALESCE(addr_cooldown_until,0) "
+                "SELECT access_token, COALESCE(status,''), COALESCE(addr_cooldown_until,0), "
+                "COALESCE(fingerprint,'') "
                 "FROM accounts WHERE username=?", (u,)).fetchone()
             if not row or not row[0]:
                 results[u] = {"status": "bad", "detail": "无 token"}
                 continue
             old_st = row[1]
             cooldown_until = row[2] or 0
+            fp = row[3]
             # 子号冷却中：直接跳过（次日 0 点自动恢复），不消耗额度也不误标
             if cooldown_until > time.time():
                 results[u] = {"status": old_st or "unknown", "detail": "子号冷却中（额度满，次日恢复）"}
                 continue
             px = proxies[i % len(proxies)].replace("socks5://", "socks5h://")  # 轮换出口
             try:
-                http = duck_pool._HTTP(px)
+                # 2026-09-27b：测活产号复用母号注册指纹（无=老号回退随机）
+                http = duck_pool._HTTP(px, imp=(fp or None))
                 code, d = duck_pool.api_generate_address(http, row[0])
                 if code in (200, 201) and d.get("address"):
                     st, detail = "ok", "正常"
