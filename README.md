@@ -6,13 +6,13 @@ DDG (duck.com) 邮箱批量注册 + 接码池。注册 DDG 账号，通过绑定
 
 | 文件 | 说明 |
 |---|---|
-| `duck_pool.py` | 核心库：DDG 注册、鸭子验证码识别（mmge 视觉 + KB 知识库）、CF/Outlook/Hotmail/iCloud 收发信、母号指纹绑定 |
+| `duck_pool.py` | 核心库：DDG 注册、鸭子验证码识别（视觉模型 + KB 知识库）、CF/Outlook/Hotmail/iCloud 收发信、母号指纹绑定 |
 | `duck_webui.py` | WebUI 服务 (FastAPI, 端口 5910)：账号/地址/任务/配置/提号/号池 API |
 | `duck_webui.html` | 前端页面（配置、代理池管理、任务、收件箱抽屉、Hotmail/iCloud 台账） |
 | `plus_register_batch.py` | Outlook +tag 分裂母号 / 正式别名注册批量脚本 |
-| `chain_proxy.py` | 本地 SOCKS5 链式转发器（本机→hy2→udealproxy 住宅出口） |
+| `chain_proxy.py` | 本地 SOCKS5 链式转发器（本机→境外节点→住宅出口） |
 | `harvest_captcha.py` | 验证码主动收割器（触发挑战不创建账号，攒训练样本） |
-| `label_samples.py` | 用 mmge 视觉模型批量标注样本工具 |
+| `label_samples.py` | 用视觉模型批量标注样本工具 |
 | `probe_proxies.py` | 出口可用性探测（dry_run 不耗配额） |
 | `import_to_panel.py` | 把注册成功的 duck 账号导入 GPT Outlook Register 面板 registered 表 |
 | `README.md` | 本说明 |
@@ -23,7 +23,9 @@ DDG (duck.com) 邮箱批量注册 + 接码池。注册 DDG 账号，通过绑定
 pip install fastapi uvicorn pydantic curl_cffi pyyaml requests
 ```
 
-`curl_cffi` 用于 socks5h 代理请求（DDG 注册必须走代理，且提供真实 Chrome TLS 指纹 impersonate）；`pyyaml` 读 mmge key（`~/.hermes/config.yaml` 的 `custom_providers` 里 name=mmge 的 api_key）。`requests` 用于 CF Worker / iCloud relay 收发信。
+`curl_cffi` 用于 socks5h 代理请求（DDG 注册必须走代理，且提供真实 Chrome TLS 指纹 impersonate）；`pyyaml` 读视觉识别服务凭据。`requests` 用于 CF Worker / iCloud relay 收发信。
+
+视觉识别服务（鸭子验证码判定）的 `base` / `model` / `api_key` 可在 `duck_webui.json` 的 `vision` 字段配置；留空则使用代码内置默认（可用任意 OpenAI 兼容视觉接口，或自建本地模型服务）。
 
 ## 启动
 
@@ -77,7 +79,7 @@ WantedBy=multi-user.target
 
 挑战流程：signup 返回 `401 rc` → 下载 9 张 tile → 视觉模型判定每张是否有鸭子 → 提交 ca（按 tile 原始顺序）。
 
-- 识别默认 **agnes-3.0-flash 双票**（`solve_captcha` 内可改模型）
+- 识别默认 **视觉模型双票**（`solve_captcha` 内可改模型）
 - **tid 知识库**（`samples/tid_kb.json`）：每个 tile id 跨挑战累积投票；挑战通过（DDG 接受答案）后 `mark_captcha_ok` 回灌真值（权重 +5），KB 命中直接判定不调模型——越跑越准、越省调用
 - **产号成功率关键修复**（都在这版）：
   - ca 必须按 `cp` 原始 tile 顺序重建（并发完成顺序 ≠ tile 顺序，DDG 按序校验）
@@ -100,7 +102,7 @@ WantedBy=multi-user.target
 python3 chain_proxy.py --listen-port 1099 --hop1 127.0.0.1:1080
 ```
 
-监听本地 SOCKS5，内部自动两级链：本机 → hy2(1080 独角鲸境外 VM) → udealproxy 住宅代理（每次新连接换住宅 IP）。把 `socks5://127.0.0.1:1099` 加进代理池即可用。udealproxy 凭据写在文件顶部（`UP_USER`/`UP_PASS`）。DDG 注册必须走这种境外住宅出口（国内直连被墙 + 机房 IP 被限号）。
+监听本地 SOCKS5，内部自动两级链：本机 → 境外节点 → 住宅代理（每次新连接换住宅 IP）。把 `socks5://127.0.0.1:1099` 加进代理池即可用。住宅代理凭据写在文件顶部（`UP_USER`/`UP_PASS`）。DDG 注册必须走这种境外住宅出口（国内直连被墙 + 机房 IP 被限号）。
 
 ## 收割训练样本（harvest_captcha.py）
 
@@ -108,7 +110,7 @@ python3 chain_proxy.py --listen-port 1099 --hop1 127.0.0.1:1080
 python3 harvest_captcha.py --proxy socks5://127.0.0.1:1099 --rounds 50 --sleep 8
 ```
 
-原理：signup 返回 401 rc 时账号**未创建、不耗配额**，只有提交正确 ca 才 created。收割器反复触发挑战 → 下载 9 tiles → mmge 标注 → 落盘 → 故意不提交 → 换 user 继续。每轮新住宅 IP，DDG 几乎无感。攒的数据可直接喂 KB/训分类器。
+原理：signup 返回 401 rc 时账号**未创建、不耗配额**，只有提交正确 ca 才 created。收割器反复触发挑战 → 下载 9 tiles → 视觉模型标注 → 落盘 → 故意不提交 → 换 user 继续。每轮新住宅 IP，DDG 几乎无感。攒的数据可直接喂 KB/训分类器。
 
 ## 配置 (duck_webui.json)
 
