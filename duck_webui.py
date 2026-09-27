@@ -2303,21 +2303,45 @@ def api_proxies_delete(url: str):
 
 @app.post("/api/proxies/check")
 def api_proxies_check():
-    """立即检测所有启用代理（失效禁用 1h）。锁外检测 + 短锁回写。"""
+    """立即检测所有启用代理（含白名单；never_disable 只报状态不禁用）。
+
+    返回每行结果 {url, ok, latency_ms, ip, error, skipped} 供前端逐行展示。
+    """
     with CONFIG_LOCK:
         cfg = load_config()
         now = time.time()
         targets = [p.get("url") for p in cfg.get("proxies") or []
                    if isinstance(p, dict) and p.get("enabled", True)
-                   and not p.get("never_disable")          # 2026-09-27: 白名单跳过（与 _proxy_loop 对齐）
                    and not (p.get("disabled_until", 0) or 0) > now]
-    results = [(url, check_proxy_ok(url)) for url in targets]
+    # 锁外并行检测（每代理不串行阻塞；白名单也测，只是禁用策略不同）
+    import concurrent.futures as _cf
+    def _one(url: str) -> dict:
+        nd = False
+        with CONFIG_LOCK:
+            for p in proxy_pool():
+                if p.get("url") == url:
+                    nd = bool(p.get("never_disable"))
+                    break
+        t0 = time.time()
+        try:
+            ip = _proxy_exit_ip(url)
+            ok = check_proxy_ok(url)
+            return {"url": url, "ok": ok, "latency_ms": int((time.time() - t0) * 1000),
+                    "ip": ip, "never_disable": nd, "error": ""}
+        except Exception as e:
+            return {"url": url, "ok": False, "latency_ms": int((time.time() - t0) * 1000),
+                    "ip": "", "never_disable": nd, "error": str(e)[:150]}
+    results = []
+    with _cf.ThreadPoolExecutor(max_workers=min(10, max(1, len(targets)))) as ex:
+        for r in ex.map(_one, targets):
+            results.append(r)
     with CONFIG_LOCK:
         cfg = load_config()
         now = time.time()
         changed = False
         lines = []
-        for url, ok in results:
+        for item in results:
+            url, ok = item["url"], item["ok"]
             for p in cfg.get("proxies") or []:
                 if isinstance(p, dict) and p.get("url") == url:
                     # 快照到回写期间被并发禁用 → 保留禁用，只刷检测时间
@@ -2326,10 +2350,12 @@ def api_proxies_check():
                         changed = True
                         continue
                     p["last_check"] = now
-                    if ok:
+                    if ok or p.get("never_disable"):
+                        # 白名单：检测失败也不禁用（住宅链失败不代表出口死）
                         p["disabled_until"] = 0
-                        p["last_result"] = "正常"
-                        lines.append(f"{url} ✅")
+                        p["last_result"] = f"{item['ip'] or '?'} {item['latency_ms']}ms 正常" if ok else f"{item['ip'] or '?'} 检测失败(白名单不禁用)"
+                        lines.append(f"{url} ✅ {item['ip'] or '?'} {item['latency_ms']}ms" if ok
+                                     else f"{url} ⚠️ 白名单检测失败")
                     else:
                         p["disabled_until"] = now + 3600
                         p["fail_reason"] = "连通失败"
@@ -2338,7 +2364,20 @@ def api_proxies_check():
                     changed = True
         if changed:
             save_config(cfg)
-    return {"ok": True, "results": lines}
+    return {"ok": True, "results": results, "lines": lines}
+
+
+def _proxy_exit_ip(url: str) -> str:
+    """查代理出口 IP（失败返回空串，不阻塞检测）。"""
+    import requests
+    norm = url.replace("socks5://", "socks5h://")
+    try:
+        r = requests.get("http://ip-api.com/json/?fields=query,country",
+                         proxies={"http": norm, "https": norm}, timeout=8)
+        d = r.json()
+        return f"{d.get('query', '')}" + (f" {d.get('country','')}" if d.get("country") else "")
+    except Exception:
+        return ""
 
 
 class ProxyDisableReq(BaseModel):

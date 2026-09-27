@@ -871,9 +871,24 @@ async function addProxies(){
   $('#pxInput').value = ''; loadProxies();
 }
 async function checkProxies(){
-  $('#pxInfo').textContent = '检测中…';
+  $('#pxInfo').textContent = '检测中…（并行检测，稍候）';
   const d = await post('/api/proxies/check', {});
-  if (d.ok && d.results) $('#pxInfo').textContent = d.results.join(' | ');
+  if (!d.ok){ $('#pxInfo').textContent = '检测失败: ' + (d.detail||d.text||''); loadProxies(); return; }
+  const rs = d.results || [];
+  if (!rs.length){
+    toast('没有可检测的代理（全部禁用中？）');
+  } else {
+    const okN = rs.filter(r => r.ok).length;
+    const lines = rs.map(r => {
+      const tag = r.ok ? '✅' : (r.never_disable ? '⚠️' : '❌');
+      return `${tag} ${r.url} ${r.ip ? '(' + r.ip + ')' : ''} ${r.latency_ms}ms${r.error ? ' ' + r.error : ''}`;
+    });
+    toast(`检测完成：${okN}/${rs.length} 可用`);
+    $('#pxInfo').textContent = lines.join(' | ');
+    // 用延迟让 toast 可读，随后 loadProxies 刷新 summary
+    setTimeout(loadProxies, 800);
+    return;
+  }
   loadProxies();
 }
 async function delProxy(u){
