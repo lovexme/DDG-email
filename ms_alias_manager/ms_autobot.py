@@ -24,7 +24,7 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from config import RECOVERY_EMAIL, RECOVERY_EMAIL_POOL, recovery_email_for  # 恢复邮箱单一配置源
+from config import RECOVERY_EMAIL, RECOVERY_EMAIL_POOL, recovery_email_for  # 恢复邮箱单一配置源 + 动态轮换
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flock_utils  # 跨进程文件锁（恢复邮箱取码串行）
 
@@ -43,10 +43,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
 # duck_pool 路径（用于读恢复邮箱验证码）
-HERE = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(HERE)
-DUCK_POOL_DIR = REPO_ROOT
-READ_CODE_SCRIPT = os.path.join(HERE, "read_ms_code.py")  # 独立读码脚本
+DUCK_POOL_DIR = "/root/duck_pool"
+READ_CODE_SCRIPT = "/root/ms_alias_manager/read_ms_code.py"  # 独立读码脚本
 
 
 def gen_alias_prefix(base: str) -> str:
@@ -89,7 +87,7 @@ USED_CODES_FILE = "/tmp/ms_used_codes.txt"
 def _get_inbox_latest_ts(email: str = "") -> str:
     """查恢复邮箱收件箱最新邮件时间（ISO），作为发码前基线。email 空=回退 RECOVERY_EMAIL。"""
     try:
-        args = ["python3", os.path.join(HERE, "inbox_latest_ts.py")]
+        args = ["python3", "/root/ms_alias_manager/inbox_latest_ts.py"]
         if email:
             args.append(email)
         out = subprocess.run(
@@ -143,7 +141,7 @@ def _launch(proxy: str = "", email: str = "", exit_country: str = ""):
     except Exception:
         # launch 失败必须立即 stop：否则 dispatcher greenlet 的 loop 留在当前线程
         # running 状态，同线程下一次 sync_playwright().start() 会误报
-        # "Sync API inside the asyncio loop"（实测无 DISPLAY 时稳定复现）
+        # "Sync API inside the asyncio loop"（实测 5910 无 DISPLAY 时稳定复现）
         try:
             p.stop()
         except Exception:
@@ -299,10 +297,23 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                 dbg("恢复邮箱锁超时，跳过本轮")
                 continue
             try:
+                # 2026-09-27c：Enter your code 页的掩码匹配——微软把码发到目标账号绑定的恢复邮箱
+                # （旧池如 allisonvargas871***），不是池随机分配的 recovery_email；先提取掩码匹配候选池。
+                read_email = recovery_email
+                mask_m2 = re.search(r"(?:we sent to|Send a code to|code to)\s+([A-Za-z0-9._-]+)", body)
+                if mask_m2:
+                    _mp = mask_m2.group(1).lower()
+                    for _c2 in [RECOVERY_EMAIL] + list(RECOVERY_EMAIL_POOL):
+                        if _c2.lower().startswith(_mp):
+                            read_email = _c2
+                            dbg(f"Enter-code 掩码 {_mp}***** 匹配读码邮箱 {read_email}")
+                            break
+                    else:
+                        dbg(f"Enter-code 掩码 {_mp}***** 无匹配候选，沿用 recovery_email={read_email}")
                 code = ""
-                since = _get_inbox_latest_ts(recovery_email)
+                since = _get_inbox_latest_ts(read_email)
                 for _ in range(6):
-                    code = _read_code(last_code, since, recovery_email)
+                    code = _read_code(last_code, since, read_email)
                     if code:
                         last_code = code
                         break
@@ -317,11 +328,11 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
                             b.click()
                             dbg("点击 Resend code")
                             time.sleep(6)
-                            since = _get_inbox_latest_ts(recovery_email)
+                            since = _get_inbox_latest_ts(read_email)
                     except Exception:
                         pass
                     for _ in range(10):
-                        code = _read_code(last_code, since, recovery_email)
+                        code = _read_code(last_code, since, read_email)
                         if code:
                             last_code = code
                             break
@@ -375,7 +386,7 @@ def _handle_login_and_security(page, email: str, password: str) -> bool:
             # 非短信/Authenticator）。关键：掩码目标 = 账号已登记的恢复邮箱（如 ja*****），
             # 不一定是我们轮换分配的 recovery_email！提取掩码 → 从候选池找前缀匹配的读码邮箱；无匹配不盲读。
             dbg("Almost there 超时未跳转，尝试发码到页面掩码对应的恢复邮箱")
-            mask_m = re.search(r"Send a code to\s+([A-Za-z0-9._-]+)\*+", body)
+            mask_m = re.search(r"Send a code to\s+([A-Za-z0-9._-]+)", body)
             mask_prefix = (mask_m.group(1) if mask_m else "").lower()
             read_email = recovery_email
             if mask_prefix:
