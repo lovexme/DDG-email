@@ -282,10 +282,20 @@ def _set_alias_creation_state(base: str, alias: str, state: str) -> None:
 
 def _register_one_wrapper(task: Task, proxy: str, mail_source: str):
     try:
-        duck_pool.register_one(proxy.replace("socks5://", "socks5h://"),
-                               mail_source=mail_source)
+        res = duck_pool.register_one(proxy.replace("socks5://", "socks5h://"),
+                                     mail_source=mail_source)
         task.add_log(f"✅ {proxy} 注册成功")
         task.bump(ok=1, done=1)
+        # 2026-09-28：注册成功≠转发启用。注册后自动验证转发（163 发测试信 →
+        # 读绑定箱确认到达 → forwarding_enabled=1 才可提号），空壳号不打标防烧号。
+        try:
+            import verify_forwarding as _vf
+            vr = _vf.verify_one(res.get("user", ""))
+            task.add_log(f"  转发验证: {vr.get('detail', '?')}")
+            if not vr.get("enabled"):
+                task.add_log("  ⚠️ 该号转发未启用，地址不会被提号（空壳防烧号）")
+        except Exception as ve:
+            task.add_log(f"  [!] 转发验证失败(不影响注册): {str(ve)[:120]}")
     except Exception as e:
         msg = str(e)
         task.add_log(f"[!] {proxy} 失败: {msg[:160]}")

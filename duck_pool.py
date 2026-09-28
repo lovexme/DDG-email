@@ -2563,8 +2563,16 @@ def cmd_register(args) -> None:
             px = proxies[(i * 3 + attempt) % len(proxies)]
             logger.info(f"\n===== 注册账号 {i+1}/{n}  出口={px}  邮箱={mail_source} =====")
             try:
-                register_one(px, mail_source=mail_source)
+                res = register_one(px, mail_source=mail_source)
                 ok += 1
+                # 2026-09-28：注册后自动验证转发启用（治本：只打标真启用号）
+                if getattr(args, "verify_fwd", False) and isinstance(res, dict):
+                    try:
+                        import verify_forwarding as _vf
+                        vr = _vf.verify_one(res.get("user", ""))
+                        logger.info(f"  转发验证: {vr.get('detail', '?')}")
+                    except Exception as ve:
+                        logger.warning(f"  转发验证失败(不影响注册): {ve}")
                 break
             except Exception as e:
                 last_err = str(e)
@@ -2648,6 +2656,8 @@ def main() -> None:
                    help="绑定邮箱来源：cf=Cloudflare自建(默认)，outlook=Outlook号池，hotmail=Hotmail号池，icloud=iCloud隐藏邮箱")
     r.add_argument("--proxies", nargs="*",
                    help="出口代理列表（轮换），默认 [1080, 1091, 1084, 7890]")
+    r.add_argument("--verify-fwd", action="store_true",
+                   help="注册后自动验证转发启用（163发测试信→读绑定箱，真启用才打标可提号）")
     r.set_defaults(func=cmd_register)
 
     a = sub.add_parser("addresses", help="给账号生成私密地址")
