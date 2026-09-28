@@ -81,6 +81,9 @@ UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
 def _ua_for(imp: str) -> str:
     """按 impersonate 指纹生成匹配 UA（Windows/Mac 桌面，不用 Android 旧 UA）。"""
     try:
+        if imp == "chrome_android":
+            # 移动 Chrome TLS 指纹必须配 Android Chrome UA（DDG 官方默认 UA 放行）
+            return UA
         if imp.startswith("chrome"):
             ver = imp.replace("chrome", "")
             return (f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -206,7 +209,8 @@ class _HTTP:
     imp 参数：指定固定 TLS 指纹（母号绑定时用），None/非法时按 DUCK_FINGERPRINTS 随机。
     """
 
-    def __init__(self, proxy: str, imp: Optional[str] = None):
+    def __init__(self, proxy: str, imp: Optional[str] = None, ja3: Optional[str] = None,
+                 akamai: Optional[str] = None):
         self.proxy = proxy
         self._cc = None
         try:
@@ -218,26 +222,49 @@ class _HTTP:
             # 2026-09-27：白名单校验 DUCK_FINGERPRINTS，非法值丢弃，空列表回退默认。
             # 2026-09-27b：imp 参数支持母号指纹绑定——子号生成复用母号注册指纹。
             _SUPPORTED_FP = {
-                "chrome110", "chrome116", "chrome120", "chrome124", "chrome131", "chrome136",
-                "firefox133", "edge101", "safari17_0", "safari18_0",
+                "chrome99", "chrome100", "chrome101", "chrome104", "chrome107",
+                "chrome110", "chrome116", "chrome119", "chrome120", "chrome123",
+                "chrome124", "chrome126", "chrome127", "chrome128", "chrome131",
+                "chrome133", "chrome136", "chrome137", "chrome138", "chrome141",
+                "firefox99", "firefox100", "firefox101", "firefox102", "firefox104",
+                "firefox105", "firefox106", "firefox108", "firefox109", "firefox110",
+                "firefox117", "firefox120", "firefox123", "firefox128", "firefox133",
+                "firefox136",
+                "edge99", "edge101", "edge122", "edge127", "edge131",
+                "safari15_3", "safari15_5", "safari17_0", "safari17_2",
+                "safari17_4_1", "safari18_0", "safari18_1",
+                "chrome_android",
             }
             _FP_RAW = os.environ.get(
                 "DUCK_FINGERPRINTS",
-                "chrome110,chrome116,chrome120,chrome124,chrome131,chrome136,firefox133,edge101,safari17_0,safari18_0",
+                "chrome99,chrome100,chrome101,chrome104,chrome107,chrome110,chrome116,"
+                "chrome119,chrome120,chrome123,chrome124,chrome126,chrome127,chrome128,"
+                "chrome131,chrome133,chrome136,chrome137,chrome138,chrome141,"
+                "firefox99,firefox100,firefox101,firefox102,firefox104,firefox105,"
+                "firefox106,firefox108,firefox109,firefox110,firefox117,firefox120,"
+                "firefox123,firefox128,firefox133,firefox136,"
+                "edge99,edge101,edge122,edge127,edge131,"
+                "safari15_3,safari15_5,safari17_0,safari17_2,safari17_4_1,safari18_0,safari18_1,"
+                "chrome_android",
             )
             _FP = [x.strip() for x in _FP_RAW.split(",") if x.strip() and x.strip() in _SUPPORTED_FP]
             if not _FP:
                 _FP = sorted(_SUPPORTED_FP)
                 logger.warning("[fp] DUCK_FINGERPRINTS 无效或为空，回退默认白名单")
             try:
-                if imp and imp in _SUPPORTED_FP:
+                if ja3:
+                    # 2026-09-28 自定义 JA3：不克隆公开指纹（已在 DDG 黑名单），
+                    # 用浏览器合理变体。akamai 可配 h2 指纹，缺省时同上可能暴露 curl h2。
+                    self._imp = "custom-ja3"
+                    self._cc = cr.Session(ja3=ja3, akamai=akamai) if akamai else cr.Session(ja3=ja3)
+                elif imp and imp in _SUPPORTED_FP:
                     self._imp = imp   # 母号绑定：固定使用注册指纹
                 elif imp:
                     logger.warning("[fp] 指定指纹 %s 不在白名单，回退随机", imp)
                     self._imp = random.choice(_FP)
                 else:
                     self._imp = random.choice(_FP)
-                self._cc = cr.Session(impersonate=self._imp)
+                    self._cc = cr.Session(impersonate=self._imp)
             except Exception:
                 try:
                     self._imp = "chrome124"
@@ -245,7 +272,12 @@ class _HTTP:
                 except Exception:
                     self._imp = "chrome120"
                     self._cc = cr.Session(impersonate="chrome120")
-            self._ua = _ua_for(self._imp)
+            if ja3:
+                # 自定义 JA3 配 Chrome 桌面 UA（UA↔TLS 一致性）
+                self._ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            else:
+                self._ua = _ua_for(self._imp)
             if proxy:
                 self._cc.proxies = {
                     "http": proxy.replace("socks5://", "socks5h://"),
@@ -2533,10 +2565,10 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
             st = conn.execute("SELECT stage FROM attempts WHERE username=?", (user,)).fetchone()
             if st and st[0] == "done":
                 raise
-            if isinstance(e, TimeoutError) or "超时" in str(e) or "timeout" in str(e).lower():
-                attempt_record(user, email, "wait_mail", proxy, mail_source)
-            else:
-                attempt_record(user, email, "failed", proxy, mail_source)
+            # 2026-09-28 修复：确认信无 resend 机制，等信超时 = 一次性死账号
+            # （邮箱已绑定 signup 但无法验证），恢复只会干等 300s 循环空耗。
+            # 一律标 failed 释放注册 slot；不要留 wait_mail 给恢复逻辑。
+            attempt_record(user, email, "failed", proxy, mail_source)
         raise
     finally:
         for session in (http, mail_http):
@@ -2551,6 +2583,18 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
 def cmd_register(args) -> None:
     n = args.count or 1
     mail_source = args.mail_source or "cf"
+    # 2026-09-28 修复：wait_mail/signup_created 半成品没有 resend 机制（DDG 不会
+    # 重发确认信），恢复只会干等 300s。起批前把死半成品标 failed，避免注册 slot
+    # 被同一半成品循环消耗（实测 3/3 全烧在同一半成品上）。
+    try:
+        _db().execute(
+            "UPDATE attempts SET stage='failed', updated_at=? "
+            "WHERE stage IN ('wait_mail','signup_created')",
+            (time.strftime("%Y-%m-%d %H:%M:%S"),))
+        _db().commit()
+        logger.info("[register] 已清理 wait_mail/signup_created 死半成品（无 resend 机制）")
+    except Exception as ce:
+        logger.warning(f"[register] 半成品清理失败(不影响注册): {ce}")
     # 默认走住宅链 1099（业务约定）；用户显式 --proxy 时以其为准
     if getattr(args, "proxy", None) and args.proxy != PROXY_DEFAULT:
         proxies = [args.proxy]
