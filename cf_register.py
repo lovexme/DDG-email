@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """cf_register.py — DDG 母号批量注册（最终定案方案）
-CF tztnmoz 自建域每注册新建唯一邮箱（1081读信） + curl_cffi chrome110 + 1099 住宅
+CF 自建域每注册新建唯一邮箱（1081读信） + curl_cffi chrome110 + 1099 住宅
 全链路：CF新邮箱 → dry_run → signup(+验证码) → 确认信(1s) → verify → dashboard(取user.access_token) → 存库 → 可产子号
 带网络重试（1099 住宅间歇抖动）。用法: python3 cf_register.py --count 10
 """
@@ -72,20 +72,20 @@ def _register_once(idx, email, user, ip):
     if code == 401 and isinstance(d, dict) and d.get("error", "").startswith("rc"):
         cp = d["c"]["cp"]; tiles = cp.split("-")
         imgs = [s.get(f"{BASE}/assets/anomaly/images/challenge/{t}.jpg").content for t in tiles]
-        mmge = duck_pool._HTTP("")
+        vision = duck_pool._HTTP("")
         labels = {}
         for tid, img in zip(tiles, imgs):
             kb = duck_pool._tid_kb_vote(tid)
             if kb is not None: labels[tid] = kb; continue
             votes = []
             for _ in range(2):
-                ans = duck_pool._mmge_ask(mmge, base64.b64encode(img).decode(),
+                ans = duck_pool._vision_ask(vision, base64.b64encode(img).decode(),
                           duck_pool.DUCK_QUESTION, model=duck_pool._vision_model()).strip()
                 vv = duck_pool._parse_duck_ans(ans)
                 if vv >= 0: votes.append(vv)
             final = 1 if sum(votes) >= 2 else 0
             duck_pool._tid_kb_record(tid, final); labels[tid] = final
-        mmge.close()
+        vision.close()
         ca = "-".join(t for t in tiles if labels.get(t) == 1)
         code, d = signup(ca=ca, cp=cp)
     if code != 200 or d.get("status") != "created":

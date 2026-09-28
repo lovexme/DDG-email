@@ -298,7 +298,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="hd"><span class="idx">F-05</span><h2>反向别名生成</h2><span class="tip">duck 私有地址 → 转发收件人</span></div>
     <div class="bd">
       <div class="frow">
-        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@rs-hub.com"></div>
+        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@example.com"></div>
         <div class="field"><label>duck 用户名 <b>aliasDuckUser</b></label><input type="text" id="aliasDuckUser" class="input-m" value="duckabc12345"></div>
         <button class="btn" onclick="genAlias()">生成</button>
         <div class="muted" style="flex:1;min-width:220px;margin-top:6px" id="aliasResult"></div>
@@ -534,11 +534,11 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     </div>
 
     <div class="sec">
-      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用代码内置默认（mmge）</span></div>
+      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用代码内置默认（vision）</span></div>
       <div class="bd">
         <div class="frow">
           <div class="field" style="flex:2;min-width:240px"><label>Base URL <b>cfgVisionBase</b></label><input type="text" id="cfgVisionBase" class="input-m" style="width:100%" placeholder="http://x.x.x.x:3000/v1"></div>
-          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="agnes-3.0-flash"></div>
+          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="vision-model"></div>
         </div>
         <div class="frow" style="margin-top:12px">
           <div class="field" style="flex:2;min-width:240px"><label>API Key <b>cfgVisionKey</b></label><input type="password" id="cfgVisionKey" class="input-m" style="width:100%" placeholder="由配置回填"></div>

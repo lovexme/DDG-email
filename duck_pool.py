@@ -8,7 +8,7 @@ duck_pool.py — DuckDuckGo Email Protection 邮箱池自动化
 流程（每账号）:
   1. dry_run 预检 user/email
   2. POST /api/auth/signup  → 触发 rc 鸭子 captcha
-  3. 下载 9 张 tile → mmge(agnes-3.0-flash) 视觉识别鸭子 → 提交 ca/cp → status=created
+  3. 下载 9 张 tile → vision(vision-model) 视觉识别鸭子 → 提交 ca/cp → status=created
   4. 轮询收件箱拿确认邮件 → 提取 OTP passphrase
   5. GET /api/email/verify?otp=..&user=.. → token
   6. GET /api/email/dashboard → access_token（长期）
@@ -104,17 +104,17 @@ def _ua_for(imp: str) -> str:
     except Exception:
         pass
     return UA
-MMGE_BASE = "http://121.43.185.215:3000/v1"
-MMGE_MODEL = "agnes-3.0-flash"
+VISION_BASE = os.environ.get("VISION_BASE", "https://vision-gateway.example.com/v1")
+VISION_MODEL = os.environ.get("VISION_MODEL", "vision-model")
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 
 # Cloudflare 域名邮箱（自建 worker，稳定可控）
-CF_API_URL = "https://cf-temp-mail-101122.101122xyz.workers.dev"
+CF_API_URL = os.environ.get("CF_API_URL", "https://your-cf-worker.example.workers.dev")
 CF_ADMIN_TOKEN = "cfadmin"
-# 2026-09-27：默认域名对齐实际验证过的绑定池（glbgd.com/tztnmoz.com），
-# 避免无配置时新绑定邮箱落在 rs-hub.com 导致 DDG 静默拒发。
-CF_DOMAIN = "tztnmoz.com"
-CF_PROXY = "socks5h://127.0.0.1:1081"  # 1080 独角鲸挂(09-24)，统一走健康 hy2 1081
+# 2026-09-27：默认域名对齐实际验证过的绑定池（自有 CF 域，可配置），
+# 避免无配置时新绑定邮箱落在被 DDG 标记的临时域导致静默拒发。
+CF_DOMAIN = os.environ.get("CF_DOMAIN", "your-domain.example")
+CF_PROXY = "socks5h://127.0.0.1:1081"  # 1080 出口异常时统一走健康 hy2 1081
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
 # Hotmail 号池（2026-09-27 新增，替代 fmail/Temp-Mail）：hotmail 专属域。
@@ -172,33 +172,42 @@ def _vision_cfg() -> dict:
         return {"base": "", "model": "", "api_key": ""}
 
 def _vision_base() -> str:
-    return _vision_cfg()["base"] or MMGE_BASE
+    return _vision_cfg()["base"] or VISION_BASE
 
 def _vision_model() -> str:
-    return _vision_cfg()["model"] or MMGE_MODEL
+    return _vision_cfg()["model"] or VISION_MODEL
 
-_mmge_key_cache: Optional[str] = None
-_mmge_key_lock = threading.Lock()
+_vision_key_cache: Optional[str] = None
+_vision_key_lock = threading.Lock()
 
 
-def _mmge_key() -> str:
-    # 面板配置优先（实时）；未填时回退 config.yaml 的 mmge provider
+def _vision_key() -> str:
+    # 面板配置优先（实时）；未填时回退 VISION_API_KEY 环境变量 / 通用配置文件
     vk = _vision_cfg()["api_key"]
     if vk:
         return vk
-    global _mmge_key_cache
-    if _mmge_key_cache:
-        return _mmge_key_cache
-    with _mmge_key_lock:
-        if _mmge_key_cache:
-            return _mmge_key_cache
-        with open(os.path.expanduser("~/.hermes/config.yaml")) as f:
-            cfg = yaml.safe_load(f)
-        for p in cfg.get("custom_providers", []):
-            if p.get("name") == "mmge":
-                _mmge_key_cache = p.get("api_key", "")
-                return _mmge_key_cache
-        raise RuntimeError("config.yaml 中未找到 mmge provider")
+    global _vision_key_cache
+    if _vision_key_cache:
+        return _vision_key_cache
+    with _vision_key_lock:
+        if _vision_key_cache:
+            return _vision_key_cache
+        k = os.environ.get("VISION_API_KEY", "")
+        if k:
+            _vision_key_cache = k
+            return k
+        cfg_path = os.environ.get("VISION_CONFIG_PATH", "~/.config/vision-gateway.yaml")
+        try:
+            import yaml
+            with open(os.path.expanduser(cfg_path)) as f:
+                cfg = yaml.safe_load(f) or {}
+            k = cfg.get("api_key", "")
+            if k:
+                _vision_key_cache = k
+                return k
+        except Exception:
+            pass
+        raise RuntimeError("VISION_API_KEY 未配置（视觉识别网关 API key）")
 
 
 # ---------- 网络层（curl_cffi，支持 http / socks5h 代理） ----------
@@ -1116,13 +1125,13 @@ def api_generate_address(http: _HTTP, at: str) -> tuple[int, dict]:
                     headers={"Authorization": f"Bearer {at}"})
 
 
-# ---------- captcha 视觉识别（mmge agnes-3.0-flash） ----------
+# ---------- captcha 视觉识别（vision vision-model） ----------
 
 def save_captcha_samples(cp: str, tiles: list[str], imgs: list[bytes],
                          label_map: dict) -> None:
     """把一轮验证码的 9 张 tile 落盘，供本地训练鸭子二分类模型。
 
-    labels: {tid: 1(有鸭子)/0(没有)}（mmge 判定，挑战通过后由
+    labels: {tid: 1(有鸭子)/0(没有)}（vision 判定，挑战通过后由
     mark_captcha_ok() 确认为真值）。目录名用 cp 的 md5（cp 本身 296 字符
     超文件系统 255 限制），完整 cp 存 labels.json 里。
     """
@@ -1143,7 +1152,7 @@ def save_captcha_samples(cp: str, tiles: list[str], imgs: list[bytes],
 
 
 def mark_captcha_ok(cp: str) -> None:
-    """挑战通过（DDG 接受了 mmge 答案）→ 该批次标签视为真值。"""
+    """挑战通过（DDG 接受了 vision 答案）→ 该批次标签视为真值。"""
     try:
         d = os.path.join(SAMPLE_DIR, hashlib.md5(cp.encode()).hexdigest())
         p = os.path.join(d, "labels.json")
@@ -1211,7 +1220,7 @@ def _tid_kb_record(tid: str, lab: int) -> None:
         _save_tid_kb(kb)
 
 
-def _mmge_ask(http: _HTTP, image_b64: str, question: str, model: str | None = None) -> str:
+def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str | None = None) -> str:
     model = model or _vision_model()
     payload = {
         "model": model,
@@ -1227,7 +1236,7 @@ def _mmge_ask(http: _HTTP, image_b64: str, question: str, model: str | None = No
             _, d = http.req(
                 f"{_vision_base()}/chat/completions", "POST",
                 json.dumps(payload).encode(),
-                headers={"Authorization": f"Bearer {_mmge_key()}",
+                headers={"Authorization": f"Bearer {_vision_key()}",
                          "Content-Type": "application/json"},
                 timeout=120)
             content = d.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
@@ -1242,13 +1251,13 @@ def _mmge_ask(http: _HTTP, image_b64: str, question: str, model: str | None = No
             last_err = str(e)[:150]
         time.sleep(1.5 * (attempt + 1))
     # fallback 视觉模型
-    for fb in ("z-ai/glm-5.3-flash", "agnes-2.5-flash", "moonshotai/kimi-k3"):
+    for fb in ("z-ai/glm-5.3-flash", "vision-model-2.5-flash", "moonshotai/kimi-k3"):
         try:
             fb_payload = dict(payload, model=fb)
             _, d = http.req(
                 f"{_vision_base()}/chat/completions", "POST",
                 json.dumps(fb_payload).encode(),
-                headers={"Authorization": f"Bearer {_mmge_key()}",
+                headers={"Authorization": f"Bearer {_vision_key()}",
                          "Content-Type": "application/json"},
                 timeout=120)
             content = d.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
@@ -1258,7 +1267,7 @@ def _mmge_ask(http: _HTTP, image_b64: str, question: str, model: str | None = No
                 time.sleep(5)
         except Exception:
             continue
-    raise RuntimeError(f"mmge 识别失败(主5次+fallback): {last_err}")
+    raise RuntimeError(f"vision 识别失败(主5次+fallback): {last_err}")
 
 
 def _parse_duck_ans(ans: str) -> int:
@@ -1282,7 +1291,7 @@ DUCK_QUESTION = ("图中是否有鸭子图案？任何形式的鸭子都算：�
 def solve_captcha(http: _HTTP, cp: str) -> str:
     """下载 9 张 tile，流水线识别（恒定 3 并发，完成一个立刻补下一个）。
 
-    每张 tile 用 mmge 问 5 次取多数；tiles 用主 http 串行下载（保持与
+    每张 tile 用 vision 问 5 次取多数；tiles 用主 http 串行下载（保持与
     signup 同连接同 IP，避免挑战会话被 IP 漂移打断）。
     """
     tiles = cp.split("-")
@@ -1301,15 +1310,15 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
             return i, ("有鸭子" if kb_ans else "没有鸭子")
         img_b64 = base64.b64encode(imgs[i]).decode()
         votes = []
-        # 主人指示：agnes-3.0-flash 识图够准，同模型双票即可（温度0=结果稳定）
+        # 主人指示：vision-model 识图够准，同模型双票即可（温度0=结果稳定）
         for _ in range(2):
-            ans = _mmge_ask(mmge_http, img_b64, DUCK_QUESTION,
+            ans = _vision_ask(vision_http, img_b64, DUCK_QUESTION,
                             model=_vision_model()).strip()
             vv = _parse_duck_ans(ans)
             if vv >= 0:
                 votes.append(vv)
             else:
-                logger.warning(f"    tile{i+1} agnes 无法解析: {ans[:40]}")
+                logger.warning(f"    tile{i+1} vision-model 无法解析: {ans[:40]}")
         final = 1 if sum(votes) >= 2 else 0
         _tid_kb_record(tid, final)   # 累积到知识库
         logger.debug(f"    tile{i+1}: {votes} → {'有鸭子' if final else '没有鸭子'}")
@@ -1317,7 +1326,7 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
         return i, ("有鸭子" if final else "没有鸭子")
 
     labels: dict[str, int] = {}
-    mmge_http = _HTTP("")   # mmge 是内网自建网关，直连；只有 DDG 请求走住宅链
+    vision_http = _HTTP("")   # vision 是内网自建网关，直连；只有 DDG 请求走住宅链
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         futures: dict[concurrent.futures.Future, int] = {}

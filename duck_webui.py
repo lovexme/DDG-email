@@ -45,9 +45,9 @@ app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
 
 # ── 配置（可前端修改） ──
 DEFAULT_CONFIG = {
-    "cf_api_url": "https://cf-temp-mail-101122.101122xyz.workers.dev",
+    "cf_api_url": "https://your-cf-worker.example.workers.dev",
     "cf_admin_token": "cfadmin",
-    "cf_domain": "tztnmoz.com",   # 2026-09-27：与 duck_pool.py 默认对齐（实际绑定池）
+    "cf_domain": "your-domain.example",   # 实际绑定池（与 duck_pool.py 默认对齐）
     "cf_proxy": "socks5h://127.0.0.1:1081",
     "proxies": ["socks5://127.0.0.1:1081", "socks5://127.0.0.1:1082",
                 "socks5://127.0.0.1:1082", "socks5://127.0.0.1:1084",
@@ -1283,8 +1283,10 @@ def _api_inbox_impl(address: str):
     dom = bind_email.split("@")[-1].lower()
     cfg = load_config()
     meta = conn.execute("SELECT source, credential FROM bind_mailboxes WHERE email=?", (bind_email,)).fetchone()
-    # 老数据按 accounts/attempts 与域名回退判断；新注册一律有 bind_mailboxes 记录。
-    source = (meta[0] if meta else "") or ("cf" if dom in ("rs-hub.com", "101122.xyz") else "")
+    # 老数据按 accounts/attempts 与配置域回退判断；新注册一律有 bind_mailboxes 记录。
+    cfg_dom = str(load_config().get("cf_domain", "")).lower().lstrip("@") or "your-domain.example"
+    src_cf = "cf" if (dom and dom == cfg_dom) else ""
+    source = (meta[0] if meta else "") or src_cf
     credential = meta[1] if meta else ""
     if not source:
         ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()

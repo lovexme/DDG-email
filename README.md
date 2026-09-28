@@ -60,7 +60,7 @@ WantedBy=multi-user.target
 
 | mail_source | 绑定邮箱 | 收信通道 |
 |---|---|---|
-| `cf` | CF Worker 自建域（tztnmoz/glbgd 等） | `/admin/mails` API |
+| `cf` | CF Worker 自建域（自有域，可配置） | `/admin/mails` API |
 | `outlook` | Outlook 号池（outlook.com/live.com/msn.com） | 微软 OAuth + Graph/IMAP XOAUTH2 |
 | `hotmail` | Hotmail 号池（hotmail.com 等专属域） | 与 outlook 共用微软通道（按域名隔离） |
 | `icloud` | iCloud 隐藏邮箱（alias@icloud.com + relay_url） | 中转站取件（relay JSON/HTML 通用解析） |
