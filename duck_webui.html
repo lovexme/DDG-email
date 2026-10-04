@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>DDG 邮箱池 · 档案工作台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23c25a12'/%3E%3Ctext x='16' y='23' font-size='18' text-anchor='middle'%3E%F0%9F%A6%86%3C/text%3E%3C/svg%3E">
 <style>
@@ -236,7 +239,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <li><button class="tab" data-p="tasks"><span class="no">04</span>任务</button></li>
     <li><button class="tab" data-p="config"><span class="no">05</span>配置</button></li>
   </ul>
-  <div class="foot">DUCK MAIL POOL<br>出口 1099 · 住宅链<br>绑定域 <span id="boundDomain">加载中…</span></div>
+  <div class="foot">DUCK MAIL POOL<br>出口代理 · 绑定域<br><span id="boundDomain">加载中…</span></div>
 </aside>
 <main class="main">
 <!-- ===== 页 1：子号邮箱池 ===== -->
@@ -313,7 +316,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="field"><label>搜索 <b>addrSearch</b></label><input type="text" id="addrSearch" class="input-m" placeholder="地址搜索"></div>
         <div class="field"><label>状态 <b>addrFilter</b></label>
           <select id="addrFilter" class="input-m" onchange="addrPageTo(1)">
-            <option value="unused">只看未用</option><option value="all">全部</option><option value="extracted">已提取</option><option value="gpt">GPT已用</option><option value="used">其他已用</option>
+            <option value="unused">只看未用</option><option value="all">全部</option><option value="extracted">已提取</option>
           </select></div>
         <div class="field"><label>标签 <b>addrTag</b></label>
           <input type="text" id="addrTag" class="input-m" placeholder="如 clientA,vip"></div>
@@ -384,7 +387,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
                 <div class="note" id="olkAliasRegisterResult" style="flex:1;min-width:200px">从 ready 别名注册 DDG 母号；成功后别名状态变为已用</div>
               </div>
               <div class="tip" id="olkReadyInfo" style="margin-top:6px;color:var(--grn)">当前 ready 别名：统计中…</div>
-      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th>基底邮箱</th><th>别名邮箱</th><th>状态</th><th>创建时间</th></tr></thead><tbody id="olkAliasBody"><tr><td colspan="4" style="text-align:center;color:#888">加载中…</td></tr></tbody></table></div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th>基底邮箱</th><th>别名邮箱</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="olkAliasBody"><tr><td colspan="5" style="text-align:center;color:#888">加载中…</td></tr></tbody></table></div>
     </div>
   </div>
 
@@ -393,7 +396,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     <div class="bd" style="padding-bottom:0"><div class="note on" id="bindInfo">绑定主邮箱加载中…</div></div>
     <div class="bd">
       <div class="frow" style="margin-bottom:12px">
-        <button class="btn danger" onclick="bindDeleteSel()">删除勾选</button><button class="btn danger" onclick="bindClearAll()">清空全部</button><span class="muted">删除=软禁用（保留行与凭据，不再用于收信/提号）</span>
+        <button class="btn danger" onclick="bindDeleteSel()">删除勾选</button><button class="btn danger" onclick="bindClearAll()">清空全部</button><span class="muted">删除/清空=硬删除（行与凭据一并清除，不可恢复）</span>
         <span class="mut" style="margin-left:8px">按来源清空：</span>
         <button class="btn" onclick="bindClearSource('cf')">清空 CF</button>
         <button class="btn" onclick="bindClearSource('outlook')">清空 Outlook</button>
@@ -469,7 +472,7 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
         <div class="field"><label>数量 <b>regCount</b></label><input type="number" id="regCount" class="input-s" min="1" value="5"></div>
         <div class="field"><label>并发 <b>regConc</b></label><input type="number" id="regConc" class="input-s" min="1" value="2"></div>
         <div class="field"><label>邮箱源 <b>regSource</b></label>
-          <select id="regSource" class="input-m"><option>邮箱源加载中…</option></select></div>
+          <select id="regSource" class="input-m"><option value="cf">CF Worker</option><option value="outlook">Outlook 号池</option><option value="hotmail" selected>Hotmail 号池</option><option value="icloud">iCloud 隐藏邮箱</option></select></div>
         <button class="btn pri" onclick="startReg()">开始注册</button>
       </div>
       <div class="muted" style="margin-top:6px" id="regSourceHint">配置加载中…</div>
@@ -534,11 +537,11 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
     </div>
 
     <div class="sec">
-      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用代码内置默认（vision）</span></div>
+      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用代码内置默认（自建视觉网关）</span></div>
       <div class="bd">
         <div class="frow">
           <div class="field" style="flex:2;min-width:240px"><label>Base URL <b>cfgVisionBase</b></label><input type="text" id="cfgVisionBase" class="input-m" style="width:100%" placeholder="http://x.x.x.x:3000/v1"></div>
-          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="vision-model"></div>
+          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="vision-3.0-flash"></div>
         </div>
         <div class="frow" style="margin-top:12px">
           <div class="field" style="flex:2;min-width:240px"><label>API Key <b>cfgVisionKey</b></label><input type="password" id="cfgVisionKey" class="input-m" style="width:100%" placeholder="由配置回填"></div>
@@ -616,7 +619,16 @@ const $ = (s) => document.querySelector(s);
 let CFG = null;
 
 async function j(url, opt) {
-  const r = await fetch(url, opt);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);   // 防 fetch 永久挂起（代理/网络卡住）
+  let r;
+  try {
+    r = await fetch(url, Object.assign({}, opt, { signal: ctl.signal }));
+  } catch (e) {
+    clearTimeout(timer);
+    return { ok: false, text: (e && e.name === 'AbortError') ? 'timeout(10s)' : String((e && e.message) || e) };
+  }
+  clearTimeout(timer);
   const t = await r.text();
   let d;
   try { d = JSON.parse(t); } catch { return { ok:false, text:t }; }
@@ -642,26 +654,41 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
 function esc(s){ return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 async function loadCfg(){
-  const d = await j('/api/config');
-  if (!d || !d.ok || !d.config) { $('#cfgBadge').textContent = '配置加载失败'; return; }
-  CFG = d.config;
-  $('#cfgApi').value = CFG.cf_api_url; $('#cfgToken').value = CFG.cf_admin_token;
-  $('#cfgDomain').value = CFG.cf_domain; $('#cfgCfProxy').value = CFG.cf_proxy;
-  $('#cfgMailSource').value = CFG.mail_source || 'cf';
-  const enabled = CFG.mail_sources_enabled || {cf:true, outlook:true, hotmail:true, icloud:true};
-  $('#cfgEnableCf').checked = enabled.cf !== false;
-  $('#cfgEnableOutlook').checked = enabled.outlook !== false;
-  $('#cfgEnableHotmail').checked = enabled.hotmail !== false;
-  $('#cfgEnableIcloud').checked = enabled.icloud !== false;
-  const v = (CFG.vision || {});
-  $('#cfgVisionBase').value = v.base || '';
-  $('#cfgVisionModel').value = v.model || '';
-  $('#cfgVisionKey').value = v.api_key || '';
-  $('#cfgBadge').textContent = CFG.cf_domain;
-  $('#currentDomain').textContent = CFG.cf_domain || '未配置';
-  $('#boundDomain').textContent = CFG.cf_domain || '未配置';
-  syncCfgMailSourceOptions();
-  fillRegSource();
+  for (let _i = 1; _i <= 4; _i++) {
+    let d;
+    try { d = await j('/api/config'); } catch (e) { d = null; }
+    if (d && d.ok && d.config) {
+      CFG = d.config;
+      $('#cfgApi').value = CFG.cf_api_url; $('#cfgToken').value = CFG.cf_admin_token;
+      $('#cfgDomain').value = CFG.cf_domain; $('#cfgCfProxy').value = CFG.cf_proxy;
+      $('#cfgMailSource').value = CFG.mail_source || 'cf';
+      const enabled = CFG.mail_sources_enabled || {cf:true, outlook:true, hotmail:true, icloud:true};
+      $('#cfgEnableCf').checked = enabled.cf !== false;
+      $('#cfgEnableOutlook').checked = enabled.outlook !== false;
+      $('#cfgEnableHotmail').checked = enabled.hotmail !== false;
+      $('#cfgEnableIcloud').checked = enabled.icloud !== false;
+      const v = (CFG.vision || {});
+      $('#cfgVisionBase').value = v.base || '';
+      $('#cfgVisionModel').value = v.model || '';
+      $('#cfgVisionKey').value = v.api_key || '';
+      $('#cfgBadge').textContent = CFG.cf_domain;
+      $('#currentDomain').textContent = CFG.cf_domain || '未配置';
+      $('#boundDomain').textContent = CFG.cf_domain || '未配置';
+      syncCfgMailSourceOptions();
+      fillRegSource();
+      return;
+    }
+    const why = (d && (d.detail || d.text)) || '网络/接口异常';
+    const h = $('#regSourceHint');
+    if (_i < 4) {
+      if (h) h.textContent = `配置加载失败(${why})，自动重试 ${_i}/4…`;
+      await new Promise(res => setTimeout(res, 2500));
+    } else {
+      $('#cfgBadge').textContent = '配置加载失败';
+      if (h) h.textContent = '配置加载失败: ' + why + '（请刷新页面）';
+      return;
+    }
+  }
 }
 // 配置页默认源下拉：禁用未启用方案对应的 option，避免「默认源名不副实」
 function syncCfgMailSourceOptions(){
@@ -675,21 +702,18 @@ function fillRegSource(){
   const select = $('#regSource'), hint = $('#regSourceHint');
   if (!CFG) { hint.textContent = '配置加载中…'; return; }
   const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, hotmail:true, icloud:true};
-  // 显示全部源，未启用的 disabled + （未启用）后缀（与配置页一致，
-  // 避免"只有一个选择"困惑，2026-09-16 改）
+  // 所有源始终可选（用户要求）；未启用的加（未启用）后缀提示，选中后 startReg 会确认并自动启用
   const sources = [['cf','CF Worker'], ['outlook','Outlook 号池'], ['hotmail','Hotmail 号池'], ['icloud','iCloud 隐藏邮箱']];
   select.innerHTML = sources.map(([value, text]) =>
-    `<option value="${value}" ${enabled[value] === false ? 'disabled' : ''}>${text}${enabled[value] === false ? '（未启用）' : ''}</option>`).join('');
-  const usable = sources.filter(([value]) => enabled[value] !== false);
-  if (!usable.length) {
-    select.disabled = true;
-    hint.textContent = '请到配置页启用邮箱源';
-    return;
-  }
+    `<option value="${value}">${text}${enabled[value] === false ? '（未启用）' : ''}</option>`).join('');
   select.disabled = false;
+  const usable = sources.filter(([value]) => enabled[value] !== false);
   const current = CFG && CFG.mail_source;
-  select.value = usable.some(([value]) => value === current) ? current : usable[0][0];
-  hint.textContent = '当前邮箱源: ' + usable.find(([value]) => value === select.value)[1];
+  if (sources.some(([value]) => value === current)) select.value = current;
+  else select.value = usable.length ? usable[0][0] : 'cf';
+  hint.textContent = usable.length
+    ? '当前邮箱源: ' + sources.find(([value]) => value === select.value)[1]
+    : '所有源均未启用：选择后将自动启用';
 }
 async function saveCfg(){
   const d = await post('/api/config', { config:{
@@ -1004,8 +1028,24 @@ async function genAlias(){
 }
 
 async function startReg(){
-  if ($('#regSource').disabled || !$('#regSource').value) { toast('请到配置页启用至少一个邮箱源'); return; }
-  const d = await post('/api/register', { count:+$('#regCount').value, mail_source:$('#regSource').value, concurrency:+($('#regConc').value||0) || undefined });
+  const src = $('#regSource').value;
+  if (!src) { toast('先选择邮箱源'); return; }
+  const enabled = (CFG && CFG.mail_sources_enabled) || {};
+  if (enabled[src] === false) {
+    const label = {cf:'CF Worker', outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'}[src] || src;
+    if (!confirm(`邮箱源 ${label} 当前未启用。是否自动启用并开始注册？`)) return;
+    // 自动启用：取最新配置，改目标源为 true，完整提交四源（后端浅合并且未传键默认 True，必须带全）
+    const cur = await j('/api/config');
+    if (!cur || !cur.ok || !cur.config) { toast('读取配置失败，请刷新后重试'); return; }
+    const ms = Object.assign({}, cur.config.mail_sources_enabled || {});
+    ms[src] = true;
+    const saved = await post('/api/config', { config: { mail_sources_enabled: ms } });
+    if (!saved || !saved.ok) { toast('自动启用失败: ' + ((saved && (saved.detail || '')) || '未知')); return; }
+    CFG = saved.config;
+    fillRegSource();
+    toast(`已启用 ${label}，开始注册…`);
+  }
+  const d = await post('/api/register', { count:+$('#regCount').value, mail_source: src, concurrency:+($('#regConc').value||0) || undefined });
   if (d.ok){ toast('注册任务已启动: ' + d.task_id); loadTasks(); } else toast('失败: ' + (d.detail||''));
 }
 
@@ -1040,22 +1080,22 @@ function toggleBindOne(email, on){
 async function bindDeleteSel(){
   const emails = [...bindState.checked];
   if (!emails.length){ toast('先勾选要删除的绑定邮箱'); return; }
-  if (!confirm(`确认软禁用 ${emails.length} 个绑定邮箱？将保留行与凭据，但不再用于收信/提号。`)) return;
+  if (!confirm(`确认硬删除 ${emails.length} 个绑定邮箱？行与凭据一并清除，不可恢复。`)) return;
   const d = await post('/api/bind-mailboxes/delete', {emails});
-  if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
   else toast('失败: ' + (d.detail||''));
 }
 async function bindClearAll(){
-  if (!confirm('危险：确认软禁用全部绑定邮箱？将保留行与凭据，但不再用于收信/提号。')) return;
+  if (!confirm('危险：确认清空全部绑定邮箱？将删除全部行与凭据，不可恢复。')) return;
   const d = await post('/api/bind-mailboxes/clear', {});
-  if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
   else toast('失败: ' + (d.detail||''));
 }
 async function bindClearSource(src){
   const label = {cf:'CF 绑定箱', outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'}[src] || src;
-  if (!confirm(`危险：确认软禁用全部 ${label}？将保留行与凭据，但不再用于收信/提号。`)) return;
+  if (!confirm(`危险：确认清空全部 ${label}？将删除全部行与凭据，不可恢复。`)) return;
   const d = await post('/api/bind-mailboxes/clear', { source: src });
-  if (d.ok){ toast(`已禁用 ${d.disabled || 0} 个 ${label}`); bindState.checked.clear(); loadBindMailboxes(); }
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个 ${label}`); bindState.checked.clear(); loadBindMailboxes(); }
   else toast('失败: ' + (d.detail||''));
 }
 async function loadOlk(){
@@ -1302,13 +1342,13 @@ async function olkAliasRegister() {
 async function olkAliasRefresh() {
   const tb = document.getElementById('olkAliasBody');
   if (!tb) return;
-  tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">加载中…</td></tr>';
+  tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">加载中…</td></tr>';
   try {
     const d = await j('/api/outlook/aliases?limit=100');
-    if (!d || !d.ok) { tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c33">加载失败</td></tr>'; return; }
+    if (!d || !d.ok) { tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#c33">加载失败</td></tr>'; return; }
     const items = d.items || [];
     if (!items.length) {
-      tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#888">暂无别名，点击上方「生成正式别名」开始</td></tr>';
+      tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">暂无别名，点击上方「生成正式别名」开始</td></tr>';
       const info0 = document.getElementById('olkReadyInfo');
       if (info0) { info0.textContent = '当前 ready 别名：0 个 —— 先点「生成正式别名」'; info0.style.color = '#c90'; }
       return;
@@ -1327,11 +1367,19 @@ async function olkAliasRefresh() {
     tb.innerHTML = items.map(it => {
       const st = it.status === 'ready' ? '<span style="color:var(--grn)">可用</span>'
                 : it.status === 'used' ? '<span style="color:#c90">已用</span>' : `<span style="color:#888">${it.status}</span>`;
-      return `<tr><td>${esc(it.base_email)}</td><td style="font-family:monospace">${esc(it.alias_email)}</td><td>${st}</td><td>${esc(it.created_at || '')}</td></tr>`;
+      return `<tr><td>${esc(it.base_email)}</td><td style="font-family:monospace">${esc(it.alias_email)}</td><td>${st}</td><td>${esc(it.created_at || '')}</td><td><button class="btn danger" style="padding:2px 8px;font-size:12px" onclick="olkAliasDel(${it.id})">删除</button></td></tr>`;
     }).join('');
   } catch (e) {
-    tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#c33">加载失败: ' + esc(String(e)) + '</td></tr>';
+    tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#c33">加载失败: ' + esc(String(e)) + '</td></tr>';
   }
+}
+
+// 手动删除正式别名（F-08 修复：仅删本地台账，微软账号中的别名不受影响）
+async function olkAliasDel(id) {
+  if (!confirm('确认硬删除该别名？仅删除本地台账，微软账号中的别名不受影响，不可恢复。')) return;
+  const d = await post('/api/outlook/aliases/delete', { ids: [id] });
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个`); olkAliasRefresh(); }
+  else toast('失败: ' + (d.detail||''));
 }
 
 async function doExtract(){
