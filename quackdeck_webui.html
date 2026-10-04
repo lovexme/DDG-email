@@ -1,0 +1,2281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>QuackDeck · DDG 邮箱池控制台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23c25a12'/%3E%3Ctext x='16' y='23' font-size='18' text-anchor='middle'%3E%F0%9F%A6%86%3C/text%3E%3C/svg%3E">
+<style>
+
+:root{
+  --paper:#f3eee1;--card:#fffdf6;--ink:#26231c;--ink2:#4c463a;--mut:#8a8271;
+  --rule:#ddd2ba;--rule2:#ece3cf;--acc:#c25a12;--grn:#1e5c46;--red:#b3341f;--blu:#35597e;
+  --serif:Georgia,"Times New Roman","Songti SC","STSong",SimSun,serif;
+  --sans:-apple-system,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono",Consolas,"Liberation Mono",Menlo,monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{background:var(--paper);color:var(--ink);font:14px/1.6 var(--sans)}
+a{color:var(--acc)}
+::selection{background:#c25a1233}
+/* ---- 顶栏：报头 ---- */
+.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:18px;flex-wrap:wrap;
+  padding:10px 22px;background:var(--card);border-bottom:2px solid var(--ink)}
+.brand{font:700 20px/1.1 var(--serif);letter-spacing:.02em;display:flex;align-items:baseline;gap:9px}
+.brand .dot{width:9px;height:9px;background:var(--acc);display:inline-block;transform:translateY(-2px)}
+.brand small{font:11px/1 var(--mono);color:var(--mut);letter-spacing:.16em}
+.tstats{display:flex;border:1px solid var(--ink);background:var(--paper)}
+.tstat{padding:4px 14px;border-right:1px solid var(--rule);text-align:center;min-width:76px}
+.tstat:last-child{border-right:0}
+.tstat b{display:block;font:700 17px/1.15 var(--mono)}
+.tstat span{font-size:11px;color:var(--mut);letter-spacing:.1em}
+.dom{margin-left:auto;display:inline-flex;align-items:center;gap:7px;font:12px var(--mono);
+  border:1px dashed var(--ink2);padding:3px 10px;color:var(--ink2)}
+.dom i{width:7px;height:7px;background:var(--grn);display:inline-block}
+.dom em{font-style:normal;color:var(--mut);font-size:11px}
+/* ---- 布局：左墨轨 + 纸面 ---- */
+.shell{display:flex;min-height:100vh}
+.side{width:198px;flex:0 0 198px;background:#24211a;color:#e9e2cf;padding:18px 0 30px;
+  position:sticky;top:53px;height:calc(100vh - 53px);overflow:auto}
+.side h3{font:11px var(--mono);color:#8f8672;letter-spacing:.24em;padding:0 18px;margin:0 0 10px}
+.nav{list-style:none}
+.nav li{margin:0 10px 2px}
+.nav button{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border:0;
+  border-left:3px solid transparent;color:#cfc6ad;font:15px var(--serif);padding:9px 12px;cursor:pointer}
+.nav button:hover{background:#332e24;color:#fff}
+.nav button.on{background:var(--card);color:var(--ink);border-left-color:var(--acc);font-weight:700}
+.nav .no{font:11px var(--mono);color:#8f8672;width:18px}
+.nav button.on .no{color:var(--acc)}
+.side .foot{margin:26px 18px 0;padding-top:14px;border-top:1px solid #3a3427;font:11px/1.8 var(--mono);color:#8f8672}
+.main{flex:1;min-width:0;padding:26px 30px 60px;max-width:1180px}
+.page{display:none}
+.page.on{display:block;animation:in .18s ease}
+@keyframes in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.pagehead{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:18px;
+  border-bottom:2px solid var(--ink);padding-bottom:10px}
+.pagehead h1{font:700 26px/1.2 var(--serif)}
+.pagehead p{color:var(--mut);font-size:13px}
+/* ---- 索引卡 ---- */
+.sec{background:var(--card);border:1px solid var(--rule);margin-bottom:22px}
+.sec>.hd{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--rule);
+  background:linear-gradient(#faf6ea,#f5efdd);flex-wrap:wrap}
+.sec>.hd .idx{font:11px var(--mono);color:var(--acc);letter-spacing:.14em}
+.sec>.hd h2{font:700 16px var(--serif)}
+.sec>.hd .tip{margin-left:auto;font-size:12px;color:var(--mut)}
+.sec .bd{padding:14px 16px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+.grid2>*{min-width:0}
+.tw{overflow-x:auto;min-width:0;max-width:100%}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:22px}
+/* ---- 表单 ---- */
+.frow{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end}
+.field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.field label{font-size:12px;color:var(--ink2);letter-spacing:.04em}
+.field label b{color:var(--acc);font-weight:600;font-family:var(--mono)}
+input[type=text],input[type=number],input[type=password],select,textarea{
+  font:13px/1.5 var(--mono);color:var(--ink);background:#fff;border:1px solid #c8bda1;padding:7px 9px;outline:none;min-width:0}
+textarea{font:12.5px/1.6 var(--mono);resize:vertical;width:100%}
+input:focus,select:focus,textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px #c25a1222}
+.input-s{width:92px}.input-m{width:160px}
+/* ---- 开关 ---- */
+.sw{display:inline-flex;align-items:center;gap:8px;cursor:pointer;user-select:none;font-size:13px}
+.sw input{display:none}
+.sw i{width:34px;height:18px;border:1px solid var(--ink2);background:#efe8d6;position:relative;transition:.15s;flex:0 0 auto}
+.sw i::after{content:"";position:absolute;left:2px;top:2px;width:12px;height:12px;background:var(--mut);transition:.15s}
+.sw input:checked+i{background:#e4efe4;border-color:var(--grn)}
+.sw input:checked+i::after{left:18px;background:var(--grn)}
+/* ---- 按钮 ---- */
+.btn{font:13px var(--sans);border:1px solid var(--ink);background:var(--card);color:var(--ink);
+  padding:7px 14px;cursor:pointer;transition:.12s;white-space:nowrap}
+.btn:hover{background:var(--ink);color:var(--card)}
+.btn:active{transform:translateY(1px)}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.btn.pri:hover{background:#a34a0d;border-color:#a34a0d}
+.btn.grn{background:var(--grn);border-color:var(--grn);color:#fff}
+.btn.grn:hover{background:#174a38;border-color:#174a38}
+.btn.ghost{border-color:#c1b597;color:var(--ink2)}
+.btn.ghost:hover{background:#efe8d4;color:var(--ink)}
+.btn.sm{padding:3px 9px;font-size:12px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+/* ---- 提示条 ---- */
+.note{margin-top:10px;font:12.5px var(--mono);padding:7px 10px;border-left:3px solid var(--grn);
+  background:#f0f4ea;color:#31513f;display:none;overflow-wrap:anywhere}
+.note.err{border-color:var(--red);background:#f8ece7;color:#7c2c1a}
+.note.on{display:block}
+/* ---- 状态：实心方片 + 图章 ---- */
+.sq{display:inline-block;width:9px;height:9px;margin-right:6px;transform:translateY(0.5px)}
+.sq.g{background:#98917f}.sq.o{background:var(--acc)}.sq.v{background:var(--grn)}.sq.b{background:var(--blu)}.sq.r{background:var(--red)}
+.stamp{display:inline-block;font:11px var(--mono);letter-spacing:.1em;padding:1px 7px;border:1.5px solid currentColor;color:var(--mut);white-space:nowrap}
+.stamp.acc{color:var(--acc)}.stamp.grn{color:var(--grn)}.stamp.red{color:var(--red)}.stamp.blu{color:var(--blu)}
+.tag{display:inline-block;font-size:11.5px;font-family:var(--mono);background:#efe7d2;border:1px solid #d8cba9;color:#6b5c33;padding:0 7px;margin:1px 2px;white-space:nowrap}
+/* ---- 表格 ---- */
+.tw{overflow-x:auto}
+table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
+.tb th{font:11px var(--mono);color:var(--mut);text-align:left;letter-spacing:.08em;
+  padding:8px 10px;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);background:#f8f3e4;white-space:nowrap}
+.tb td{padding:8px 10px;border-bottom:1px solid var(--rule2);vertical-align:middle;white-space:nowrap}
+.tb tbody tr:nth-child(even){background:#faf5e7}
+.tb tbody tr:hover td{background:#f1e9d2}
+.tb tr.used td{color:#a49a83}
+.tb tr.used td:first-child{position:relative}
+.tb tr.used td:first-child::after{content:"";position:absolute;inset:0;pointer-events:none}
+.tb .addr{font-family:var(--mono);font-size:12.5px}
+.tb a{color:var(--acc)}
+.tb a:hover{text-decoration:underline}
+.tag{display:inline-block;font-size:11.5px;font-family:var(--mono);background:#efe7d2;border:1px solid #d8cba9;color:#6b5c33;padding:0 7px;margin:1px 2px;white-space:nowrap}
+.chk{width:14px;height:14px;accent-color:var(--acc)}
+.mut{color:var(--mut)}
+/* ---- 任务 ---- */
+.task{border:1px solid var(--rule);background:#faf5e7;margin-bottom:14px}
+.task .th{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--rule2);flex-wrap:wrap}
+.task .th b{font:15px var(--serif)}
+.task .th .tm{margin-left:auto;font:11px var(--mono);color:var(--mut)}
+.pbar{height:14px;background:#e7dfc8;border:1px solid #d5c9a8;position:relative;overflow:hidden}
+.pbar>i{display:block;height:100%;background:repeating-linear-gradient(45deg,var(--grn),var(--grn) 7px,#2b7257 7px,#2b7257 14px)}
+.pbar.err>i{background:repeating-linear-gradient(45deg,var(--red),var(--red) 7px,#8f2c19 7px,#8f2c19 14px)}
+.pbar b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font:10.5px var(--mono);color:#26231c}
+.log{margin:0;background:#292418;color:#d8cfae;font:11.8px/1.75 var(--mono);padding:10px 14px;overflow-x:auto;white-space:pre;max-height:230px;overflow-y:auto}
+.log .lt{color:#95896a}
+.log .ok{color:#8fd3a8}
+.log .er{color:#ff9e8a}
+.log .wn{color:#f0b667}
+.log .st{color:#9cc4ee}
+/* ---- 收件箱抽屉 ---- */
+.mask{position:fixed;inset:0;background:#26231c66;display:none;z-index:90}
+.mask.on{display:block}
+.drawer{position:fixed;top:0;right:-560px;width:min(560px,94vw);height:100vh;background:var(--card);
+  border-left:2px solid var(--ink);z-index:95;transition:right .22s ease;display:flex;flex-direction:column}
+.drawer.open{right:0}
+.drawer .dh{display:flex;align-items:baseline;gap:10px;padding:16px 20px;border-bottom:2px solid var(--ink)}
+.drawer .dh h3{font:700 17px var(--serif);overflow-wrap:anywhere}
+.drawer .dh .x{margin-left:auto;cursor:pointer;border:1px solid var(--ink);background:none;font:13px var(--sans);padding:4px 11px}
+.drawer .dh .x:hover{background:var(--ink);color:var(--card)}
+.drawer .dm{padding:10px 20px;border-bottom:1px solid var(--rule);font:12.5px var(--mono);color:var(--ink2);background:#f8f3e4}
+.drawer .dl{overflow:auto;flex:1;padding:12px 20px}
+.mail{border:1px solid var(--rule);background:#fffdf6;margin-bottom:12px}
+.mail .mh{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--rule2);font-size:12px;color:var(--ink2);flex-wrap:wrap}
+.mail .mh .id{font:11px var(--mono);color:var(--mut)}
+.otp{font:700 22px/1.2 var(--mono);letter-spacing:.24em;color:var(--acc);background:#f7e8d6;border:1px dashed var(--acc);padding:6px 12px;margin:10px 12px;display:inline-block}
+.mail .mm{padding:0 12px 10px;font:11.5px var(--mono);color:var(--mut)}
+/* ---- 页脚 / toast / 分页 ---- */
+.pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;padding:10px 0;font:12px var(--mono);color:var(--mut);flex-wrap:wrap}
+.pager button{border:1px solid var(--rule);background:var(--card);padding:3px 10px;cursor:pointer;font:12px var(--mono)}
+.pager button:hover{border-color:var(--ink)}
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(80px);opacity:0;transition:.22s;
+  background:var(--ink);color:#f3eee1;font:13px var(--sans);padding:9px 18px;z-index:120;pointer-events:none;max-width:92vw}
+.toast.on{transform:translateX(-50%);opacity:1}
+.kbd{font:11px var(--mono);border:1px solid var(--rule);padding:0 5px;background:#f8f3e4;color:var(--ink2)}
+/* ---- 真实 JS 渲染兼容样式（对齐档案工作台视觉） ---- */
+.muted,.mut{color:var(--mut)}
+.mono{font-family:var(--mono)}
+.danger{border-color:var(--red);color:var(--red)}
+.danger:hover{background:var(--red);color:#fff}
+.gap{padding:0 4px;color:var(--mut)}
+.tag{display:inline-block;font-size:11.5px;font-family:var(--mono);background:#efe7d2;border:1px solid #d8cba9;color:#6b5c33;padding:0 7px;margin:1px 2px;white-space:nowrap}
+.tag.ok{color:var(--grn);border-color:var(--grn);background:#eef4e9}
+.tag.err{color:var(--red);border-color:var(--red);background:#f8ece7}
+.tag.warn{color:var(--acc);border-color:var(--acc);background:#f8f0e4}
+.tag.run{color:var(--blu);border-color:var(--blu);background:#eaf0f6}
+.tag.free{color:var(--grn);border-color:var(--grn);background:#eef4e9}
+.tag.used{color:var(--mut);border-color:var(--rule);background:#f4efe2}
+.taskcard{border:1px solid var(--rule);background:#faf5e7;margin-bottom:14px}
+.taskcard.done{border-left:4px solid var(--grn)}
+.taskcard.error,.taskcard.cancelled{border-left:4px solid var(--red)}
+.taskcard .taskhead{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--rule2);flex-wrap:wrap}
+.taskcard .taskhead .t{font:700 15px var(--serif)}
+.taskcard .progressbar{height:14px;background:#e7dfc8;border:1px solid #d5c9a8;position:relative;overflow:hidden}
+.taskcard .progressbar i{display:block;height:100%;background:repeating-linear-gradient(45deg,var(--grn),var(--grn) 7px,#2b7257 7px,#2b7257 14px)}
+.taskcard .logbox{margin:0;background:#292418;color:#d8cfae;font:11.8px/1.75 var(--mono);padding:10px 14px;overflow-x:auto;white-space:pre;max-height:230px;overflow-y:auto}
+.logbox .ts{color:#95896a}
+.logbox .ok{color:#8fd3a8}
+.logbox .err{color:#ff9e8a}
+.logbox .warn{color:#f0b667}
+.logbox .step{color:#9cc4ee}
+.logbox .line{display:block}
+.mail{border:1px solid var(--rule);background:#fffdf6;margin-bottom:12px}
+.mail .otp{font:700 22px/1.2 var(--mono);letter-spacing:.24em;color:var(--acc);background:#f7e8d6;border:1px dashed var(--acc);padding:6px 12px;margin:10px 12px;display:inline-block}
+.mail .muted{padding:0 12px 10px;font:11.5px var(--mono);color:var(--mut)}
+.used-row td{color:#a49a83}
+@media (max-width:900px){
+  .grid2,.grid3{grid-template-columns:1fr}
+  .main{padding:18px 14px 60px}
+  .side{position:fixed;left:-220px;z-index:80;transition:left .2s;top:0;height:100vh}
+  .side.open{left:0;box-shadow:4px 0 18px #0006}
+  .side-mask{display:none;position:fixed;inset:0;background:#26231c44;z-index:75}
+  .side-mask.on{display:block}
+  .menu-btn{display:inline-flex}
+  .dom{margin-left:0}
+  .frow .field{min-width:100%!important;flex-basis:100%}
+  .frow input[type=text],.frow input[type=number],.frow input[type=password],.frow select,.frow textarea{max-width:100%}
+}
+@media (min-width:901px){.menu-btn{display:none}}
+
+
+/* ============================================================
+   QuackDeck 暗色监控台（v4 合体版）
+   ============================================================ */
+:root{
+  --bg:#0c0f14; --bg2:#11161e; --bg3:#182029;
+  --line:#232c38; --line2:#2e3a49;
+  --ink:#dce4ee; --dim:#7d8a9d; --faint:#4d5a6e;
+  --lime:#b6f36a; --lime2:#8fd43f;
+  --amber:#f5b544; --red:#f5645a; --sky:#6ec2f5; --vio:#a68ff0;
+  --ok:#7bc96f; --warn:#f0b84a; --bad:#e06a5f;
+  --paper:var(--bg); --card:var(--bg2); --ink2:var(--dim);
+  --mut:var(--faint); --rule:var(--line); --rule2:var(--line2);
+  --acc:var(--lime); --grn:var(--lime2); --blu:var(--sky);
+  --sans:"Space Grotesk","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --mono:"JetBrains Mono","SFMono-Regular",Consolas,monospace;
+}
+*{scrollbar-width:thin;scrollbar-color:var(--line2) var(--bg)}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:var(--line2);border-radius:4px}
+body{background:var(--bg);color:var(--ink)}
+a{color:var(--lime2)}
+::selection{background:var(--lime);color:#0c0f14}
+/* 顶栏 */
+.topbar{background:var(--bg2);border-bottom:1px solid var(--line)}
+.brand{font-family:var(--mono);font-weight:700;letter-spacing:1px}
+.brand .dot{background:var(--lime);box-shadow:0 0 8px var(--lime)}
+.brand small{color:var(--faint)}
+/* 顶栏横幅导航（A 方案 topnav） */
+.topnav{display:flex;gap:4px;flex-wrap:wrap}
+.topnav button{background:none;border:0;border-bottom:2px solid transparent;color:var(--dim);font:12.5px var(--mono);padding:6px 12px;cursor:pointer;border-radius:6px 6px 0 0}
+.topnav button:hover{color:var(--ink);background:var(--bg3)}
+.topnav button.on{color:var(--lime);border-bottom-color:var(--lime);background:var(--bg3)}
+.tstats{border:1px solid var(--line2);background:var(--bg);border-radius:8px}
+.tstat b{font-family:var(--mono);color:var(--lime)}
+.tstat span{color:var(--faint)}
+.dom{border:1px dashed var(--line2);color:var(--dim);border-radius:6px}
+.dom i{background:var(--lime)}
+/* 侧栏：A 方案分组导航 */
+.side{background:var(--bg);border-right:1px solid var(--line)}
+.side .sgroup{font:10px var(--mono);color:var(--faint);letter-spacing:.24em;padding:16px 18px 6px}
+.side h3{color:var(--faint)}
+.nav{list-style:none;margin:0;padding:0}
+.nav li{margin:0 10px 2px}
+.nav button{display:flex;align-items:center;gap:9px;width:100%;text-align:left;background:none;border:0;border-left:3px solid transparent;color:var(--dim);font-family:var(--mono);font-size:12.5px;padding:9px 12px;cursor:pointer;border-radius:0 7px 7px 0}
+.nav button:hover{background:var(--bg2);color:var(--ink)}
+.nav button.on{background:var(--bg3);color:var(--lime);border-left-color:var(--lime)}
+.nav .ico{width:16px;text-align:center}
+.nav .no{font:10px var(--mono);color:var(--faint)}
+.nav button.on .no{color:var(--lime)}
+.nav .n{margin-left:auto;font:10px var(--mono);color:var(--faint);background:var(--bg3);padding:1px 7px;border-radius:10px}
+.nav button.on .n{color:var(--lime);background:rgba(182,243,106,.1)}
+.side .foot{color:var(--faint);border-top-color:var(--line)}
+.side-mask{background:#0008}
+/* 主区 */
+.main{max-width:1280px}
+.pagehead{border-bottom:1px solid var(--line)}
+.pagehead h1{font-family:var(--mono);font-weight:700;letter-spacing:1px}
+.pagehead p{color:var(--dim)}
+/* KPI 五连（A 方案） */
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:0 0 16px}
+.kpi{background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:14px 16px;position:relative;overflow:hidden}
+.kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent,var(--lime))}
+.kpi .lbl{font-size:11px;color:var(--dim);letter-spacing:.5px}
+.kpi .val{font-family:var(--mono);font-size:24px;font-weight:700;margin-top:5px;color:var(--ink);max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.kpi .sub{font-size:10.5px;color:var(--faint);margin-top:3px;font-family:var(--mono)}
+.kpi.k1{--accent:#b6f36a}.kpi.k2{--accent:#6ec2f5}.kpi.k3{--accent:#f5b544}.kpi.k4{--accent:#a68ff0}.kpi.k5{--accent:#f5645a}
+/* 快捷工具栏 */
+.qkbar{display:flex;align-items:center;gap:10px;margin:0 0 16px;flex-wrap:wrap}
+.qkbar .cmdline{flex:1;font-family:var(--mono);font-size:11px;color:var(--dim);background:#0a0d11;border:1px solid var(--line);padding:9px 14px;border-radius:7px;white-space:pre-wrap;min-width:220px;margin:0}
+/* 功能卡：overflow 必须 visible，否则原生 select 下拉被容器裁剪（只显示前几项） */
+.sec{background:var(--bg2);border:1px solid var(--line);border-radius:12px;overflow:visible;margin-bottom:18px}
+.sec>.hd{background:var(--bg3);border-bottom:1px solid var(--line);border-radius:12px 12px 0 0}
+.sec>.hd .idx{color:var(--lime);font-family:var(--mono)}
+.sec>.hd h2{font-family:var(--mono);font-weight:700;font-size:14px}
+.sec>.hd .tip{color:var(--faint)}
+.sec .bd{padding:14px 16px}
+/* 表单 */
+.field label{color:var(--dim)}
+.field label b{color:var(--lime)}
+input[type=text],input[type=number],input[type=password],select,textarea{font:12.5px/1.5 var(--mono);color:var(--ink);background:var(--bg);border:1px solid var(--line2);padding:7px 9px;border-radius:6px}
+input:focus,select:focus,textarea:focus{border-color:var(--lime);box-shadow:0 0 0 3px rgba(182,243,106,.15)}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+/* 开关 */
+.sw i{background:var(--bg3);border-color:var(--line2);border-radius:9px}
+.sw i::after{background:var(--faint)}
+.sw input:checked+i{background:rgba(124,201,111,.25);border-color:var(--lime2)}
+.sw input:checked+i::after{background:var(--lime)}
+/* 按钮 */
+.btn{background:var(--bg3);border:1px solid var(--line2);color:var(--ink);border-radius:7px;font-size:12.5px}
+.btn:hover{background:var(--lime);border-color:var(--lime);color:#0c0f14}
+.btn.pri{background:var(--lime);border-color:var(--lime);color:#0c0f14;font-weight:700}
+.btn.grn{background:var(--lime);border-color:var(--lime);color:#0c0f14;font-weight:700}
+.btn.ghost{border-color:var(--line2);color:var(--dim)}
+/* select 下拉框暗色化（保持原生下拉框不换弹窗；展开面板匹配 QuackDeck） */
+select{color-scheme:dark}
+select option{background:var(--bg2);color:var(--ink)}
+select option:hover{background:var(--bg3)}
+select option:checked{background:var(--lime);color:#0c0f14}
+select option[value="extracted"]{color:var(--lime)}
+/* QuackDeck 自绘下拉（替代原生 select 系统弹窗感；保留 select value/onchange 契约） */
+.qk-sel{position:relative;display:inline-block;min-width:150px}
+.qk-sel-trigger{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg2);border:1px solid var(--line2);color:var(--ink);border-radius:7px;padding:7px 10px;font:12.5px var(--mono);cursor:pointer;user-select:none}
+.qk-sel-trigger:hover{border-color:var(--lime2)}
+.qk-sel-trigger .qk-sel-arr{color:var(--lime);font-size:9px;transition:transform .15s}
+.qk-sel.open .qk-sel-trigger{border-color:var(--lime2);box-shadow:0 0 0 2px rgba(182,243,106,.15)}
+.qk-sel.open .qk-sel-arr{transform:rotate(180deg)}
+.qk-sel-pop{position:absolute;top:calc(100% + 6px);left:0;min-width:100%;background:var(--bg2);border:1px solid var(--line2);border-radius:9px;box-shadow:0 10px 28px rgba(0,0,0,.45);padding:5px;z-index:120;display:none}
+.qk-sel.open .qk-sel-pop{display:block}
+.qk-sel-opt{display:block;width:100%;text-align:left;background:none;border:0;color:var(--dim);font:12px var(--mono);padding:7px 10px;border-radius:6px;cursor:pointer}
+.qk-sel-opt:hover{background:var(--bg3);color:var(--ink)}
+.qk-sel-opt.sel{color:var(--lime);background:rgba(182,243,106,.08)}
+.qk-sel-opt.sel::after{content:"✓";margin-left:8px;color:var(--lime)}
+/* CF 代理输入框加宽（生产 input-s 太窄） */
+#cfgCfProxy{width:100%!important;min-width:320px;max-width:520px}
+.field:has(#cfgCfProxy){flex:2 1 320px;min-width:320px}
+/* 代理池操作按钮：统一为 QuackDeck btn 风格（生产裸 danger/无 class） */
+#pxBody button{font:11.5px var(--mono);padding:4px 11px;border-radius:6px;border:1px solid var(--line2);background:var(--bg3);color:var(--ink);cursor:pointer;margin-right:4px;transition:border-color .12s,color .12s,background .12s}
+#pxBody button:hover{background:var(--lime);border-color:var(--lime);color:#0c0f14}
+#pxBody button.danger{border-color:rgba(245,100,90,.45);color:var(--red)}
+#pxBody button.danger:hover{background:rgba(245,100,90,.14);border-color:var(--red);color:var(--red)}
+/* 表格 */
+table.tb{font-size:12.5px}
+.tb th{font-family:var(--mono);color:var(--faint);border-top:1px solid var(--line2);border-bottom:1px solid var(--line);background:var(--bg3)}
+.tb td{border-bottom:1px solid var(--line)}
+.tb tbody tr:nth-child(even){background:var(--bg)}
+.tb tbody tr:hover td{background:rgba(182,243,106,.04)}
+.tb tr.used td{color:var(--faint)}
+.tb a{color:var(--lime2)}
+.chk{accent-color:var(--lime)}
+.mut{color:var(--faint)}
+/* 任务 */
+.task{background:var(--bg2);border-color:var(--line);border-radius:10px;overflow:hidden}
+.task .th{border-bottom:1px solid var(--line);background:var(--bg3)}
+.task .th b{font-family:var(--mono)}
+.task .th .tm{color:var(--faint)}
+.pbar{background:var(--bg);border-color:var(--line2);border-radius:4px}
+.pbar>i{background:repeating-linear-gradient(45deg,var(--lime),var(--lime) 7px,#8fd43f 7px,#8fd43f 14px)}
+.pbar.err>i{background:repeating-linear-gradient(45deg,var(--red),var(--red) 7px,#b34a3f 7px,#b34a3f 14px)}
+.pbar b{color:#0c0f14;font-family:var(--mono)}
+.log{background:#0a0d11;color:var(--ink);font:11.8px/1.75 var(--mono)}
+.log .lt{color:var(--faint)}.log .ok{color:var(--lime2)}.log .er{color:var(--red)}.log .wn{color:var(--amber)}.log .st{color:var(--sky)}
+/* 抽屉 */
+.mask{background:#0008}
+.drawer{background:var(--bg2);border-left:1px solid var(--line2);width:min(640px,96vw)}
+.drawer .dh{border-bottom:1px solid var(--line)}
+.drawer .dh h3{font-family:var(--mono)}
+.drawer .dm{background:var(--bg3);color:var(--dim);font-family:var(--mono)}
+.qk-copyrow{display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap}
+.qk-copy{border:1px solid var(--line2);background:var(--bg2);color:var(--ink);font:11px var(--mono);padding:3px 10px;border-radius:6px;cursor:pointer}
+.qk-copy:hover{color:var(--lime);border-color:var(--lime2)}
+.qk-copy .qk-copylbl{color:var(--faint);margin-right:6px}
+.drawer .dl{padding:16px 18px}
+/* 概览页快捷入口网格 */
+.qk-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;margin:4px 0 18px}
+.qk-tile{display:flex;flex-direction:column;align-items:flex-start;gap:4px;background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:14px 16px;cursor:pointer;text-align:left;transition:border-color .15s,transform .1s}
+.qk-tile:hover{border-color:var(--lime2);transform:translateY(-1px)}
+.qk-tile .qt-ico{font-size:20px;color:var(--lime);line-height:1}
+.qk-tile .qt-name{font:700 13px var(--mono);color:var(--ink);margin-top:6px}
+.qk-tile .qt-tip{font:10.5px var(--mono);color:var(--faint)}
+/* 概览 A 版风格：统计条 / 双栏 / 命令回显 */
+.ov-strip{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:0 0 16px}
+.ov-chip{display:inline-flex;align-items:baseline;gap:6px;font:11px var(--mono);color:var(--dim);background:var(--bg3);border:1px solid var(--line2);border-radius:14px;padding:4px 12px}
+.ov-chip b{font-family:var(--mono);font-size:14px;color:var(--ink)}
+.ov-chip.lime b{color:var(--lime)}
+.ov-chip.red b{color:var(--red)}
+.ov-chip.amber b{color:var(--amber)}
+.ov-src{margin-left:auto;font:11px var(--mono);color:var(--dim)}
+.ov-src b{color:var(--sky);font-weight:700}
+.ov-cols{display:grid;grid-template-columns:1.4fr 1fr;gap:16px;margin:0 0 16px}
+@media (max-width:1100px){.ov-cols{grid-template-columns:1fr}}
+.ov-cols .sec{margin-bottom:0}
+#ovRecent td{font-family:var(--mono);font-size:11.5px}
+#ovRecent .ov-st{font-size:10px;padding:2px 7px;border-radius:9px;background:var(--bg3);color:var(--dim);border:1px solid var(--line2)}
+#ovRecent .ov-st.used{color:var(--lime);border-color:rgba(182,243,106,.35)}
+#ovRecent .ov-cp{background:none;border:1px solid var(--line2);color:var(--dim);font:10px var(--mono);border-radius:5px;padding:2px 7px;cursor:pointer}
+#ovRecent .ov-cp:hover{color:var(--lime);border-color:var(--lime2)}
+#ovTasks .ov-task{background:var(--bg3);border:1px solid var(--line2);border-radius:8px;padding:10px 12px;margin-bottom:8px}
+#ovTasks .ov-task:last-child{margin-bottom:0}
+#ovTasks .ov-t1{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-family:var(--mono);font-size:11.5px}
+#ovTasks .ov-t1 b{color:var(--ink)}
+#ovTasks .ov-t1 .ov-run{color:var(--lime);font-size:10px;border:1px solid rgba(182,243,106,.35);border-radius:9px;padding:1px 8px;flex-shrink:0}
+#ovTasks .ov-bar{height:5px;background:#0a0d11;border-radius:3px;margin:7px 0 4px;overflow:hidden}
+#ovTasks .ov-bar i{display:block;height:100%;background:var(--lime);border-radius:3px}
+#ovTasks .ov-t2{font:10px var(--mono);color:var(--faint);display:flex;justify-content:space-between}
+#ovCmd{max-width:100%;overflow-x:auto}
+/* ── 收件箱：专业邮件客户端（列表 + 展开全文）── */
+.drawer{width:min(680px,96vw);right:-100%}
+.drawer .dh .x{color:var(--ink);font-family:var(--mono);background:var(--bg3);border:1px solid var(--line2);padding:5px 12px;border-radius:7px}
+.drawer .dh .x:hover{color:var(--lime);border-color:var(--lime2)}
+.drawer .dl{padding:14px 16px}
+.qk-list{display:flex;flex-direction:column;gap:2px}
+.qk-row{display:flex;gap:12px;padding:12px 14px;border:1px solid transparent;border-radius:10px;cursor:pointer;transition:background .12s,border-color .12s;align-items:flex-start}
+.qk-row:hover{background:var(--bg3);border-color:var(--line)}
+.qk-row.qk-row-new{border-left:3px solid var(--lime)}
+.qk-av{width:36px;height:36px;border-radius:50%;flex-shrink:0;display:grid;place-items:center;font-family:var(--mono);font-weight:700;font-size:12px;color:#0c0f14}
+.qk-main{flex:1;min-width:0}
+.qk-line1{display:flex;align-items:baseline;gap:10px;justify-content:space-between}
+.qk-name{font-family:var(--mono);font-weight:700;font-size:12.5px;color:var(--ink)}
+.qk-dom{color:var(--dim);font-size:11px;font-weight:400}
+.qk-date{font-family:var(--mono);font-size:10.5px;color:var(--faint);flex-shrink:0}
+.qk-subj{font-size:13px;color:var(--ink);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.qk-otptag{display:inline-block;font-family:var(--mono);font-weight:700;font-size:11px;letter-spacing:.06em;color:var(--lime);background:rgba(182,243,106,.1);border:1px solid rgba(182,243,106,.35);padding:1px 8px;border-radius:10px;margin-right:7px;vertical-align:1px}
+.qk-prev{font-size:11.5px;color:var(--dim);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 详情 */
+.qk-detail{display:none}
+.qk-back{background:var(--bg3);border:1px solid var(--line2);color:var(--ink);font:12px var(--mono);padding:6px 12px;border-radius:7px;cursor:pointer;margin-bottom:12px}
+.qk-back:hover{border-color:var(--lime2);color:var(--lime)}
+.qk-detail-head{border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:12px}
+.qk-dsubj{font-family:var(--mono);font-weight:700;font-size:17px;color:var(--ink);word-break:break-all}
+.qk-dmeta{font-family:var(--mono);font-size:11px;color:var(--dim);margin-top:6px}
+.qk-dmeta b{color:var(--lime)}
+.qk-detail-body{font:12.5px/1.8 var(--sans);color:var(--ink);white-space:pre-wrap;word-break:break-word;max-height:60vh;overflow-y:auto}
+/* toast */
+.toast{background:var(--lime);color:#0c0f14;font-family:var(--mono);border-radius:8px;font-weight:600}
+/* 状态方片/图章 */
+.sq.g{background:#3a4352}.sq.o{background:var(--lime)}.sq.v{background:var(--lime2)}.sq.b{background:var(--sky)}.sq.r{background:var(--red)}
+.stamp{color:var(--faint)}.stamp.acc{color:var(--lime)}.stamp.grn{color:var(--lime2)}.stamp.red{color:var(--red)}.stamp.blu{color:var(--sky)}
+/* JS 动态渲染 class 兼容 */
+.taskcard{border:1px solid var(--line);background:var(--bg2);margin-bottom:14px;border-radius:10px;overflow:hidden}
+.taskcard.done{border-left:4px solid var(--lime)}
+.taskcard.error,.taskcard.cancelled{border-left:4px solid var(--red)}
+.taskcard .taskhead{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.taskcard .taskhead .t{font-weight:700;font-size:14px}
+.taskcard .progressbar{height:14px;background:var(--bg3);border:1px solid var(--line2);position:relative;overflow:hidden;border-radius:4px}
+.taskcard .progressbar i{display:block;height:100%;background:repeating-linear-gradient(45deg,var(--lime),var(--lime) 7px,#8fd43f 7px,#8fd43f 14px)}
+.taskcard .logbox{margin:0;background:#0a0d11;color:var(--ink);font:11.8px/1.75 var(--mono);padding:10px 14px;overflow-x:auto;white-space:pre;max-height:230px;overflow-y:auto}
+.logbox .ts{color:var(--faint)}.logbox .ok{color:var(--lime2)}.logbox .err{color:var(--red)}.logbox .warn{color:var(--amber)}.logbox .step{color:var(--sky)}.logbox .line{display:block}
+.mail{border:1px solid var(--line);background:var(--bg2);margin-bottom:12px;border-radius:8px;overflow:hidden}
+.mail .mh{display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line);font-size:12px;color:var(--dim);flex-wrap:wrap}
+.mail .mh .id{font-family:var(--mono);font-size:11px;color:var(--faint)}
+.otp{font-family:var(--mono);font-weight:700;font-size:22px;letter-spacing:.24em;color:var(--lime);background:rgba(182,243,106,.08);border:1px dashed rgba(182,243,106,.4);padding:6px 12px;margin:10px 12px;display:inline-block;border-radius:6px}
+.mail .muted{padding:0 12px 10px;font-family:var(--mono);font-size:11.5px;color:var(--faint)}
+.muted{color:var(--dim)}.mono{font-family:var(--mono)}
+.tag{display:inline-block;font-size:11px;font-family:var(--mono);background:var(--bg3);border:1px solid var(--line2);color:var(--ink);padding:1px 7px;margin:1px 2px;white-space:nowrap;border-radius:4px}
+.tag.ok{color:var(--ok);border-color:rgba(124,201,111,.4)}
+.tag.err{color:var(--bad);border-color:rgba(224,106,95,.4)}
+.tag.warn{color:var(--amber);border-color:rgba(245,181,68,.4)}
+.tag.run{color:var(--sky);border-color:rgba(110,194,245,.4)}
+.tag.free{color:var(--ok);border-color:rgba(124,201,111,.4)}
+.tag.used{color:var(--faint);border-color:var(--line2)}
+.used-row td{color:var(--faint)}
+.note{margin-top:10px;font:12px/1.6 var(--mono);padding:8px 12px;border-left:3px solid var(--ok);background:rgba(124,201,111,.07);color:var(--ok);display:none;overflow-wrap:anywhere;border-radius:0 6px 6px 0}
+.note.err{border-color:var(--red);background:rgba(224,106,95,.07);color:var(--bad)}
+.note.on{display:block}
+.note.warn{border-color:var(--amber);background:rgba(245,181,68,.06);color:var(--amber)}
+.danger{border-color:var(--red);color:var(--bad)}
+.danger:hover{background:var(--red);border-color:var(--red);color:#0c0f14}
+.kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line2);padding:0 5px;background:var(--bg3);color:var(--dim);border-radius:4px}
+.gap{padding:0 4px;color:var(--faint)}
+.pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;padding:10px 4px;font:12px var(--mono);color:var(--faint);flex-wrap:wrap}
+.pager button{border:1px solid var(--line2);background:var(--bg3);padding:3px 10px;cursor:pointer;font:12px var(--mono);color:var(--ink);border-radius:5px}
+.pager button.cur{background:var(--lime);border-color:var(--lime);color:#0c0f14;font-weight:700}
+.pager button:hover{border-color:var(--lime2);color:var(--lime)}
+.page{display:none}
+.page.on{display:block;animation:in .18s ease}
+@keyframes in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+/* 移动端 */
+@media (max-width:900px){
+  .side{position:fixed;left:-220px;z-index:80;transition:left .2s;top:0;height:100vh}
+  .side.open{left:0;box-shadow:4px 0 18px #000a}
+  .side-mask.on{display:block}
+  .frow .field{min-width:100%!important;flex-basis:100%}
+  .frow input[type=text],.frow input[type=number],.frow input[type=password],.frow select,.frow textarea{max-width:100%}
+  .kpis{grid-template-columns:repeat(2,1fr)}
+}
+
+</style>
+</head>
+<body>
+
+<div class="side-mask" id="sideMask" onclick="closeSidebar()"></div>
+<header class="topbar">
+  <button class="btn sm menu-btn" onclick="toggleSidebar()" aria-label="菜单">☰</button>
+  <div class="brand"><span class="dot"></span>QuackDeck<small>DUCK MAIL OPS</small></div>
+  <nav class="topnav">
+    <button class="tab on" data-p="overview">概览</button>
+    <button class="tab" data-p="accounts">母号</button>
+    <button class="tab" data-p="pool">子号</button>
+    <button class="tab" data-p="mailbox">绑定邮箱</button>
+    <button class="tab" data-p="pool">提号</button>
+    <button class="tab" data-p="mailbox">收件箱</button>
+    <button class="tab" data-p="tasks">任务</button>
+  </nav>
+  <div class="tstats" role="status">
+    <div class="tstat"><b id="stAcct">-</b><span>账号总数</span></div>
+    <div class="tstat"><b id="stAddr">-</b><span>地址总数</span></div>
+    <div class="tstat"><b id="stFree" style="color:var(--acc)">-</b><span>未用</span></div>
+  </div>
+  <div class="dom"><i></i>当前域名 <b id="currentDomain">加载中…</b><em>5s 轮询</em></div>
+</header>
+<div class="shell">
+<aside class="side" ondblclick="closeSidebar()">
+  <div class="sgroup">MAIN</div>
+  <ul class="nav">
+    <li><button class="tab on" data-p="overview"><span class="ico">▣</span>概览<span class="n" id="nAddr">-</span></button></li>
+    <li><button class="tab" data-p="accounts"><span class="ico">◈</span>母号池<span class="n" id="nAcct">-</span></button></li>
+    <li><button class="tab" data-p="pool"><span class="ico">▤</span>子号池<span class="n" id="nPool">-</span></button></li>
+    <li><button class="tab" data-p="mailbox"><span class="ico">◉</span>绑定邮箱<span class="n" id="nBind">-</span></button></li>
+    <li><button class="tab" data-p="pool"><span class="ico">⇪</span>提号入口</button></li>
+  </ul>
+  <div class="sgroup">TOOLS</div>
+  <ul class="nav">
+    <li><button class="tab" data-p="tasks"><span class="ico">⚙</span>产号任务</button></li>
+    <li><button class="tab" data-p="mailbox"><span class="ico">✉</span>收件探测</button></li>
+    <li><button class="tab" data-p="pool"><span class="ico">⇄</span>GPT 对接</button></li>
+  </ul>
+  <div class="sgroup">SYSTEM</div>
+  <ul class="nav">
+    <li><button class="tab" data-p="config"><span class="ico">⛁</span>代理配置</button></li>
+    <li><button class="tab" data-p="config"><span class="ico">🛡</span>设置</button></li>
+  </ul>
+  <div class="foot">DUCK MAIL POOL<br>出口代理 · 绑定域<br><span id="boundDomain">加载中…</span></div>
+</aside>
+<main class="main">
+<!-- ===== 页 1：子号邮箱池 ===== -->
+<section class="page on" id="pg-overview" data-pg="overview">
+  <div class="pagehead"><h1>控制台概览</h1><p>全池状态总览 · 快捷入口直达各功能区</p></div>
+  <div class="kpis">
+    <div class="kpi k1"><div class="lbl">母号总数</div><div class="val" id="kpiAcct">-</div><div class="sub" id="kpiAcctSub">fwd=1 · 全部健康</div></div>
+    <div class="kpi k2"><div class="lbl">地址总数</div><div class="val" id="kpiAddr">-</div><div class="sub">全池台账</div></div>
+    <div class="kpi k3"><div class="lbl">未用库存</div><div class="val" id="kpiFree">-</div><div class="sub">可提号</div></div>
+    <div class="kpi k4"><div class="lbl">绑定邮箱</div><div class="val" id="kpiBind">-</div><div class="sub">cf / outlook / hotmail / icloud</div></div>
+    <div class="kpi k5"><div class="lbl">当前域名</div><div class="val" id="kpiDomain">-</div><div class="sub">CF 自建域</div></div>
+  </div>
+  <div class="qk-grid">
+    <button class="qk-tile" onclick="goTab('pool');qkGo('pool','F-01')"><span class="qt-ico">⇪</span><span class="qt-name">提号</span><span class="qt-tip">提取未用地址</span></button>
+    <button class="qk-tile" onclick="goTab('tasks')"><span class="qt-ico">⚙</span><span class="qt-name">产号任务</span><span class="qt-tip">定时产号台账</span></button>
+    <button class="qk-tile" onclick="goTab('mailbox');qkGo('mailbox','L-04')"><span class="qt-ico">✉</span><span class="qt-name">收件探测</span><span class="qt-tip">邮箱收件健康</span></button>
+    <button class="qk-tile" onclick="goTab('pool');qkGo('pool','F-01')"><span class="qt-ico">⇄</span><span class="qt-name">GPT 对接</span><span class="qt-tip">提链/交付 GPT 面板</span></button>
+    <button class="qk-tile" onclick="qkInboxTile()"><span class="qt-ico">▤</span><span class="qt-name">收件箱</span><span class="qt-tip">打开地址邮件抽屉</span></button>
+    <button class="qk-tile" onclick="goTab('mailbox');qkGo('mailbox','L-02')"><span class="qt-ico">◉</span><span class="qt-name">绑定邮箱</span><span class="qt-tip">主邮箱台账</span></button>
+    <button class="qk-tile" onclick="goTab('pool');qkGo('pool','F-03')"><span class="qt-ico">＋</span><span class="qt-name">生成地址</span><span class="qt-tip">批量生成 duck 地址</span></button>
+    <button class="qk-tile" onclick="goTab('accounts')"><span class="qt-ico">◈</span><span class="qt-name">母号池</span><span class="qt-tip">母号/指纹管理</span></button>
+  </div>
+  <div class="ov-strip">
+    <span class="ov-chip lime"><b id="ovTodayExt">-</b> 今日提号</span>
+    <span class="ov-chip"><b id="ovRegOk">-</b> 注册成功</span>
+    <span class="ov-chip red"><b id="ovRegFail">-</b> 失败(今日发起)</span>
+    <span class="ov-chip amber"><b id="ovFailRate">-</b> 失败率</span>
+    <span class="ov-src" id="ovSrcDist">绑定来源: -</span>
+  </div>
+  <div class="ov-cols">
+    <div class="sec">
+      <div class="hd"><span class="idx">O-01</span><h2>最近地址</h2><span class="tip">最新 6 条 · 只读快览</span><button class="btn ghost sm" style="margin-left:auto" onclick="goTab('pool');qkGo('pool','L-01')">查看全部 →</button></div>
+      <div class="bd" style="padding:0">
+        <table class="tb">
+          <thead><tr><th>地址</th><th>母号</th><th>状态</th><th>生成时间</th><th></th></tr></thead>
+          <tbody id="ovRecent"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="sec">
+      <div class="hd"><span class="idx">O-02</span><h2>产号任务</h2><span class="tip">运行中任务实时进度</span><button class="btn ghost sm" style="margin-left:auto" onclick="goTab('tasks')">任务台账 →</button></div>
+      <div class="bd" id="ovTasks"><div class="note">任务加载中…</div></div>
+    </div>
+  </div>
+  <div class="cmdline" id="ovCmd">$ duck_pool extract --count 10   →   （操作命令回显）</div>
+</section>
+<section class="page" id="pg-pool" data-pg="pool">
+  <div class="pagehead"><h1>子号邮箱池</h1><p>提号 → 交付 GPT 面板 · 定时产号 · 子号地址台账</p></div>
+  <div class="qkbar">
+    <button class="btn pri" onclick="doExtract()">⇪ 一键提取</button>
+    <button class="btn" onclick="copyExtractLink()">⧉ 复制链接</button>
+    <button class="btn grn" onclick="genAddresses()">＋ 批量生成</button>
+    <button class="btn" onclick="exportCsv()">⤓ 导出 CSV</button>
+    <button class="btn" onclick="prodRun()">⚡ 立即产号</button>
+    <div class="cmdline" id="qkCmd">$ duck_pool extract --count 10</div>
+  </div>
+
+  <div class="grid2">
+    <div class="sec">
+      <div class="hd"><span class="idx">F-01</span><h2>提号</h2><span class="tip">提取后地址标记为「已提取」</span></div>
+      <div class="bd">
+        <div class="frow">
+          <div class="field"><label>提取数量 <b>extCount</b>（1–200）</label><input type="number" id="extCount" class="input-s" min="1" max="200" value="10"></div>
+          <button class="btn pri" onclick="doExtract()">一键提取</button>
+          <button class="btn" onclick="copyExtractLink()">复制提取链接</button>
+        </div>
+        <div class="note" id="extNote">提取链接会显示在这里</div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">F-02</span><h2>定时产号</h2><span class="tip">后台按间隔自动补充未用地址</span></div>
+      <div class="bd">
+        <div class="frow">
+          <div class="field"><label>间隔（小时）<b>prodInterval</b></label><input type="number" id="prodInterval" class="input-s" min="1" value="6"></div>
+          <div class="field"><label>每轮数量 <b>prodCount</b></label><input type="number" id="prodCount" class="input-s" min="1" value="20"></div>
+          <label class="sw"><input type="checkbox" id="prodEnabled" checked><i></i>启用定时</label>
+          <button class="btn grn" onclick="saveProd()">定时生产</button>
+          <button class="btn" onclick="prodRun()">立即产号</button>
+        </div>
+        <div class="note" id="prodNote">定时产号状态将显示在这里</div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">F-03</span><h2>生成地址</h2></div>
+      <div class="bd">
+        <div class="frow">
+          <div class="field"><label>数量 <b>genCount</b></label><input type="number" id="genCount" class="input-s" min="1" value="30"></div>
+          <button class="btn pri" onclick="genAddresses()">批量生成</button>
+          <button class="btn ghost" onclick="exportCsv()">导出未用 CSV</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">F-04</span><h2>批量导入</h2><span class="tip">每行一个 @duck.com 地址</span></div>
+      <div class="bd">
+        <textarea id="impText" rows="4" placeholder="duckabc12345@duck.com&#10;duckxyz98765@duck.com&#10;…"></textarea>
+        <div class="frow" style="margin-top:10px">
+          <button class="btn" onclick="impStats()">📊 统计</button>
+          <button class="btn pri" onclick="impCommit()">入库</button>
+          <div class="note" style="flex:1;min-width:200px" id="impNote">点「📊 统计」查看三分类结果</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">F-05</span><h2>反向别名生成</h2><span class="tip">duck 私有地址 → 转发收件人</span></div>
+    <div class="bd">
+      <div class="frow">
+        <div class="field"><label>收件人 <b>aliasRecipient</b></label><input type="text" id="aliasRecipient" class="input-m" value="me@example.com"></div>
+        <div class="field"><label>duck 用户名 <b>aliasDuckUser</b></label><input type="text" id="aliasDuckUser" class="input-m" value="duckabc12345"></div>
+        <button class="btn" onclick="genAlias()">生成</button>
+        <div class="muted" style="flex:1;min-width:220px;margin-top:6px" id="aliasResult"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-01</span><h2>地址列表</h2><span class="tip" id="addrTotal"></span></div>
+    <div class="bd">
+      <div class="frow" style="margin-bottom:12px">
+        <div class="field"><label>搜索 <b>addrSearch</b></label><input type="text" id="addrSearch" class="input-m" placeholder="地址搜索"></div>
+        <div class="field"><label>状态 <b>addrFilter</b></label>
+          <select id="addrFilter" class="input-m" onchange="addrPageTo(1)">
+            <option value="unused">只看未用</option><option value="all">全部</option><option value="extracted">已提取</option>
+          </select></div>
+        <div class="field"><label>标签 <b>addrTag</b></label>
+          <input type="text" id="addrTag" class="input-m" placeholder="如 clientA,vip"></div>
+        <button class="btn" onclick="loadAddr()">刷新</button>
+        <button class="btn danger" onclick="addrDeleteSel()">删除勾选</button>
+        <button class="btn danger" onclick="addrClearUnused()">清空未用</button>
+        <span class="muted">删除=软删除（仅未用地址；已提取/已消费保护，行保留）</span>
+      </div>
+      <div class="tw">
+        <table class="tb" id="addrTable">
+          <thead><tr><th><input type="checkbox" id="addrAll" class="chk" onclick="toggleAddrAll(this)"></th><th>@duck.com 地址</th><th>账号</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
+          <tbody id="addrBody"></tbody>
+        </table>
+      </div>
+      <div class="pager"><button onclick="addrPage(-1)">‹</button><span id="addrPages"></span><button onclick="addrPage(1)">›</button><span class="mut" id="addrPg"></span><span class="mut">跳转</span><input type="number" id="addrJump" min="1" style="width:60px" onkeydown="if(event.key==='Enter')addrJumpGo()"><button onclick="addrJumpGo()">GO</button></div>
+    </div>
+  </div>
+</section>
+<!-- ===== 页 3：主账号邮箱 ===== -->
+<section class="page" id="pg-mailbox" data-pg="mailbox">
+  <div class="pagehead"><h1>绑定主邮箱</h1><p>CF / Outlook / Hotmail / iCloud · 绑定来源与持续收信凭据统一归档</p></div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">S-01</span><h2>号池统计</h2></div>
+    <div class="bd">
+      <div class="note on" id="olkInfo" style="max-width:560px">号池加载中…</div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">F-06</span><h2>导入号码</h2><span class="tip">一行一号 · 4 段用 <b>----</b> 分隔</span></div>
+    <div class="bd">
+      <textarea id="olkImportText" rows="4" placeholder="outlook1@outlook.com----P@ssw0rd----client_id----refresh_token"></textarea>
+      <div class="frow" style="margin-top:10px">
+        <button class="btn pri" onclick="olkImport()">导入号码</button>
+        <button class="btn" onclick="olkResetFailed()">重置失败</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">F-07</span><h2>⚡ +tag 分裂母号</h2><span class="tip">0 = 全部未分裂 done 号 · <span class="olkSplitInfo" style="font-weight:600;color:var(--acc)">今天可分裂统计中…</span></span></div>
+    <div class="bd">
+      <div class="frow">
+        <div class="field"><label>数量 <b>olkSplitCount</b></label><input type="number" id="olkSplitCount" class="input-s" min="0" value="0"></div>
+        <div class="field"><label>线程 <b>olkSplitWorkers</b>（1–10）</label><input type="number" id="olkSplitWorkers" class="input-s" min="1" max="10" value="5"></div>
+        <button class="btn grn" onclick="olkPlusSplit()">⚡ 一键 +tag 分裂母号</button>
+        <div class="note" style="flex:1;min-width:220px">0 = 全部未分裂 done 基底号（今日未裂的可再裂）；每线程独立走住宅出口 · <span class="olkSplitInfo" style="font-weight:600">统计中…</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">F-08</span><h2>🔑 生成正式别名（绕过 +tag 溯源限流）</h2><span class="tip">微软账号别名 = 全新邮箱字符串，DDG 不识别同源；收信进同一收件箱 · <span class="olkAliasInfo" style="font-weight:600;color:var(--acc)">可分裂统计中…</span></span></div>
+    <div class="bd">
+      <div class="frow">
+        <div class="field"><label>数量 <b>olkAliasCount</b></label><input type="number" id="olkAliasCount" class="input-s" min="1" max="100" value="10"></div>
+        <div class="field"><label>线程 <b>olkAliasWorkers</b>（1–3）</label><input type="number" id="olkAliasWorkers" class="input-s" min="1" max="3" value="1"></div>
+        <div class="field"><label>指定基底（可选）</label><input type="text" id="olkAliasBase" class="input-s" placeholder="留空=自动选" style="min-width:220px"></div>
+        <button class="btn grn" onclick="olkAliasGen()">🔑 生成正式别名</button>
+        <button class="btn" onclick="olkAliasRefresh()">刷新列表</button>
+        <div class="note" style="flex:1;min-width:200px">自动选 done + 有真实密码 + 未满10个别名上限的基底；<b>请勿与 8897 批量同时跑</b>（共用恢复邮箱读码会串）</div>
+      </div>
+      <div class="frow" style="margin-top:10px">
+                <div class="field"><label>注册数量 <b>olkAliasRegisterCount</b></label><input type="number" id="olkAliasRegisterCount" class="input-s" min="1" max="50" value="1"></div>
+                <div class="field"><label>注册线程 <b>olkAliasRegisterWorkers</b>（1–3）</label><input type="number" id="olkAliasRegisterWorkers" class="input-s" min="1" max="3" value="1"></div>
+                <button class="btn pri" onclick="olkAliasRegister()">注册 ready 别名</button>
+                <div class="note" id="olkAliasRegisterResult" style="flex:1;min-width:200px">从 ready 别名注册 DDG 母号；成功后别名状态变为已用</div>
+              </div>
+              <div class="tip" id="olkReadyInfo" style="margin-top:6px;color:var(--grn)">当前 ready 别名：统计中…</div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th>基底邮箱</th><th>别名邮箱</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="olkAliasBody"><tr><td colspan="5" style="text-align:center;color:#888">加载中…</td></tr></tbody></table></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-02</span><h2>全部绑定主邮箱</h2><span class="tip">所有来源的持久收信台账（凭据不展示）</span></div>
+    <div class="bd" style="padding-bottom:0"><div class="note on" id="bindInfo">绑定主邮箱加载中…</div></div>
+    <div class="bd">
+      <div class="frow" style="margin-bottom:12px">
+        <button class="btn danger" onclick="bindDeleteSel()">删除勾选</button><button class="btn danger" onclick="bindClearAll()">清空全部</button><span class="muted">删除/清空=硬删除（行与凭据一并清除，不可恢复）</span>
+        <span class="mut" style="margin-left:8px">按来源清空：</span>
+        <button class="btn" onclick="bindClearSource('cf')">清空 CF</button>
+        <button class="btn" onclick="bindClearSource('outlook')">清空 Outlook</button>
+        <button class="btn" onclick="bindClearSource('hotmail')">清空 Hotmail</button>
+        <button class="btn" onclick="bindClearSource('icloud')">清空 iCloud</button>
+      </div>
+      <div class="tw"><table class="tb"><thead><tr><th><input type="checkbox" id="bindAll" class="chk" onclick="toggleBindAll(this)"></th><th>邮箱</th><th>来源</th><th>关联母号</th><th>收信状态</th><th>原因</th></tr></thead><tbody id="bindBody"></tbody></table></div>
+      <div class="pager"><button onclick="bindPage(-1)">‹</button><span id="bindPages"></span><button onclick="bindPage(1)">›</button><span class="mut" id="bindPg"></span></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-03</span><h2>Outlook 号池台账</h2><span class="tip">4 段格式：email----password----client_id----refresh_token</span></div>
+    <div class="bd">
+      <div class="frow" style="margin-bottom:12px">
+        <button class="btn" onclick="olkCheckSel()">测活勾选 Token</button>
+        <button class="btn" onclick="olkCheckPage()">测活本页 Token</button>
+        <button class="btn danger" onclick="olkCascadeDeleteSel()">清理勾选失效主号及关联邮箱</button>
+        <span class="muted">仅允许清理 Token 测活明确失效的主号；关联 DDG 母号、子号和注册残留一并删除</span>
+      </div>
+      <div class="tw">
+        <table class="tb" id="olkTable">
+          <thead><tr><th><input type="checkbox" id="olkAll" class="chk" onclick="toggleOlkAll(this)"></th><th>邮箱</th><th>业务状态</th><th>Token 测活</th><th>导入时间</th><th>最近使用</th><th>失败原因</th></tr></thead>
+          <tbody id="olkBody"></tbody>
+        </table>
+      </div>
+      <div class="pager"><button onclick="olkPage(-1)">‹</button><span id="olkPages"></span><button onclick="olkPage(1)">›</button><span class="mut" id="olkPg"></span></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-04</span><h2>Hotmail 号池</h2><span class="tip">4 段格式：email----password----client_id----refresh_token</span></div>
+    <div class="bd">
+      <textarea id="hotmailImportText" rows="4" placeholder="hotmail1@hotmail.com----P@ssw0rd----client_id----refresh_token"></textarea>
+      <div class="frow" style="margin-top:10px">
+        <button class="btn pri" onclick="hotmailImport()">导入号码</button>
+        <button class="btn" onclick="hotmailCheckSel()">测活勾选</button>
+        <button class="btn" onclick="hotmailCheckPage()">测活本页</button>
+        <button class="btn" onclick="hotmailResetFailed()">重置失败</button>
+      </div>
+      <div class="note on" id="hotmailInfo" style="margin-top:10px">Hotmail 号池加载中…</div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th><input type="checkbox" id="hotmailAll" class="chk" onclick="toggleHotmailAll(this)"></th><th>邮箱</th><th>业务状态</th><th>OAuth 测活</th><th>导入时间</th><th>最近使用</th><th>失败原因</th></tr></thead><tbody id="hotmailBody"></tbody></table></div>
+      <div class="pager"><button onclick="hotmailPage(-1)">‹</button><span id="hotmailPages"></span><button onclick="hotmailPage(1)">›</button><span class="mut" id="hotmailPg"></span></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-05</span><h2>iCloud 隐藏邮箱</h2><span class="tip">relay 链接为敏感凭据，导入后不回显</span></div>
+    <div class="bd">
+      <textarea id="icloudImportText" rows="4" placeholder="alias@icloud.com----https://relay.example/messages/TOKEN/alias%40icloud.com"></textarea>
+      <div class="note warn" style="margin-top:8px">relay 链接敏感不回显；台账仅显示邮箱、状态和检测结果。</div>
+      <div class="frow" style="margin-top:10px">
+        <button class="btn pri" onclick="icloudImport()">导入 iCloud 隐藏邮箱</button>
+        <button class="btn" onclick="icloudCheckSel()">预检勾选</button>
+        <button class="btn" onclick="icloudCheckPage()">预检本页</button>
+        <button class="btn" onclick="icloudResetFailed()">重置失败</button>
+      </div>
+      <div class="note on" id="icloudInfo" style="margin-top:10px">iCloud 隐藏邮箱加载中…</div>
+      <div class="tw" style="margin-top:10px"><table class="tb"><thead><tr><th><input type="checkbox" id="icloudAll" class="chk" onclick="toggleIcloudAll(this)"></th><th>邮箱</th><th>业务状态</th><th>中转预检</th><th>导入时间</th><th>最近使用</th><th>失败原因</th></tr></thead><tbody id="icloudBody"></tbody></table></div>
+      <div class="pager"><button onclick="icloudPage(-1)">‹</button><span id="icloudPages"></span><button onclick="icloudPage(1)">›</button><span class="mut" id="icloudPg"></span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 页 2：DDG 母号 ===== -->
+<section class="page" id="pg-accounts" data-pg="accounts">
+  <div class="pagehead"><h1>DDG 母号</h1><p>@duck.com 母号注册与维护 · AT = Access Token 测活</p></div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">F-08</span><h2>批量注册</h2></div>
+    <div class="bd">
+      <div class="frow">
+        <div class="field"><label>数量 <b>regCount</b></label><input type="number" id="regCount" class="input-s" min="1" value="5"></div>
+        <div class="field"><label>并发 <b>regConc</b></label><input type="number" id="regConc" class="input-s" min="1" value="2"></div>
+        <div class="field"><label>邮箱源 <b>regSource</b></label>
+          <select id="regSource" class="input-m"><option value="cf">CF Worker</option><option value="outlook">Outlook 号池</option><option value="hotmail" selected>Hotmail 号池</option><option value="icloud">iCloud 隐藏邮箱</option></select></div>
+        <button class="btn pri" onclick="startReg()">开始注册</button>
+      </div>
+      <div class="muted" style="margin-top:6px" id="regSourceHint">配置加载中…</div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="hd"><span class="idx">L-03</span><h2>账号池</h2><span class="tip" id="acctPoolInfo">加载中…</span></div>
+    <div class="bd">
+      <div class="frow" style="margin-bottom:12px">
+        <button class="btn ghost" onclick="deleteAccts()">删除勾选</button>
+      </div>
+      <div class="tw">
+        <table class="tb" id="accTable">
+          <thead><tr><th><input type="checkbox" id="acctAll" class="chk" onclick="toggleAcctAll(this)"></th><th>@duck.com 账号</th><th>绑定邮箱</th><th>AT</th><th>状态</th><th>指纹</th><th>创建时间</th></tr></thead>
+          <tbody id="acctBody"></tbody>
+        </table>
+      </div>
+      <div class="pager"><button onclick="acctPage(-1)">‹</button><span id="acctPages"></span><button onclick="acctPage(1)">›</button><span class="mut" id="acctPg"></span><span class="mut">跳转</span><input type="number" id="acctJump" min="1" style="width:60px" onkeydown="if(event.key==='Enter')acctJumpGo()"><button onclick="acctJumpGo()">GO</button></div>
+    </div>
+  </div>
+</section>
+<!-- ===== 页 4：任务 ===== -->
+<section class="page" id="pg-tasks" data-pg="tasks">
+  <div class="pagehead"><h1>任务</h1><p>后台作业实时进度 · 日志按 <span class="kbd">✅ ok / [!] 错误 / [停止] / [n/N] 步骤</span> 着色</p></div>
+  <div id="taskList"></div>
+</section>
+
+<!-- ===== 页 5：配置 ===== -->
+<section class="page" id="pg-config" data-pg="config">
+  <div class="pagehead"><h1>配置</h1><p>邮箱方案 · 自动供给 · 代理池</p></div>
+
+  <div class="grid2">
+    <div class="sec">
+      <div class="hd"><span class="idx">C-01</span><h2>邮箱方案</h2></div>
+      <div class="bd">
+        <div class="frow" style="gap:16px">
+          <label class="sw"><input type="checkbox" id="cfgEnableCf" onchange="saveCfg()" checked><i></i>CF Worker</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableOutlook" onchange="saveCfg()" checked><i></i>Outlook 号池</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableHotmail" onchange="saveCfg()" checked><i></i>Hotmail 号池</label>
+          <label class="sw"><input type="checkbox" id="cfgEnableIcloud" onchange="saveCfg()" checked><i></i>iCloud 隐藏邮箱</label>
+        </div>
+        <div class="frow" style="margin-top:12px">
+          <div class="field"><label>默认邮箱源</label>
+            <select id="cfgMailSource" class="input-m"><option value="cf">CF Worker</option><option value="outlook">Outlook 号池</option><option value="hotmail">Hotmail 号池</option><option value="icloud">iCloud 隐藏邮箱</option></select></div>
+          <div style="display:flex;align-items:flex-end"><button class="btn pri" onclick="saveCfg()">保存配置</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">C-02</span><h2>CF Worker 字段</h2></div>
+      <div class="bd">
+        <div class="frow">
+          <div class="field" style="flex:1;min-width:220px"><label>Worker URL <b>cfgApi</b></label><input type="text" id="cfgApi" class="input-m" style="width:100%"></div>
+          <div class="field" style="flex:1;min-width:220px"><label>Admin Token <b>cfgToken</b></label><input type="password" id="cfgToken" class="input-m" style="width:100%" value="" placeholder="由配置回填"></div>
+          <div class="field"><label>收信域名 <b>cfgDomain</b></label><input type="text" id="cfgDomain" class="input-m"></div>
+          <div class="field"><label>CF 代理 <b>cfgCfProxy</b></label><input type="text" id="cfgCfProxy" class="input-s"></div>
+        </div>
+        <div class="frow" style="margin-top:14px"><button class="btn pri" onclick="saveCfg()">保存配置</button></div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">C-02b</span><h2>视觉识别网关</h2><span class="tip">留空=使用代码内置默认（自建视觉网关）</span></div>
+      <div class="bd">
+        <div class="frow">
+          <div class="field" style="flex:2;min-width:240px"><label>Base URL <b>cfgVisionBase</b></label><input type="text" id="cfgVisionBase" class="input-m" style="width:100%" placeholder="http://x.x.x.x:3000/v1"></div>
+          <div class="field" style="flex:1;min-width:140px"><label>模型 <b>cfgVisionModel</b></label><input type="text" id="cfgVisionModel" class="input-m" style="width:100%" placeholder="vision-3.0-flash"></div>
+        </div>
+        <div class="frow" style="margin-top:12px">
+          <div class="field" style="flex:2;min-width:240px"><label>API Key <b>cfgVisionKey</b></label><input type="password" id="cfgVisionKey" class="input-m" style="width:100%" placeholder="由配置回填"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">C-03</span><h2>自动供给</h2><span class="tip">未用水位低于下限时自动产号</span></div>
+      <div class="bd">
+        <div class="frow">
+          <label class="sw"><input type="checkbox" id="cfgSupply" checked><i></i>开启自动供给</label>
+          <div class="field"><label>水位下限 <b>cfgMin</b></label><input type="number" id="cfgMin" class="input-s" value="300"></div>
+          <div class="field"><label>目标水位 <b>cfgTarget</b></label><input type="number" id="cfgTarget" class="input-s" value="1500"></div>
+          <div class="field"><label>检查间隔（分）<b>cfgInterval</b></label><input type="number" id="cfgInterval" class="input-s" value="30"></div>
+        </div>
+        <div class="frow" style="margin-top:12px">
+          <button class="btn" onclick="saveSupply()">保存供给设置</button>
+          <div class="muted" style="flex:1;min-width:200px;margin-top:6px" id="supplyInfo">供给状态加载中…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <div class="hd"><span class="idx">C-04</span><h2>代理池</h2><span class="tip" id="proxyPoolInfo">加载中…</span></div>
+      <div class="bd">
+        <textarea id="pxInput" rows="3" placeholder="每行一条：socks5://user:pass@host:port"></textarea>
+        <div class="frow" style="margin-top:10px">
+          <button class="btn pri" onclick="addProxies()">添加代理</button>
+          <button class="btn" onclick="checkProxies()">立即检测</button>
+        </div>
+        <div class="tw" style="margin-top:12px">
+          <table class="tb" id="pxTable">
+            <thead><tr><th>代理 URL</th><th>状态</th><th>上次检测</th><th>操作</th></tr></thead>
+            <tbody id="pxBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+</div>
+<!-- ===== 收件箱抽屉 ===== -->
+<div class="mask" id="mask" onclick="closeDrawer()"></div>
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="dh"><h3 id="drawTitle">—</h3><button class="x" onclick="closeDrawer()">关闭 ✕</button></div>
+  <div class="dm">绑定邮箱：<b id="drawBind">—</b></div>
+  <div class="dl" id="drawMails"></div>
+</aside>
+
+<!-- 状态提示 / 分页 / 结果容器（真实 JS 需要） -->
+<div id="acctInfo"></div>
+<div id="cfgBadge"></div>
+<div id="extInfo"></div>
+<div id="extLink"></div>
+<div id="extResult"></div>
+<div id="impInfo"></div>
+<div id="prodInfo"></div>
+<div id="pxInfo"></div>
+
+<script>
+function toast(m){
+  let t=document.getElementById('toastEl');
+  if(!t){t=document.createElement('div');t.id='toastEl';t.className='toast';t.textContent='';document.body.appendChild(t)}
+  t.textContent=m;t.classList.add('on');clearTimeout(window.__tT);
+  window.__tT=setTimeout(function(){t.classList.remove('on')},2200);
+}
+// ── 移动端侧栏：☰ 开关 / 点击空白遮罩回收 / 双击侧栏回收 / 切页自动回收 ──
+function openSidebar(){ document.querySelector('.side').classList.add('open'); const m=document.getElementById('sideMask'); if(m) m.classList.add('on'); }
+function closeSidebar(){ document.querySelector('.side').classList.remove('open'); const m=document.getElementById('sideMask'); if(m) m.classList.remove('on'); }
+function toggleSidebar(){ const s=document.querySelector('.side'); if(s.classList.contains('open')) closeSidebar(); else openSidebar(); }
+
+const $ = (s) => document.querySelector(s);
+let CFG = null;
+
+async function j(url, opt) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);   // 防 fetch 永久挂起（代理/网络卡住）
+  let r;
+  try {
+    r = await fetch(url, Object.assign({}, opt, { signal: ctl.signal }));
+  } catch (e) {
+    clearTimeout(timer);
+    return { ok: false, text: (e && e.name === 'AbortError') ? 'timeout(10s)' : String((e && e.message) || e) };
+  }
+  clearTimeout(timer);
+  const t = await r.text();
+  let d;
+  try { d = JSON.parse(t); } catch { return { ok:false, text:t }; }
+  // FastAPI 422 detail 可能是数组/对象 → 规范成可读字符串，避免界面显示 [object Object]
+  if (!r.ok && d && d.detail !== undefined && typeof d.detail !== 'string') {
+    if (Array.isArray(d.detail)) d.detail = d.detail.map(x => (x && x.msg) || JSON.stringify(x)).join('; ');
+    else d.detail = JSON.stringify(d.detail);
+  }
+  return d;
+}
+const post = (url, body) => j(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body||{}) });
+
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('on'));
+  document.querySelectorAll('.page').forEach(x => x.classList.remove('on'));
+  t.classList.add('on'); const tgt = document.getElementById('p-' + t.dataset.p) || document.getElementById('pg-' + t.dataset.p); if (tgt) tgt.classList.add('on'); closeSidebar();
+  if (t.dataset.p === 'mailbox') { loadOlk(); loadHotmail(); loadIcloud(); loadBindMailboxes(); }
+  if (t.dataset.p === 'accounts') { loadAccts(); fillRegSource(); }
+  if (t.dataset.p === 'tasks') loadTasks();
+  if (t.dataset.p === 'config') loadCfg();
+});
+
+function esc(s){ return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function loadCfg(){
+  for (let _i = 1; _i <= 4; _i++) {
+    let d;
+    try { d = await j('/api/config'); } catch (e) { d = null; }
+    if (d && d.ok && d.config) {
+      CFG = d.config;
+      $('#cfgApi').value = CFG.cf_api_url; $('#cfgToken').value = CFG.cf_admin_token;
+      $('#cfgDomain').value = CFG.cf_domain; $('#cfgCfProxy').value = CFG.cf_proxy;
+      $('#cfgMailSource').value = CFG.mail_source || 'cf';
+      const enabled = CFG.mail_sources_enabled || {cf:true, outlook:true, hotmail:true, icloud:true};
+      $('#cfgEnableCf').checked = enabled.cf !== false;
+      $('#cfgEnableOutlook').checked = enabled.outlook !== false;
+      $('#cfgEnableHotmail').checked = enabled.hotmail !== false;
+      $('#cfgEnableIcloud').checked = enabled.icloud !== false;
+      const v = (CFG.vision || {});
+      $('#cfgVisionBase').value = v.base || '';
+      $('#cfgVisionModel').value = v.model || '';
+      $('#cfgVisionKey').value = v.api_key || '';
+      $('#cfgBadge').textContent = CFG.cf_domain;
+      $('#currentDomain').textContent = CFG.cf_domain || '未配置';
+      $('#boundDomain').textContent = CFG.cf_domain || '未配置';
+      syncCfgMailSourceOptions();
+      fillRegSource();
+      return;
+    }
+    const why = (d && (d.detail || d.text)) || '网络/接口异常';
+    const h = $('#regSourceHint');
+    if (_i < 4) {
+      if (h) h.textContent = `配置加载失败(${why})，自动重试 ${_i}/4…`;
+      await new Promise(res => setTimeout(res, 2500));
+    } else {
+      $('#cfgBadge').textContent = '配置加载失败';
+      if (h) h.textContent = '配置加载失败: ' + why + '（请刷新页面）';
+      return;
+    }
+  }
+}
+// 配置页默认源下拉：禁用未启用方案对应的 option，避免「默认源名不副实」
+function syncCfgMailSourceOptions(){
+  const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, hotmail:true, icloud:true};
+  const map = {cf:`CF Worker 临时邮箱 (${((CFG && CFG.cf_domain) || '未配置域名').replace(/[<>&"']/g, c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]))})`, outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'};
+  const sel = $('#cfgMailSource');
+  sel.innerHTML = Object.keys(map).map(k => `<option value="${k}" ${enabled[k] === false ? 'disabled' : ''}>${map[k]}</option>`).join('');
+  if (CFG && CFG.mail_source && enabled[CFG.mail_source] !== false) sel.value = CFG.mail_source;
+}
+function fillRegSource(){
+  const select = $('#regSource'), hint = $('#regSourceHint');
+  if (!CFG) { hint.textContent = '配置加载中…'; return; }
+  const enabled = (CFG && CFG.mail_sources_enabled) || {cf:true, outlook:true, hotmail:true, icloud:true};
+  // 所有源始终可选（用户要求）；未启用的加（未启用）后缀提示，选中后 startReg 会确认并自动启用
+  const sources = [['cf','CF Worker'], ['outlook','Outlook 号池'], ['hotmail','Hotmail 号池'], ['icloud','iCloud 隐藏邮箱']];
+  select.innerHTML = sources.map(([value, text]) =>
+    `<option value="${value}">${text}${enabled[value] === false ? '（未启用）' : ''}</option>`).join('');
+  select.disabled = false;
+  const usable = sources.filter(([value]) => enabled[value] !== false);
+  const current = CFG && CFG.mail_source;
+  if (sources.some(([value]) => value === current)) select.value = current;
+  else select.value = usable.length ? usable[0][0] : 'cf';
+  hint.textContent = usable.length
+    ? '当前邮箱源: ' + sources.find(([value]) => value === select.value)[1]
+    : '所有源均未启用：选择后将自动启用';
+}
+async function saveCfg(){
+  const d = await post('/api/config', { config:{
+    mail_source: $('#cfgMailSource').value,
+    mail_sources_enabled: {cf:$('#cfgEnableCf').checked, outlook:$('#cfgEnableOutlook').checked,
+      hotmail:$('#cfgEnableHotmail').checked, icloud:$('#cfgEnableIcloud').checked},
+    cf_api_url:$('#cfgApi').value.trim(), cf_admin_token:$('#cfgToken').value.trim(),
+    cf_domain:$('#cfgDomain').value.trim(), cf_proxy:$('#cfgCfProxy').value.trim(),
+    vision:{base:$('#cfgVisionBase').value.trim(), model:$('#cfgVisionModel').value.trim(),
+      api_key:$('#cfgVisionKey').value.trim()} }});
+  if (d.ok) { CFG = d.config; syncCfgMailSourceOptions(); fillRegSource(); toast('已保存'); } else toast('保存失败');
+}
+async function loadSupply(){
+  const d = await j('/api/supply');
+  if (!d.ok) return;
+  // 用户正在编辑该字段时跳过回填，避免 5s 轮询静默冲掉未保存输入
+  const ed = id => { const el = document.getElementById(id); return el && document.activeElement === el; };
+  if (!ed('cfgSupply')) $('#cfgSupply').checked = !!d.auto_supply;
+  if (!ed('cfgMin')) $('#cfgMin').value = d.supply_min;
+  if (!ed('cfgTarget')) $('#cfgTarget').value = d.supply_target;
+  if (!ed('cfgInterval')) $('#cfgInterval').value = d.supply_interval;
+  const st = d.state || {};
+  $('#supplyInfo').textContent = `未用 ${d.unused} · ${st.last_result || ''} · ${st.running ? '补货进行中…' : ''}${st.last_at ? ' · 上次 ' + new Date(st.last_at*1000).toLocaleTimeString() : ''}`;
+}
+async function saveSupply(){
+  const d = await post('/api/supply', {
+    auto_supply: $('#cfgSupply').checked,
+    supply_min: +$('#cfgMin').value, supply_target: +$('#cfgTarget').value,
+    supply_interval: +$('#cfgInterval').value });
+  if (d.ok) { toast('供给设置已保存'); loadSupply(); } else toast('失败');
+}
+
+function pageList(cur, total){
+  if (total <= 8) return Array.from({length: total}, (_, i) => i + 1);
+  const s = new Set([1, total, cur - 2, cur - 1, cur, cur + 1, cur + 2]);
+  const arr = [...s].filter(n => n >= 1 && n <= total).sort((a, b) => a - b);
+  const out = []; let prev = 0;
+  for (const n of arr){ if (n - prev > 1) out.push('…'); out.push(n); prev = n; }
+  return out;
+}
+function pageBtns(cur, total, goFn){
+  return pageList(cur, total).map(n => n === '…'
+    ? '<span class="gap">…</span>'
+    : `<button class="${n === cur ? 'cur' : ''}" onclick="${goFn}(${n})">${n}</button>`).join('');
+}
+let acctState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+async function loadAccts(){
+  const d = await j(`/api/accounts?page=${acctState.page}&page_size=${acctState.pageSize}`);
+  if (!d || !d.ok) { $('#acctPoolInfo').textContent = '账号列表加载失败: ' + ((d && (d.detail || d.text)) || '接口异常'); return; }
+  $('#stAcct').textContent = d.total;
+  acctState.total = d.total;
+  $('#acctPoolInfo').textContent = `共 ${d.total} · 本页 ${d.items.length} 条`;
+  const pages = Math.max(1, Math.ceil(d.total / acctState.pageSize));
+  if (acctState.page > pages) { acctState.page = pages; return loadAccts(); }
+  $('#acctPg').textContent = `${acctState.page}/${pages}`;
+  $('#acctPages').innerHTML = pageBtns(acctState.page, pages, 'acctGoTo');
+  $('#acctBody').innerHTML = d.items.map(a => {
+    const st = a.status === 'ok' ? '<span class="tag ok">正常</span>'
+      : a.status === 'banned' ? '<span class="tag err">封禁</span>'
+      : a.status === 'bad' ? '<span class="tag err">失效</span>'
+      : a.status === 'unknown' ? '<span class="tag run">未知</span>'
+      : '<span class="muted">未测</span>';
+    return `<tr>
+      <td><input type="checkbox" data-u="${esc(a.username)}" ${acctState.checked.has(a.username) ? 'checked' : ''} onchange="toggleAcctOne(this.dataset.u, this.checked)"></td>
+      <td class="mono">${esc(a.username)}@duck.com</td>
+      <td class="mono">${esc(a.bind_email)}</td>
+      <td>${a.at_len ? '✅' : '❌'}</td>
+      <td>${st}</td>
+      <td class="mono" title="母号注册指纹（子号生成复用）">${esc(a.fingerprint || '历史未知(随机)')}</td>
+      <td>${esc(a.created_at)}</td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="muted">暂无账号</td></tr>';
+  $('#acctAll').checked = d.items.length && d.items.every(a => acctState.checked.has(a.username));
+}
+function toggleAcctOne(u, c){ if (c) acctState.checked.add(u); else acctState.checked.delete(u); }
+function toggleAcctAll(el){
+  const target = el.checked;
+  [...document.querySelectorAll('#acctBody input[data-u]')].forEach(b => {
+    b.checked = target; toggleAcctOne(b.dataset.u, target);
+  });
+}
+function acctPage(delta){ acctState.page = Math.max(1, acctState.page + delta); loadAccts(); }
+function acctGoTo(n){ acctState.page = Math.max(1, n); loadAccts(); }
+function acctJumpGo(){ const n = parseInt($('#acctJump').value); if (n && n >= 1) acctGoTo(n); }
+async function deleteAccts(){
+  const us = [...acctState.checked];
+  if (!us.length){ toast('先勾选账号'); return; }
+  if (!confirm(`确认删除 ${us.length} 个母号？已生成的子号保留（仍可提号），但对应母号无法再产新子号。`)) return;
+  $('#acctInfo').textContent = `删除 ${us.length} 个…`;
+  const d = await post('/api/accounts/delete', { usernames: us });
+  $('#acctInfo').textContent = d.ok ? `✅ 已删除 ${d.deleted} 个` : '删除失败';
+  acctState.checked.clear();
+  loadAccts();
+}
+async function checkAccts(){
+  const us = [...acctState.checked];
+  if (!us.length){ toast('先勾选账号'); return; }
+  if (us.length > 100){ toast(`勾选了 ${us.length} 个，单次最多测 100 个，请分批（当前页勾选或减少勾选）`); return; }
+  $('#acctInfo').textContent = `测活 ${us.length} 个…`;
+  checkBusy(true);
+  const d = await post('/api/accounts/check', { usernames: us });
+  checkBusy(false);
+  if (!d.ok){ $('#acctInfo').textContent = '失败: ' + (d.detail||''); return; }
+  const r = d.results || {};
+  const arr = Object.values(r);
+  $('#acctInfo').textContent =
+    `✅ ${arr.filter(x=>x.status==='ok').length} 正常 / 🚫 ${arr.filter(x=>x.status==='banned').length} 封禁 / ❌ ${arr.filter(x=>x.status==='bad').length} 失效 / ? ${arr.filter(x=>x.status==='unknown').length} 未知 / 共 ${arr.length}`;
+  acctState.checked.clear();
+  loadAccts();
+}
+async function checkAcctPage(){
+  const us = [...document.querySelectorAll('#acctBody input[data-u]')].map(b => b.dataset.u);
+  if (!us.length) return;
+  $('#acctInfo').textContent = `测活本页 ${us.length} 个…`;
+  checkBusy(true);
+  const d = await post('/api/accounts/check', { usernames: us });
+  checkBusy(false);
+  if (!d.ok){ $('#acctInfo').textContent = '失败: ' + (d.detail||''); return; }
+  const r = d.results || {};
+  const arr = Object.values(r);
+  $('#acctInfo').textContent =
+    `✅ ${arr.filter(x=>x.status==='ok').length} 正常 / 🚫 ${arr.filter(x=>x.status==='banned').length} 封禁 / ❌ ${arr.filter(x=>x.status==='bad').length} 失效 / ? ${arr.filter(x=>x.status==='unknown').length} 未知`;
+  loadAccts();
+}
+function checkBusy(b){
+  ['checkAccts','checkAcctPage'].forEach(id => {
+    const btns = [...document.querySelectorAll('button')].filter(x => x.getAttribute('onclick') && x.getAttribute('onclick').includes(id));
+    btns.forEach(x => x.disabled = b);
+  });
+}
+async function loadProd(){
+  const d = await j('/api/prod');
+  if (!d.ok) return;
+  // 用户正在编辑该字段时跳过回填，避免 5s 轮询静默冲掉未保存输入
+  const ed = id => { const el = document.getElementById(id); return el && document.activeElement === el; };
+  if (!ed('prodInterval')) $('#prodInterval').value = d.prod_interval;
+  if (!ed('prodCount')) $('#prodCount').value = d.prod_count;
+  if (!ed('prodEnabled')) $('#prodEnabled').checked = !!d.prod_enabled;
+  const st = d.state || {};
+  const nxt = d.prod_next_at ? '下次产号: ' + new Date(d.prod_next_at*1000).toLocaleTimeString() : '';
+  $('#prodNote').textContent = `未用 ${d.unused} · ${st.last_result || ''} · ${st.running ? '产号中…' : ''} ${nxt}`;
+}
+async function saveProd(){
+  const d = await post('/api/prod', {
+    prod_enabled: $('#prodEnabled').checked,
+    prod_interval: parseFloat($('#prodInterval').value) || 1,
+    prod_count: +$('#prodCount').value || 30 });
+  if (d.ok){ toast('定时产号已保存'); loadProd(); } else toast('失败');
+}
+async function prodRun(){
+  const d = await post('/api/prod/run', {});
+  if (!d.ok){ toast('失败: ' + (d.msg||'')); return; }
+  toast('产号完成，生成 ' + (d.log||[]).filter(l=>l.includes('@duck.com')).length + ' 个');
+  loadProd(); loadAddr();
+}
+
+async function loadProxies(){
+  const d = await j('/api/proxies');
+  if (!d.ok) return;
+  $('#pxBody').innerHTML = (d.items||[]).map(p => {
+    const st = p.disabled
+      ? `<span class="tag err">禁用中${p.until ? ' · ' + Math.max(1, Math.ceil((p.until-Date.now()/1000)/60)) + '分钟' : ''}</span>`
+      : p.enabled ? `<span class="tag ok">正常</span>` : `<span class="tag used">已停用</span>`;
+    const reason = p.fail_reason ? `<div class="muted">${esc(p.fail_reason)}</div>` : '';
+    return `<tr><td class="mono">${esc(p.url)}</td>
+      <td>${st}${reason}</td>
+      <td class="muted">${p.last_check ? new Date(p.last_check*1000).toLocaleTimeString() : '-'}<br>${esc(p.last_result||'')}</td>
+      <td><button class="danger" data-url="${esc(p.url)}" onclick="delProxy(this.dataset.url)">删除</button>
+          ${p.disabled ? '<button data-url="' + esc(p.url) + '" onclick="enableProxy(this.dataset.url)">立即恢复</button>' : '<button data-url="' + esc(p.url) + '" onclick="disableProxy(this.dataset.url)">禁用1h</button>'}</td></tr>`;
+  }).join('') || '<tr><td colspan="4" class="muted">暂无代理</td></tr>';
+  const proxySummary = `可用 ${(d.available||[]).length} / 总 ${(d.items||[]).length}`;
+  $('#pxInfo').textContent = proxySummary;
+  $('#proxyPoolInfo').textContent = proxySummary;
+}
+async function addProxies(){
+  const urls = $('#pxInput').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  if (!urls.length){ toast('先输入代理 URL'); return; }
+  const d = await post('/api/proxies', { urls });
+  toast(d.ok ? `已添加 ${(d.added||[]).length} 个` : '失败');
+  $('#pxInput').value = ''; loadProxies();
+}
+async function checkProxies(){
+  $('#pxInfo').textContent = '检测中…（并行检测，稍候）';
+  const d = await post('/api/proxies/check', {});
+  if (!d.ok){ $('#pxInfo').textContent = '检测失败: ' + (d.detail||d.text||''); loadProxies(); return; }
+  const rs = d.results || [];
+  if (!rs.length){
+    toast('没有可检测的代理（全部禁用中？）');
+  } else {
+    const okN = rs.filter(r => r.ok).length;
+    const lines = rs.map(r => {
+      const tag = r.ok ? '✅' : (r.never_disable ? '⚠️' : '❌');
+      return `${tag} ${r.url} ${r.ip ? '(' + r.ip + ')' : ''} ${r.latency_ms}ms${r.error ? ' ' + r.error : ''}`;
+    });
+    toast(`检测完成：${okN}/${rs.length} 可用`);
+    $('#pxInfo').textContent = lines.join(' | ');
+    // 用延迟让 toast 可读，随后 loadProxies 刷新 summary
+    setTimeout(loadProxies, 800);
+    return;
+  }
+  loadProxies();
+}
+async function delProxy(u){
+  if (!confirm('删除代理 ' + u + '？')) return;
+  await fetch('/api/proxies?url=' + encodeURIComponent(u), { method:'DELETE' });
+  loadProxies();
+}
+async function enableProxy(u){
+  await post('/api/proxies/disable', { url:u, hours:-100 });
+  loadProxies();
+}
+async function disableProxy(u){
+  await post('/api/proxies/disable', { url:u, hours:1 });
+  loadProxies();
+}
+
+let addrState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+async function loadAddr(){
+  const flt = $('#addrFilter').value, q = $('#addrSearch').value.trim(), tg = $('#addrTag').value.trim();
+  const off = (addrState.page - 1) * addrState.pageSize;
+  const d = await j(`/api/addresses?limit=${addrState.pageSize}&offset=${off}&filt=${flt}&search=${encodeURIComponent(q)}&tag=${encodeURIComponent(tg)}`);
+  if (!d || !d.ok) {
+    $('#addrBody').innerHTML = `<tr><td colspan="8" style="text-align:center;color:#c33">加载失败: ${(d && (d.detail || d.text)) || '未知错误'}</td></tr>`;
+    return;
+  }
+  $('#stAddr').textContent = d.total;
+  addrState.total = d.total;
+  const pages = Math.max(1, Math.ceil(d.total / addrState.pageSize));
+  if (addrState.page > pages) { addrState.page = pages; return loadAddr(); }
+  $('#addrTotal').textContent = `共 ${d.total} 条`;
+  $('#addrPg').textContent = `${addrState.page}/${pages}`;
+  $('#addrPages').innerHTML = pageBtns(addrState.page, pages, 'addrGoTo');
+  const items = d.items || [];
+  $('#addrBody').innerHTML = items.map(a => {
+    const ext = (a.used_for || '').startsWith('extracted:');
+    const gpt = (a.used_for || '').startsWith('gpt_registered:');
+    const del = (a.used_for || '').startsWith('deleted:');
+    const tag = a.used_for
+      ? (ext ? '<span class="tag used">已提取</span>'
+         : gpt ? '<span class="tag run">GPT已用</span>'
+         : del ? '<span class="tag err">已删除</span>'
+         : `<span class="tag used">${esc(a.used_for)}</span>`)
+      : '<span class="muted">未用</span>';
+    const tags = (a.tags || '').split(',').filter(Boolean).map(t => `<span class="tag ok" style="font-size:11px">${esc(t)}</span>`).join(' ') || '<span class="muted">-</span>';
+    const checked = addrState.checked.has(a.address) ? 'checked' : '';
+    return `<tr class="${ext ? 'used-row' : ''}">
+    <td><input type="checkbox" data-a="${esc(a.address)}" ${checked} onchange="toggleAddrOne(this.dataset.a, this.checked)"></td>
+    <td class="mono">${esc(a.address)}</td>
+    <td class="mono">${esc(a.username)}</td>
+    <td>${esc(a.created_at)}</td>
+    <td>${tag}</td>
+    <td>${tags}</td>
+    <td class="muted" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.note || '-')}</td>
+    <td><button data-addr="${esc(a.address)}" onclick="inbox(this.dataset.addr)">收件箱</button>
+        <button class="ok" data-addr="${esc(a.address)}" onclick="markUsed(this.dataset.addr)">标记已用</button>
+        <button data-addr="${esc(a.address)}" onclick="editMeta(this.dataset.addr)">标签</button></td></tr>`;
+  }).join('') || '<tr><td colspan="8" class="muted">暂无地址</td></tr>';
+  const cb = document.getElementById('addrAll');
+  if (cb) cb.checked = items.length && items.every(x => addrState.checked.has(x.address));
+}
+function addrPage(delta){ addrState.page = Math.max(1, addrState.page + delta); loadAddr(); }
+function addrGoTo(n){ addrState.page = Math.max(1, n); loadAddr(); }
+function addrJumpGo(){ const n = parseInt($('#addrJump').value); if (n && n >= 1) addrGoTo(n); }
+function addrPageTo(p){ addrState.page = p; loadAddr(); }
+function toggleAddrAll(cb){ const target = cb.checked; document.querySelectorAll('#addrBody input[type=checkbox][data-a]').forEach(x => { x.checked = target; toggleAddrOne(x.dataset.a, target); }); }
+function toggleAddrOne(addr, on){ if (on) addrState.checked.add(addr); else addrState.checked.delete(addr); }
+async function addrDeleteSel(){
+  const sel = [...addrState.checked];
+  if (!sel.length){ toast('先勾选要删除的地址'); return; }
+  if (!confirm(`软删除 ${sel.length} 个勾选地址？仅未用地址会删除（已提取/已消费保护），行保留。继续？`)) return;
+  const d = await post('/api/addresses/delete', { addresses: sel });
+  if (!d.ok){ toast('删除失败: ' + (d.detail||d.text||'')); return; }
+  toast(`已软删除 ${d.deleted||0} 个（保护 ${d.skipped||0} 个已用）`);
+  addrState.checked.clear(); loadAddr(); refreshStats();
+}
+async function addrClearUnused(){
+  if (!confirm('危险操作：软删除全部未用地址？已提取/已消费地址不受影响，行保留。继续？')) return;
+  if (!confirm('再次确认：这将清空当前所有未用库存地址！')) return;
+  const d = await post('/api/addresses/clear_unused', {});
+  if (!d.ok){ toast('清空失败: ' + (d.detail||d.text||'')); return; }
+  toast(`已软删除 ${d.cleared||0} 个未用地址`);
+  addrState.checked.clear(); loadAddr(); refreshStats();
+}
+
+async function editMeta(addr){
+  const tags = prompt(`为 ${addr} 设置标签（逗号分隔，如 clientA,vip）`, '');
+  if (tags === null) return;
+  const note = prompt('备注（可选）', '') || '';
+  const d = await post(`/api/addresses/${encodeURIComponent(addr)}/meta`, { tags, note });
+  if (d.ok) loadAddr(); else toast('保存失败');
+}
+async function impStats(){
+  const text = $('#impText').value;
+  if (!text.trim()){ toast('先粘贴地址'); return; }
+  const d = await post('/api/addresses/import_stats', { text });
+  if (!d.ok){ $('#impNote').textContent = '失败: ' + (d.detail||''); return; }
+  $('#impNote').textContent = `共 ${d.count} · 可入 ${d.valid} · 重复 ${d.duplicates} · 非法 ${d.invalid}`;
+}
+async function impCommit(){
+  const text = $('#impText').value;
+  if (!text.trim()){ toast('先粘贴地址'); return; }
+  const d = await post('/api/addresses/import_commit', { text, username: '' });
+  if (!d.ok){ $('#impNote').textContent = '失败: ' + (d.detail||''); return; }
+  $('#impNote').textContent = `✅ 新增 ${d.inserted} / 重复 ${d.duplicates} / 非法 ${d.invalid}`;
+  loadAddr();
+}
+async function genAlias(){
+  const r = $('#aliasRecipient').value.trim(), u = $('#aliasDuckUser').value.trim();
+  if (!r || !u){ toast('填收件人和 duck 用户名'); return; }
+  const d = await post('/api/alias/generate', { recipient: r, duck_user: u });
+  if (!d.ok){ $('#aliasResult').textContent = '失败: ' + (d.detail||''); return; }
+  $('#aliasResult').textContent = d.alias;
+}
+
+async function startReg(){
+  const src = $('#regSource').value;
+  if (!src) { toast('先选择邮箱源'); return; }
+  const enabled = (CFG && CFG.mail_sources_enabled) || {};
+  if (enabled[src] === false) {
+    const label = {cf:'CF Worker', outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'}[src] || src;
+    if (!confirm(`邮箱源 ${label} 当前未启用。是否自动启用并开始注册？`)) return;
+    // 自动启用：取最新配置，改目标源为 true，完整提交四源（后端浅合并且未传键默认 True，必须带全）
+    const cur = await j('/api/config');
+    if (!cur || !cur.ok || !cur.config) { toast('读取配置失败，请刷新后重试'); return; }
+    const ms = Object.assign({}, cur.config.mail_sources_enabled || {});
+    ms[src] = true;
+    const saved = await post('/api/config', { config: { mail_sources_enabled: ms } });
+    if (!saved || !saved.ok) { toast('自动启用失败: ' + ((saved && (saved.detail || '')) || '未知')); return; }
+    CFG = saved.config;
+    fillRegSource();
+    toast(`已启用 ${label}，开始注册…`);
+  }
+  const d = await post('/api/register', { count:+$('#regCount').value, mail_source: src, concurrency:+($('#regConc').value||0) || undefined });
+  if (d.ok){ toast('注册任务已启动: ' + d.task_id); loadTasks(); } else toast('失败: ' + (d.detail||''));
+}
+
+// ── Outlook 号池 ──
+let bindState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+let olkState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+async function loadBindMailboxes(){
+  const d = await j(`/api/bind-mailboxes?limit=${bindState.pageSize}&offset=${(bindState.page-1)*bindState.pageSize}`);
+  if (!d || !d.ok) { $('#bindInfo').textContent = '绑定主邮箱加载失败'; return; }
+  bindState.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(bindState.total / bindState.pageSize));
+  if (bindState.page > pages) { bindState.page = pages; return loadBindMailboxes(); }
+  const items = d.items || [];
+  const label = {cf:'CF 自建域', outlook:'Outlook', hotmail:'Hotmail', icloud:'iCloud'};
+  $('#bindInfo').textContent = `共 ${bindState.total} 个绑定主邮箱 · 当前第 ${bindState.page}/${pages} 页 · Hotmail 使用 OAuth 持续收信 · iCloud 使用中转持续收信`;
+  $('#bindPg').textContent = `${bindState.page}/${pages}`;
+  $('#bindPages').innerHTML = pageBtns(bindState.page, pages, 'bindGoTo');
+  $('#bindBody').innerHTML = items.map(x => {
+    const health = x.health_status === 'ok' ? '<span class="tag ok">正常</span>' : x.health_status === 'disabled' ? `<span class="tag err" title="${esc(x.health_reason||'自动禁用')}">已禁用</span>` : x.health_status === 'failed' ? '<span class="tag err">失效</span>' : x.health_status === 'unknown' ? '<span class="tag warn">待补凭据</span>' : '<span class="muted">未测</span>';
+    return `<tr><td><input type="checkbox" data-e="${esc(x.email)}" ${bindState.checked.has(x.email) ? 'checked' : ''} onchange="toggleBindOne(this.dataset.e, this.checked)"></td><td class="mono">${esc(x.email)}</td><td>${esc(label[x.source]||x.source)}</td><td>${x.mothers}</td><td>${health}</td><td class="muted">${esc(x.health_reason||'')}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="muted">暂无绑定主邮箱</td></tr>';
+  $('#bindAll').checked = items.length && items.every(x => bindState.checked.has(x.email));
+}
+function bindPage(delta){ bindState.page = Math.max(1, bindState.page + delta); loadBindMailboxes(); }
+function bindGoTo(n){ bindState.page = Math.max(1, n); loadBindMailboxes(); }
+function toggleBindAll(cb){ const target = cb.checked; document.querySelectorAll('#bindBody input[type=checkbox]').forEach(x => { x.checked = target; toggleBindOne(x.dataset.e, target); }); }
+function toggleBindOne(email, on){
+  if (on) bindState.checked.add(email); else bindState.checked.delete(email);
+  const boxes = [...document.querySelectorAll('#bindBody input[type=checkbox]')];
+  $('#bindAll').checked = boxes.length && boxes.every(x => bindState.checked.has(x.dataset.e));
+}
+async function bindDeleteSel(){
+  const emails = [...bindState.checked];
+  if (!emails.length){ toast('先勾选要删除的绑定邮箱'); return; }
+  if (!confirm(`确认硬删除 ${emails.length} 个绑定邮箱？行与凭据一并清除，不可恢复。`)) return;
+  const d = await post('/api/bind-mailboxes/delete', {emails});
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  else toast('失败: ' + (d.detail||''));
+}
+async function bindClearAll(){
+  if (!confirm('危险：确认清空全部绑定邮箱？将删除全部行与凭据，不可恢复。')) return;
+  const d = await post('/api/bind-mailboxes/clear', {});
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个`); bindState.checked.clear(); loadBindMailboxes(); }
+  else toast('失败: ' + (d.detail||''));
+}
+async function bindClearSource(src){
+  const label = {cf:'CF 绑定箱', outlook:'Outlook 号池', hotmail:'Hotmail 号池', icloud:'iCloud 隐藏邮箱'}[src] || src;
+  if (!confirm(`危险：确认清空全部 ${label}？将删除全部行与凭据，不可恢复。`)) return;
+  const d = await post('/api/bind-mailboxes/clear', { source: src });
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个 ${label}`); bindState.checked.clear(); loadBindMailboxes(); }
+  else toast('失败: ' + (d.detail||''));
+}
+async function loadOlk(){
+  const d = await j(`/api/outlook/accounts?limit=${olkState.pageSize}&offset=${(olkState.page-1)*olkState.pageSize}`);
+  if (!d || !d.ok) { $('#olkInfo').textContent = 'Outlook 列表加载失败: ' + ((d && (d.detail || d.text)) || '接口异常'); return; }
+  olkState.total = d.total;
+  const pages = Math.max(1, Math.ceil(d.total / olkState.pageSize));
+  if (olkState.page > pages) { olkState.page = pages; return loadOlk(); }
+  // +tag 分裂实时计数（今天可裂 = done 且今日未裂过；DDG 每基底每日限 1 个）
+  j('/api/outlook/plus_stats').then(sd => {
+    if (sd && sd.ok) {
+      const txt = `今天可分裂 ${sd.split_available}/${sd.done_total}（今日已裂 ${sd.split_done}）`;
+      document.querySelectorAll('.olkSplitInfo').forEach(el => el.textContent = txt);
+    }
+  }).catch(() => document.querySelectorAll('.olkSplitInfo').forEach(el => el.textContent = '统计失败'));
+  const st = d.stats || {};
+
+  $('#olkInfo').textContent = `总数 ${d.total||0} · 可用 ${st.available||0} · 使用中 ${st.in_use||0} · 失败 ${st.failed||0} · 已用 ${st.done||0}`;
+  $('#olkPg').textContent = `${olkState.page}/${pages}`;
+  $('#olkPages').innerHTML = pageBtns(olkState.page, pages, 'olkGoTo');
+  $('#olkBody').innerHTML = d.items.map(a => {
+    const tag = a.status === 'available' ? '<span class="tag free">可用</span>'
+      : a.status === 'in_use' ? '<span class="tag run">使用中</span>'
+      : a.status === 'failed' ? '<span class="tag err">失败</span>'
+      : a.status === 'done' ? '<span class="tag used">已用</span>'
+      : `<span class="muted">${esc(a.status)}</span>`;
+    const health = a.health_status === 'ok' ? '<span class="tag ok">Token 正常</span>'
+      : a.health_status === 'failed' ? `<span class="tag err" title="${esc(a.health_reason||'')}">Token 失效</span>`
+      : '<span class="muted">未测</span>';
+    return `<tr>
+      <td><input type="checkbox" data-e="${esc(a.email)}" ${olkState.checked.has(a.email) ? 'checked' : ''} onchange="toggleOlkOne(this.dataset.e, this.checked)"></td>
+      <td class="mono">${esc(a.email)}</td><td>${tag}</td><td>${health}</td>
+      <td>${a.imported_at ? new Date(a.imported_at*1000).toLocaleString() : ''}</td>
+      <td>${a.last_used_at ? new Date(a.last_used_at*1000).toLocaleString() : ''}</td>
+      <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis" title="${esc(a.health_reason||a.fail_reason||'')}">${esc(a.health_reason||a.fail_reason||'')}</td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="muted">暂无号码</td></tr>';
+  $('#olkAll').checked = d.items.length && d.items.every(a => olkState.checked.has(a.email));
+}
+function olkPage(delta){ olkState.page = Math.max(1, olkState.page + delta); loadOlk(); }
+function olkGoTo(n){ olkState.page = Math.max(1, n); loadOlk(); }
+function toggleOlkAll(cb){ const target = cb.checked; document.querySelectorAll('#olkBody input[type=checkbox]').forEach(x => { x.checked = target; if (target) olkState.checked.add(x.dataset.e); else olkState.checked.delete(x.dataset.e); }); }
+function toggleOlkOne(email, on){ if (on) olkState.checked.add(email); else olkState.checked.delete(email); }
+async function olkImport(){
+  const txt = $('#olkImportText').value;
+  if (!txt.trim()) { toast('粘贴号码再导入'); return; }
+  const d = await post('/api/outlook/import', { text: txt });
+  if (d.ok){ toast(`导入完成：新增 ${d.inserted}，更新 ${d.updated}，跳过 ${d.skipped}`); $('#olkImportText').value=''; loadOlk(); }
+  else toast('失败: ' + (d.detail||''));
+}
+async function olkResetFailed(){
+  if (!confirm('重置所有失败状态的 outlook 号为可用？')) return;
+  const d = await post('/api/outlook/reset_failed', {});
+  if (d.ok){ toast('已重置 ' + (d.reset||0) + ' 个'); loadOlk(); }
+  else toast('失败');
+}
+async function olkCheck(emails){
+  if (!emails.length){ toast('先勾选主号邮箱'); return; }
+  if (emails.length > 100){ toast('单次最多测 100 个'); return; }
+  const d = await post('/api/outlook/check', { emails });
+  if (!d.ok){ toast('测活失败: ' + (d.detail||d.text||'')); return; }
+  const rs = Object.values(d.results||{});
+  toast(`Token 测活：${rs.filter(x=>x.status==='ok').length} 正常 / ${rs.filter(x=>x.status==='failed').length} 失效`);
+  loadOlk();
+}
+function olkCheckSel(){ olkCheck([...olkState.checked]); }
+function olkCheckPage(){ olkCheck([...document.querySelectorAll('#olkBody input[data-e]')].map(x=>x.dataset.e)); }
+async function olkCascadeDeleteSel(){
+  const emails = [...olkState.checked];
+  if (!emails.length){ toast('先勾选 Token 已失效主号'); return; }
+  if (!confirm(`危险操作：将删除 ${emails.length} 个勾选主号，以及其关联 DDG 母号、子号和注册残留。仅 Token 测活明确失效的主号允许执行。继续？`)) return;
+  const d = await post('/api/outlook/delete_cascade', { emails });
+  if (!d.ok){ toast('未清理: ' + (d.detail||d.text||'')); return; }
+  toast(`已清理：主号 ${d.outlook} / 母号 ${d.accounts} / 子号 ${d.addresses} / 残留 ${d.attempts}`);
+  olkState.checked.clear(); loadOlk(); loadBindMailboxes(); loadAccts(); loadAddr(); refreshStats();
+}
+async function olkPlusSplit(){
+  const count = +($('#olkSplitCount').value || 0);
+  const workers = +($('#olkSplitWorkers').value || 5);
+  if (count < 0 || workers < 1 || workers > 10) { toast('数量须 ≥0，线程范围 1–10'); return; }
+  if (!confirm(`确认开始 +tag 分裂母号？（数量 ${count||'全部未分裂'}，线程 ${workers}），会消耗 DDG 每日注册配额，后台运行可停止`)) return;
+  const d = await post('/api/outlook/plus_split', { count, workers });
+  if (d.ok){
+    toast('✅ +tag 分裂任务已启动: ' + d.task_id + '\n去「任务」页查看进度');
+    document.querySelectorAll('.tab').forEach(t => { if (t.dataset.p === 'tasks') t.click(); });
+    loadTasks();
+  } else toast('失败: ' + (d.detail||''));
+}
+async function olkDeleteSel(){
+  const sel = [...olkState.checked];
+  if (!sel.length){ toast('先勾选要删除的号'); return; }
+  if (!confirm(`确认删除 ${sel.length} 个 outlook 号？`)) return;
+  let okc = 0;
+  for (const e of sel){
+    const d = await j(`/api/outlook/accounts/${encodeURIComponent(e)}`, { method:'DELETE' });
+    if (d.ok) okc++;
+    olkState.checked.delete(e);
+  }
+  toast(`已删除 ${okc}/${sel.length}`); loadOlk();
+}
+
+// ── Hotmail / iCloud 号池 ──
+let hotmailState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+let icloudState = { page: 1, pageSize: 25, total: 0, checked: new Set() };
+function poolStatusTag(status){
+  return status === 'available' ? '<span class="tag free">可用</span>'
+    : status === 'in_use' ? '<span class="tag run">使用中</span>'
+    : status === 'failed' ? '<span class="tag err">失败</span>'
+    : status === 'done' ? '<span class="tag used">已用</span>'
+    : `<span class="muted">${esc(status)}</span>`;
+}
+function poolHealthTag(account, label){
+  return account.health_status === 'ok' ? `<span class="tag ok">${label}正常</span>`
+    : account.health_status === 'failed' ? `<span class="tag err" title="${esc(account.health_reason||'')}">${label}失效</span>`
+    : '<span class="muted">未测</span>';
+}
+function renderPoolRows(items, state, bodyId, allId, healthLabel){
+  $(bodyId).innerHTML = items.map(a => `<tr>
+    <td><input type="checkbox" data-e="${esc(a.email)}" ${state.checked.has(a.email) ? 'checked' : ''}></td>
+    <td class="mono">${esc(a.email)}</td><td>${poolStatusTag(a.status)}</td><td>${poolHealthTag(a, healthLabel)}</td>
+    <td>${a.imported_at ? new Date(a.imported_at*1000).toLocaleString() : ''}</td>
+    <td>${a.last_used_at ? new Date(a.last_used_at*1000).toLocaleString() : ''}</td>
+    <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis" title="${esc(a.health_reason||a.fail_reason||'')}">${esc(a.health_reason||a.fail_reason||'')}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">暂无号码</td></tr>';
+  $(bodyId).querySelectorAll('input[data-e]').forEach(input => input.onchange = () => {
+    if (input.checked) state.checked.add(input.dataset.e); else state.checked.delete(input.dataset.e);
+    const boxes = [...$(bodyId).querySelectorAll('input[data-e]')];
+    $(allId).checked = boxes.length && boxes.every(x => state.checked.has(x.dataset.e));
+  });
+  $(allId).checked = items.length && items.every(a => state.checked.has(a.email));
+}
+function poolInfo(total, stats){ return `总数 ${total||0} · 可用 ${stats.available||0} · 使用中 ${stats.in_use||0} · 失败 ${stats.failed||0} · 已用 ${stats.done||0}`; }
+async function loadHotmail(){
+  const d = await j(`/api/hotmail/accounts?limit=${hotmailState.pageSize}&offset=${(hotmailState.page-1)*hotmailState.pageSize}`);
+  if (!d || !d.ok) { $('#hotmailInfo').textContent = 'Hotmail 列表加载失败: ' + ((d && (d.detail||d.text)) || '接口异常'); return; }
+  hotmailState.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(hotmailState.total / hotmailState.pageSize));
+  if (hotmailState.page > pages) { hotmailState.page = pages; return loadHotmail(); }
+  $('#hotmailInfo').textContent = poolInfo(d.total, d.stats || {}); $('#hotmailPg').textContent = `${hotmailState.page}/${pages}`;
+  $('#hotmailPages').innerHTML = pageBtns(hotmailState.page, pages, 'hotmailGoTo');
+  renderPoolRows(d.items || [], hotmailState, '#hotmailBody', '#hotmailAll', 'OAuth ');
+}
+function hotmailPage(delta){ hotmailState.page = Math.max(1, hotmailState.page + delta); loadHotmail(); }
+function hotmailGoTo(n){ hotmailState.page = Math.max(1, n); loadHotmail(); }
+function toggleHotmailAll(cb){ [...document.querySelectorAll('#hotmailBody input[data-e]')].forEach(x => { x.checked = cb.checked; if (cb.checked) hotmailState.checked.add(x.dataset.e); else hotmailState.checked.delete(x.dataset.e); }); }
+async function hotmailImport(){
+  const text = $('#hotmailImportText').value;
+  if (!text.trim()) { toast('粘贴 Hotmail 号码再导入'); return; }
+  const d = await post('/api/hotmail/import', {text});
+  if (d.ok) { toast(`导入完成：新增 ${d.inserted||0}，更新 ${d.updated||0}，跳过 ${d.skipped||0}`); $('#hotmailImportText').value = ''; loadHotmail(); }
+  else toast('失败: ' + (d.detail||d.text||''));
+}
+async function hotmailCheck(emails){
+  if (!emails.length) { toast('先勾选 Hotmail 号'); return; }
+  if (emails.length > 100) { toast('单次最多测 100 个'); return; }
+  const d = await post('/api/hotmail/check', {emails});
+  if (!d.ok) { toast('测活失败: ' + (d.detail||d.text||'')); return; }
+  const rs = Object.values(d.results||{}); toast(`OAuth 测活：${rs.filter(x=>x.status==='ok').length} 正常 / ${rs.filter(x=>x.status==='failed').length} 失效`); loadHotmail();
+}
+function hotmailCheckSel(){ hotmailCheck([...hotmailState.checked]); }
+function hotmailCheckPage(){ hotmailCheck([...document.querySelectorAll('#hotmailBody input[data-e]')].map(x => x.dataset.e)); }
+async function hotmailResetFailed(){
+  if (!confirm('重置所有失败状态的 Hotmail 号为可用？')) return;
+  const d = await post('/api/hotmail/reset_failed', {});
+  if (d.ok) { toast('已重置 ' + (d.reset||0) + ' 个'); loadHotmail(); } else toast('失败: ' + (d.detail||d.text||''));
+}
+async function loadIcloud(){
+  const d = await j(`/api/icloud/accounts?limit=${icloudState.pageSize}&offset=${(icloudState.page-1)*icloudState.pageSize}`);
+  if (!d || !d.ok) { $('#icloudInfo').textContent = 'iCloud 列表加载失败: ' + ((d && (d.detail||d.text)) || '接口异常'); return; }
+  icloudState.total = d.total || 0;
+  const pages = Math.max(1, Math.ceil(icloudState.total / icloudState.pageSize));
+  if (icloudState.page > pages) { icloudState.page = pages; return loadIcloud(); }
+  $('#icloudInfo').textContent = poolInfo(d.total, d.stats || {}); $('#icloudPg').textContent = `${icloudState.page}/${pages}`;
+  $('#icloudPages').innerHTML = pageBtns(icloudState.page, pages, 'icloudGoTo');
+  renderPoolRows(d.items || [], icloudState, '#icloudBody', '#icloudAll', '中转');
+}
+function icloudPage(delta){ icloudState.page = Math.max(1, icloudState.page + delta); loadIcloud(); }
+function icloudGoTo(n){ icloudState.page = Math.max(1, n); loadIcloud(); }
+function toggleIcloudAll(cb){ [...document.querySelectorAll('#icloudBody input[data-e]')].forEach(x => { x.checked = cb.checked; if (cb.checked) icloudState.checked.add(x.dataset.e); else icloudState.checked.delete(x.dataset.e); }); }
+async function icloudImport(){
+  const text = $('#icloudImportText').value;
+  if (!text.trim()) { toast('粘贴 iCloud 隐藏邮箱再导入'); return; }
+  const d = await post('/api/icloud/import', {text});
+  if (d.ok) { toast(`导入完成：新增 ${d.inserted||0}，更新 ${d.updated||0}，跳过 ${d.skipped||0}`); $('#icloudImportText').value = ''; loadIcloud(); }
+  else toast('失败: ' + (d.detail||d.text||''));
+}
+async function icloudCheck(emails){
+  if (!emails.length) { toast('先勾选 iCloud 隐藏邮箱'); return; }
+  if (emails.length > 100) { toast('单次最多预检 100 个'); return; }
+  const d = await post('/api/icloud/check', {emails});
+  if (!d.ok) { toast('预检失败: ' + (d.detail||d.text||'')); return; }
+  const rs = Object.values(d.results||{}); toast(`中转预检：${rs.filter(x=>x.status==='ok').length} 正常 / ${rs.filter(x=>x.status==='failed').length} 失效`); loadIcloud();
+}
+function icloudCheckSel(){ icloudCheck([...icloudState.checked]); }
+function icloudCheckPage(){ icloudCheck([...document.querySelectorAll('#icloudBody input[data-e]')].map(x => x.dataset.e)); }
+async function icloudResetFailed(){
+  if (!confirm('重置所有失败状态的 iCloud 隐藏邮箱为可用？')) return;
+  const d = await post('/api/icloud/reset_failed', {});
+  if (d.ok) { toast('已重置 ' + (d.reset||0) + ' 个'); loadIcloud(); } else toast('失败: ' + (d.detail||d.text||''));
+}
+
+// ── 生成正式别名（F-08，顶层作用域供内联 onclick 调用）──
+async function olkAliasGen() {
+  const count = parseInt(document.getElementById('olkAliasCount').value || '10', 10);
+  const workers = parseInt(document.getElementById('olkAliasWorkers').value || '1', 10);
+  const base = (document.getElementById('olkAliasBase').value || '').trim();
+  if (!confirm(`确认生成 ${count} 个微软正式别名？（线程 ${workers}）\n每个账号 2-5 分钟，后台运行可停止`)) return;
+  const d = await post('/api/outlook/alias_gen', { count, workers, base_email: base });
+  if (d && d.ok) {
+    toast('✅ 别名生成任务已启动: ' + d.task_id + '\n去「任务」页查看进度');
+    setTimeout(olkAliasRefresh, 3000);
+  } else {
+    toast('❌ 启动失败: ' + JSON.stringify(d));
+  }
+}
+
+async function olkAliasRegister() {
+  const count = parseInt(document.getElementById('olkAliasRegisterCount').value || '0', 10);
+  const workers = parseInt(document.getElementById('olkAliasRegisterWorkers').value || '0', 10);
+  const result = document.getElementById('olkAliasRegisterResult');
+  if (count < 1 || count > 50 || workers < 1 || workers > 3) {
+    toast('注册数量须为 1–50，线程范围为 1–3');
+    return;
+  }
+  const info = document.getElementById('olkReadyInfo');
+  const readyCnt = info ? parseInt(info.textContent.match(/\d+/)?.[0] || '0', 10) : 0;
+  if (count > readyCnt) {
+    toast(`当前只有 ${readyCnt} 个 ready 别名，先点「生成正式别名」补充（或调小注册数量）`);
+    return;
+  }
+  result.textContent = `正在启动 ${count} 个 ready 别名注册任务…`;
+  const d = await post('/api/outlook/alias_register', { count, workers });
+  if (d && d.ok) {
+    const msg = `✅ ready 别名注册任务已启动${d.task_id ? ': ' + d.task_id : ''}`;
+    result.textContent = msg;
+    toast(msg);
+    olkAliasRefresh();
+  } else {
+    const msg = '❌ 启动失败: ' + ((d && (d.detail || d.msg || d.text)) || '未知错误');
+    result.textContent = msg;
+    toast(msg);
+  }
+}
+
+// 刷新别名列表
+async function olkAliasRefresh() {
+  const tb = document.getElementById('olkAliasBody');
+  if (!tb) return;
+  tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">加载中…</td></tr>';
+  try {
+    const d = await j('/api/outlook/aliases?limit=100');
+    if (!d || !d.ok) { tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#c33">加载失败</td></tr>'; return; }
+    const items = d.items || [];
+    if (!items.length) {
+      tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#888">暂无别名，点击上方「生成正式别名」开始</td></tr>';
+      const info0 = document.getElementById('olkReadyInfo');
+      if (info0) { info0.textContent = '当前 ready 别名：0 个 —— 先点「生成正式别名」'; info0.style.color = '#c90'; }
+      return;
+    }
+    const readyCnt = items.filter(it => it.status === 'ready').length;
+    const info = document.getElementById('olkReadyInfo');
+    if (info) {
+      info.textContent = readyCnt ? `当前 ready 别名：${readyCnt} 个（可直接注册 DDG 母号）` : '当前 ready 别名：0 个 —— 先点「生成正式别名」';
+      info.style.color = readyCnt ? 'var(--grn)' : 'var(--warn, #c90)';
+      const cntInput = document.getElementById('olkAliasRegisterCount');
+      if (cntInput && document.activeElement !== cntInput &&
+          (parseInt(cntInput.value || '0', 10) < 1 || readyCnt < parseInt(cntInput.value || '0', 10))) {
+        cntInput.value = Math.max(1, readyCnt);
+      }
+    }
+    tb.innerHTML = items.map(it => {
+      const st = it.status === 'ready' ? '<span style="color:var(--grn)">可用</span>'
+                : it.status === 'used' ? '<span style="color:#c90">已用</span>' : `<span style="color:#888">${it.status}</span>`;
+      return `<tr><td>${esc(it.base_email)}</td><td style="font-family:monospace">${esc(it.alias_email)}</td><td>${st}</td><td>${esc(it.created_at || '')}</td><td><button class="btn danger" style="padding:2px 8px;font-size:12px" onclick="olkAliasDel(${it.id})">删除</button></td></tr>`;
+    }).join('');
+  } catch (e) {
+    tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#c33">加载失败: ' + esc(String(e)) + '</td></tr>';
+  }
+}
+
+// 手动删除正式别名（F-08 修复：仅删本地台账，微软账号中的别名不受影响）
+async function olkAliasDel(id) {
+  if (!confirm('确认硬删除该别名？仅删除本地台账，微软账号中的别名不受影响，不可恢复。')) return;
+  const d = await post('/api/outlook/aliases/delete', { ids: [id] });
+  if (d.ok){ toast(`已删除 ${d.deleted || 0} 个`); olkAliasRefresh(); }
+  else toast('失败: ' + (d.detail||''));
+}
+
+async function doExtract(){
+  const n = +$('#extCount').value;
+  const base = location.origin;
+  // 链接由后端生成（真实 extract_token 不进前端——掩码后 direct 拼会 401）
+  const lk = await j(`${base}/api/extract/link?count=${n}`);
+  if (!lk.ok){ $('#extNote').textContent = '失败: ' + ((lk.detail||lk.text||'')); return; }
+  const link = base + lk.link;
+  $('#extNote').textContent = '提取中…';
+  const d = await j(link);
+  if (!d.ok){ $('#extNote').textContent = '失败: ' + (d.detail||d.text||''); return; }
+  $('#extNote').textContent = `✅ 提取 ${d.count} 个（剩余 ${d.remaining}）批次 ${d.batch} — 接码池中对应地址已变灰标记`;
+  $('#extResult').innerHTML = '';
+  addrState.page = 1; loadAddr();
+}
+async function copyExtractLink(){
+  const n = +$('#extCount').value;
+  if (!(n >= 1 && n <= 200)) { $('#extNote').textContent = '数量须在 1-200 之间'; return; }
+  const lk = await j(`${location.origin}/api/extract/link?count=${n}`);
+  if (!lk.ok){ $('#extNote').textContent = '获取链接失败: ' + ((lk.detail||lk.text||'')); return; }
+  const link = location.origin + lk.link;
+  function fallback(){
+    // clipboard API 不可用/被拒时降级：textarea + execCommand，附带选中反馈
+    const ta = document.createElement('textarea');
+    ta.value = link; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch(e) { ok = false; }
+    document.body.removeChild(ta);
+    if (ok) toast('提取链接已复制:\n' + link);
+    else toast('复制失败，请手动复制:\n' + link);
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(link).then(()=>toast('提取链接已复制:\n'+link)).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+async function genAddresses(){
+  const d = await post('/api/addresses/generate', { count:+$('#genCount').value });
+  if (d.ok){ toast('生成任务已启动: ' + d.task_id); loadTasks(); } else toast('失败: ' + (d.detail||''));
+}
+async function markUsed(addr){
+  const use = prompt('用途(留空=未用):', '');
+  if (use === null) return;
+  await post(`/api/addresses/${encodeURIComponent(addr)}/mark`, { used_for:use });
+  loadAddr();
+}
+async function exportCsv(){
+  const r = await fetch('/api/export'); const t = await r.text();
+  const blob = new Blob([t], {type:'text/plain'}); const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'duck_pool.txt'; a.click();
+}
+async function inbox(addr){
+  $('#drawTitle').textContent = addr;
+  $('#drawMails').innerHTML = '加载中…';
+  $('#drawer').classList.add('open'); $('#drawer').setAttribute('aria-hidden','false'); const m=document.getElementById('mask'); if(m) m.classList.add('on');
+  const d = await j(`/api/addresses/${encodeURIComponent(addr)}/inbox`);
+  if (!d || !d.ok){ $('#drawMails').innerHTML = '<div class="muted" style="color:var(--red)">收件箱查询失败：' + esc((d&&(d.detail||d.text))||'未知错误') + '</div>'; return; }
+  $('#drawBind').textContent = d.bind_email || '-';
+  if (!d.mails || !d.mails.length){ $('#drawMails').innerHTML = '<div class="muted">暂无邮件</div>'; return; }
+  $('#drawMails').innerHTML = d.mails.map(m =>
+    `<div class="mail"><div class="otp">OTP: ${esc(m.otp || '未提取到')}</div>
+     <div class="muted">id=${esc(m.id)} · from=${esc(m.from)} · len=${m.raw_len}</div></div>`).join('');
+}
+function closeDrawer(){ $('#drawer').classList.remove('open'); $('#drawer').setAttribute('aria-hidden','true'); const m=document.getElementById('mask'); if(m) m.classList.remove('on'); }
+
+async function loadTasks(){
+  const d = await j('/api/tasks');
+  $('#taskList').innerHTML = (d.items||[]).map(t => {
+    const pct = t.total > 0 ? Math.min(100, Math.round((t.done/t.total)*100)) : 0;
+    const statusTag = `<span class="tag ${t.status==='done'?'ok':(t.status==='error'||t.status==='cancelled')?'err':'run'}">${t.status}</span>`;
+    const stopBtn = t.status==='running' ? `<button class="danger" onclick="stopTask('${t.id}')">停止</button>` : '';
+    // 结构化日志：时间戳浅色，✅成功绿，[!]红，[0/x]步骤蓝
+    const logHtml = t.log.map(l => {
+      const m = l.match(/^\[(\d{2}:\d{2}:\d{2})\] (.*)$/);
+      const ts = m ? `<span class="ts">[${m[1]}]</span> ` : '';
+      const body = m ? m[2] : l;
+      let cls = '';
+      if (body.includes('✅')) cls = 'ok';
+      else if (body.startsWith('[!]') || body.includes('失败') || body.includes('quota')) cls = 'err';
+      else if (body.startsWith('[停止]') || body.includes('超时')) cls = 'warn';
+      else if (/^\[\d+\/\d+\]/.test(body)) cls = 'step';
+      return `<span class="line ${cls}">${ts}${esc(body)}</span>`;
+    }).join('');
+    return `<div class="taskcard ${t.status}">
+      <div class="taskhead">
+        <span class="t">${esc(t.title)}</span>
+        ${statusTag}
+        <span class="muted">${t.ok}✅ / ${t.fail}❌ / ${t.total}总 · ${t.elapsed}s</span>
+        ${stopBtn}
+      </div>
+      ${t.total > 0 ? `<div class="progressbar"><i style="width:${pct}%"></i></div>` : ''}
+      <div class="logbox">${logHtml || '<span class="muted">等待日志…</span>'}</div>
+    </div>`;
+  }).join('') || '<div class="muted">暂无任务</div>';
+}
+async function stopTask(id){
+  if (!confirm('确定停止该任务？当前正在执行的名额会跑完，剩余名额取消。')) return;
+  const d = await post(`/api/tasks/${id}/stop`);
+  toast(d.ok ? '已停止: ' + (d.status||'') : '失败');
+  loadTasks();
+}
+
+async function refreshStats(){
+  const [a, ad] = await Promise.all([j('/api/accounts'), j('/api/addresses?limit=1')]);
+  if (a && a.ok) $('#stAcct').textContent = a.total;
+  if (ad && ad.ok) $('#stAddr').textContent = ad.total;
+  const f = await j('/api/addresses?limit=1&unused=true'); if (f && f.ok) $('#stFree').textContent = f.total;
+}
+setInterval(() => { refreshStats(); loadSupply(); loadProd(); loadProxies(); const tp = document.getElementById('pg-tasks'); if (tp && tp.classList.contains('on')) loadTasks(); }, 5000);
+loadCfg(); loadAccts(); loadAddr(); loadSupply(); loadProd(); loadProxies(); refreshStats();
+
+// ── F-08 别名：页面加载时只执行一次的定时器与统计（loadOlk 翻页/切 tab 不再重复注册）──
+clearInterval(window.__olkAliasTimer);
+window.__olkAliasTimer = setInterval(olkAliasRefresh, 30000);
+setTimeout(olkAliasRefresh, 1500);
+// 可分裂统计（周期维度：基数/本周可建/共计/已建/冻结/封顶）
+  j('/api/outlook/alias_stats').then(sd => {
+    if (sd && sd.ok !== false) {
+      const txt = `基数 ${sd.gen_available} · 周天可建 ${sd.week_remain} · 共计可建 ${sd.cap_total} · 已建 ${sd.alias_total}` +
+                  ` · 每周单建满${sd.weekly_per_account}冻结 ${sd.week_frozen} 个（7天后重置）` +
+                  ` · 累计满${sd.max_per_account}不可建 ${sd.full_limit} 个`;
+      document.querySelectorAll('.olkAliasInfo').forEach(el => el.textContent = txt);
+    }
+  }).catch(() => document.querySelectorAll('.olkAliasInfo').forEach(el => el.textContent = '统计失败'));
+
+
+/* ── QuackDeck 增强：KPI/徽章/命令回显/导航滚动定位（独立命名空间，不覆盖生产函数）── */
+(function(){
+  const $ = s => document.getElementById(s);
+  /* ── 危险清空：动态注入按钮，保持生产 body 不变 ── */
+  const qkDangerStyle = b => {
+    b.className = 'btn';
+    b.style.cssText = 'background:#b42318;color:#fff;border-color:#b42318;margin-left:auto';
+    b.type = 'button';
+  };
+  const qkClearAddr = async () => {
+    const n = (typeof addrState !== 'undefined' && addrState.total) || document.querySelectorAll('#addrBody tr').length || 0;
+    if (!confirm(`危险操作：不可恢复，将删除全部 ${n} 个子号。确认继续？`)) return;
+    const d = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    if (!d.ok) { toast('清空子号失败: ' + (d.detail || d.text || '')); return; }
+    toast(`已清空全部 ${d.cleared || 0} 个子号`);
+    if (typeof loadAddr === 'function') loadAddr();
+    if (typeof refreshStats === 'function') refreshStats();
+  };
+  const qkClearAcct = async () => {
+    const n = (typeof acctState !== 'undefined' && acctState.total) || document.querySelectorAll('#acctBody tr').length || 0;
+    if (!confirm(`将删除全部 ${n} 个母号及其全部子号，不可恢复。确认继续？`)) return;
+    const d = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    if (!d.ok) { toast('清空母号失败: ' + (d.detail || d.text || '')); return; }
+    toast(`已清空 ${d.accounts || 0} 个母号及 ${d.addresses || 0} 个子号`);
+    if (typeof loadAccts === 'function') loadAccts();
+    if (typeof refreshStats === 'function') refreshStats();
+  };
+  window.qkClearAddr = qkClearAddr;
+  window.qkClearAcct = qkClearAcct;
+  const injectClearButtons = () => {
+    const pool = findSec('pool', 'F-03');
+    if (pool && !pool.querySelector('[data-qk-clear-addr]')) {
+      const b = document.createElement('button'); b.textContent = '清空全部子号'; b.dataset.qkClearAddr = '1'; b.onclick = qkClearAddr; qkDangerStyle(b);
+      (pool.querySelector('.hd') || pool.querySelector('.bd'))?.appendChild(b);
+    }
+    const acct = [...document.querySelectorAll('#pg-accounts .sec')].find(s => s.querySelector('.idx')?.textContent.trim() === 'L-03' && s.querySelector('h2')?.textContent.includes('账号池'));
+    if (acct && !acct.querySelector('[data-qk-clear-acct]')) {
+      const b = document.createElement('button'); b.textContent = '清空全部母号'; b.dataset.qkClearAcct = '1'; b.onclick = qkClearAcct; qkDangerStyle(b);
+      (acct.querySelector('.hd') || acct.querySelector('.bd'))?.appendChild(b);
+    }
+  };
+  const bindTotal = () => fetch('/api/bind-mailboxes?limit=1').then(r=>r.json()).then(d => {
+    if (d && d.ok && $('kpiBind')) $('kpiBind').textContent = d.total;
+    if (d && d.ok && $('nBind')) $('nBind').textContent = d.total;
+  }).catch(()=>{});
+  const fitKpiFont = () => {
+    document.querySelectorAll('.kpi .val').forEach(el => {
+      el.style.fontSize = '';
+      let fs = 24;
+      while (fs > 8 && el.scrollWidth > el.clientWidth + 2) {
+        fs -= 1;
+        el.style.fontSize = fs + 'px';
+      }
+    });
+  };
+  /* ── 概览页 A 版风格数据：统计条 / 最近地址 / 任务进度 / 命令回显 ── */
+  const _stBadge = (usedFor) => {
+    if (!usedFor) return '<span class="ov-st">未用</span>';
+    if (usedFor.startsWith('extracted:')) return '<span class="ov-st used">已提取</span>';
+    if (usedFor.startsWith('gpt')) return '<span class="ov-st used">GPT</span>';
+    return '<span class="ov-st used">已用</span>';
+  };
+  const loadOverview = () => {
+    if (!$('ovTodayExt')) return;
+    if (window.__ovLoading) return;   // inFlight 防重叠请求
+    window.__ovLoading = true;
+    fetch('/api/overview').then(r => {
+      if (!r.ok) throw new Error('overview ' + r.status);
+      return r.json();
+    }).then(d => {
+      if (!d || !d.ok) return;
+      const t = d.today || {};
+      if ($('ovTodayExt')) $('ovTodayExt').textContent = t.extracted != null ? t.extracted : '-';
+      if ($('ovRegOk')) $('ovRegOk').textContent = t.reg_ok != null ? t.reg_ok : '-';
+      if ($('ovRegFail')) $('ovRegFail').textContent = t.reg_fail != null ? t.reg_fail : '-';
+      if ($('ovFailRate')) $('ovFailRate').textContent = (t.fail_rate != null ? t.fail_rate : 0) + '%';
+      if ($('ovSrcDist')) {
+        const dist = d.bind_sources || {};
+        const html = Object.keys(dist).length
+          ? '绑定来源: ' + Object.entries(dist).map(([k, v]) => `<b>${_esc(k)} ${v}</b>`).join(' · ')
+          : '绑定来源: -';
+        $('ovSrcDist').innerHTML = html;
+      }
+      if ($('ovRecent')) {
+        const rows = (d.recent || []).map(r => `<tr>
+          <td>${_esc(r.address)}</td><td>${_esc(r.username)}</td>
+          <td>${_stBadge(r.used_for)}</td>
+          <td class="muted">${_esc(r.created_at || '').slice(5, 16)}</td>
+          <td><button class="ov-cp" data-cp="${_esc(r.address)}">⧉</button></td></tr>`).join('');
+        $('ovRecent').innerHTML = rows || '<tr><td colspan="5" class="muted">暂无地址</td></tr>';
+        $('ovRecent').querySelectorAll('.ov-cp').forEach(b => b.addEventListener('click', () => {
+          navigator.clipboard.writeText(b.dataset.cp).then(() => { b.textContent = '✓'; setTimeout(() => { b.textContent = '⧉'; }, 1000); });
+        }));
+      }
+    }).catch(()=>{}).then(() => { window.__ovLoading = false; }, () => { window.__ovLoading = false; });
+    fetch('/api/tasks').then(r => {
+      if (!r.ok) throw new Error('tasks ' + r.status);
+      return r.json();
+    }).then(d => {
+      if (!d || !d.ok || !$('ovTasks')) return;
+      const items = (d.items || []).filter(t => t.status === 'running' || t.status === 'queued').slice(0, 4);
+      if (!items.length) {
+        $('ovTasks').innerHTML = '<div class="note">无运行中任务（到任务页查看历史/定时）</div>';
+        return;
+      }
+      $('ovTasks').innerHTML = items.map(t => {
+        const pct = t.total > 0 ? Math.min(100, Math.round((t.done || 0) * 100 / t.total)) : 0;
+        return `<div class="ov-task">
+          <div class="ov-t1"><b>${_esc(t.title || t.kind)}</b><span class="ov-run">${t.status === 'queued' ? '排队' : '运行中'}</span></div>
+          <div class="ov-bar"><i style="width:${pct}%"></i></div>
+          <div class="ov-t2"><span>${t.done || 0} / ${t.total || 0} (ok ${t.ok || 0})</span><span>${pct}%</span></div>
+        </div>`;
+      }).join('');
+    }).catch(()=>{});
+  };
+  const sync = () => {
+    const a = $('stAcct'), ad = $('stAddr'), f = $('stFree'), d = $('currentDomain');
+    if ($('kpiAcct')) $('kpiAcct').textContent = a ? a.textContent : '-';
+    if ($('kpiAddr')) $('kpiAddr').textContent = ad ? ad.textContent : '-';
+    if ($('kpiFree')) $('kpiFree').textContent = f ? f.textContent : '-';
+    if ($('kpiDomain')) { $('kpiDomain').textContent = d ? d.textContent : '-'; $('kpiDomain').title = d ? d.textContent : ''; }
+    if ($('nAcct')) $('nAcct').textContent = a ? a.textContent : '-';
+    if ($('nAddr')) $('nAddr').textContent = ad ? ad.textContent : '-';
+    if ($('nPool')) $('nPool').textContent = ad ? ad.textContent : '-';
+    fitKpiFont();
+  };
+  setInterval(sync, 2000);
+  setInterval(bindTotal, 15000);
+  setInterval(loadOverview, 5000);
+  /* ── 自绘 QuackDeck 下拉：替代原生 select 系统弹窗感（保留 select value/onchange）── */
+  const enhanceSelect = (sel) => {
+    if (!sel || sel.dataset.qkSel) return;
+    sel.dataset.qkSel = '1';
+    const wrap = document.createElement('div');
+    wrap.className = 'qk-sel';
+    sel.parentNode.insertBefore(wrap, sel);
+    sel.style.display = 'none';
+    const pick = () => sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : '';
+    const trigger = document.createElement('div');
+    trigger.className = 'qk-sel-trigger';
+    trigger.innerHTML = `<span class="qk-sel-val"></span><span class="qk-sel-arr">▼</span>`;
+    trigger.querySelector('.qk-sel-val').textContent = pick();
+    const pop = document.createElement('div');
+    pop.className = 'qk-sel-pop';
+    [...sel.options].forEach(opt => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'qk-sel-opt' + (opt.selected ? ' sel' : '');
+      b.textContent = opt.text;
+      b.addEventListener('click', () => {
+        sel.value = opt.value;
+        pop.querySelectorAll('.qk-sel-opt').forEach(x => x.classList.remove('sel'));
+        b.classList.add('sel');
+        trigger.querySelector('.qk-sel-val').textContent = opt.text;
+        wrap.classList.remove('open');
+        sel.dispatchEvent(new Event('change'));
+      });
+      pop.appendChild(b);
+    });
+    trigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.querySelectorAll('.qk-sel.open').forEach(x => { if (x !== wrap) x.classList.remove('open'); });
+      wrap.classList.toggle('open');
+    });
+    wrap.appendChild(trigger);
+    wrap.appendChild(pop);
+  };
+  document.addEventListener('click', () => {
+    document.querySelectorAll('.qk-sel.open').forEach(x => x.classList.remove('open'));
+  });
+  ['addrFilter', 'regSource', 'cfgMailSource'].forEach(id => {
+    const s = document.getElementById(id);
+    if (s) enhanceSelect(s);
+  });
+  /* ── 收件箱渲染增强：专业邮件客户端（列表 + 点击展开全文）── */
+  const _esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const _timeStr = s => {
+    if (!s) return '';
+    try {
+      const t = new Date(s);
+      if (isNaN(t.getTime())) return '';
+      const p = n => String(n).padStart(2, '0');
+      return `${p(t.getMonth()+1)}-${p(t.getDate())} ${p(t.getHours())}:${p(t.getMinutes())}`;
+    } catch(e) { return ''; }
+  };
+  const _avColor = name => {
+    const n = (name || '?').split('').reduce((a,c) => a + c.charCodeAt(0), 0);
+    const colors = ['#b6f36a','#6ec2f5','#a68ff0','#f5b544','#f5645a','#7bc96f','#f0b84a','#e06a5f'];
+    return colors[n % colors.length];
+  };
+  const enhanceMails = () => {
+    const box = $('drawMails');
+    if (!box) return;
+    // 用户已展开详情时不重建（防止 fetch 回调/重复触发把详情打回列表）
+    const detail = document.getElementById('qkDetail');
+    if (detail && detail.style.display === 'block') return;
+    // 优先用已 fetch 的完整数据（subject/date/body）；否则从生产渲染的 .mail 提取
+    const mails = [...box.querySelectorAll('.mail')];
+    const dataArr = window.__qkMailData;
+    if (!mails.length && !dataArr) return;
+    const listHtml = (dataArr && dataArr.length ? dataArr : mails).map((it, i) => {
+      const mail = it.querySelector ? it : null;
+      const otpEl = mail ? mail.querySelector('.otp') : null;
+      const mutedEl = mail ? mail.querySelector('.muted') : null;
+      const txt = mutedEl ? mutedEl.textContent : '';
+      const m = txt.match(/id=(\S+)\s*·\s*from=(\S+)\s*·\s*len=(\d+)/);
+      let from = dataArr ? (it.from || '') : (m ? m[2] : '');
+      let otp = '';
+      if (dataArr) otp = (it.otp || '');
+      else if (otpEl) otp = (otpEl.textContent || '').replace(/^OTP:\s*/i, '').trim();
+      const subject = dataArr ? (it.subject || '(无主题)') : '(未加载主题)';
+      const date = dataArr ? _timeStr(it.date) : '';
+      const body = dataArr ? (it.body || '') : '';
+      const at = from.lastIndexOf('@');
+      const name = at > -1 ? from.slice(0, at) : (from || '?');
+      const domain = at > -1 ? from.slice(at + 1) : 'duck.com';
+      const av = name.slice(0, 2).toUpperCase();
+      const avc = _avColor(name);
+      return `<div class="qk-row ${i===0?'qk-row-new':''}" data-qk-i="${i}">
+        <div class="qk-av" style="background:${avc}">${_esc(av)}</div>
+        <div class="qk-main">
+          <div class="qk-line1">
+            <span class="qk-name">${_esc(name)}${domain ? ` <span class="qk-dom">@${_esc(domain)}</span>` : ''}</span>
+            <span class="qk-date">${_esc(date)}</span>
+          </div>
+          <div class="qk-subj">${otp ? `<span class="qk-otptag">${_esc(otp)}</span>` : ''}${_esc(subject)}</div>
+          <div class="qk-prev">${_esc(body).slice(0, 160)}</div>
+        </div>
+      </div>`;
+    }).join('');
+    box.innerHTML = `<div class="qk-list">${listHtml}</div>
+      <div class="qk-detail" id="qkDetail" style="display:none">
+        <button class="qk-back" onclick="window.__qkBack && window.__qkBack()">← 返回列表</button>
+        <div class="qk-detail-head" id="qkDetailHead"></div>
+        <div class="qk-detail-body" id="qkDetailBody"></div>
+      </div>`;
+    // 点击展开全文
+    box.querySelectorAll('.qk-row').forEach(row => {
+      row.addEventListener('click', () => {
+        const i = +row.dataset.qkI;
+        const data = window.__qkMailData && window.__qkMailData[i];
+        if (!data) return;
+        const otpEl2 = row.querySelector('.qk-otptag');
+        const otp = otpEl2 ? otpEl2.textContent : '';
+        const at2 = (data.from||'').lastIndexOf('@');
+        const nm = at2 > -1 ? data.from.slice(0, at2) : (data.from || '未知');
+        document.getElementById('qkDetailHead').innerHTML =
+          `<div class="qk-dsubj">${_esc(data.subject || '(无主题)')}</div>
+           <div class="qk-dmeta">${_esc(nm)} · ${_esc(_timeStr(data.date))} · ${data.raw_len||0} bytes${otp ? ` · OTP: <b>${_esc(otp)}</b>` : ''}</div>`;
+        document.getElementById('qkDetailBody').textContent = data.body || '(无正文)';
+        box.querySelector('.qk-list').style.display = 'none';
+        document.getElementById('qkDetail').style.display = 'block';
+      });
+    });
+    window.__qkBack = () => {
+      document.getElementById('qkDetail').style.display = 'none';
+      const l = box.querySelector('.qk-list'); if (l) l.style.display = 'block';
+    };
+    // 详情区滚动到顶部
+    const dl = document.querySelector('.drawer .dl'); if (dl) dl.scrollTop = 0;
+  };
+  const mailsBox = $('drawMails');
+  if (mailsBox) {
+    // 常驻 observer：每次生产 inbox() 写入 .mail 都触发增强（不 disconnect）
+    // 防重入：_enhancing 标志挡住 enhanceMails 内部 innerHTML 替换引起的递归
+    let _enhancing = false;
+    let _qkFetchSeq = 0;   // 请求序号：防快速切换地址时旧请求覆盖新数据
+    const _observer = new MutationObserver(() => {
+      if (_enhancing) return;
+      if (!mailsBox.querySelector('.mail')) return;   // 只响应生产 inbox() 写入的 .mail
+      _enhancing = true;
+      window.__qkMailData = null;   // 清空旧地址缓存，避免换地址时短暂显示上一封
+      try { enhanceMails(); } finally { _enhancing = false; }
+      // 抽屉信息区加复制按钮：复制完整 duck 地址 / 绑定邮箱
+      try {
+        const dm = document.querySelector('.drawer .dm');
+        const addr = $('drawTitle') ? $('drawTitle').textContent.trim() : '';
+        if (dm && addr && !dm.querySelector('.qk-copyrow')) {
+          const bind = dm.querySelector('b') ? dm.querySelector('b').textContent : '';
+          const row = document.createElement('div');
+          row.className = 'qk-copyrow';
+          row.innerHTML = `<button class="qk-copy" data-copy="${_esc(addr)}" data-lbl="收件地址"><span class="qk-copylbl">收件地址</span>${_esc(addr)} ⧉</button>` +
+                          (bind && bind !== '-' ? `<button class="qk-copy" data-copy="${_esc(bind)}" data-lbl="绑定邮箱"><span class="qk-copylbl">绑定邮箱</span>${_esc(bind)} ⧉</button>` : '');
+          row.querySelectorAll('.qk-copy').forEach(b => b.addEventListener('click', () => {
+            navigator.clipboard.writeText(b.dataset.copy).then(() => {
+              const lbl = b.dataset.lbl;
+              b.innerHTML = `<span class="qk-copylbl">${lbl}</span>已复制 ✓`;
+              setTimeout(() => { b.innerHTML = `<span class="qk-copylbl">${lbl}</span>${b.dataset.copy} ⧉`; }, 1200);
+            });
+          }));
+          dm.appendChild(row);
+        }
+      } catch (e) {}
+      // 生产 inbox() 渲染完成后再 fetch 本地址完整数据（补 subject/date/body）
+      const addr = $('drawTitle') ? $('drawTitle').textContent.trim() : '';
+      if (addr && addr.indexOf('@') > 0) {
+        const mySeq = ++_qkFetchSeq;
+        fetch(`/api/addresses/${encodeURIComponent(addr)}/inbox`).then(r => r.json()).then(d => {
+          // 竞态保护：仅当仍是最新请求且抽屉标题还是该地址时才写入
+          const curAddr = $('drawTitle') ? $('drawTitle').textContent.trim() : '';
+          if (mySeq !== _qkFetchSeq || curAddr !== addr) return;
+          if (d && d.ok && d.mails) {
+            window.__qkMailData = d.mails;
+            _enhancing = true;
+            try { enhanceMails(); } finally { _enhancing = false; }
+          }
+        }).catch(()=>{});
+      }
+    });
+    _observer.observe(mailsBox, { childList: true, subtree: true });
+  }
+  /* ── 导航入口 → 功能区滚动定位（A 方案入口实际带动）── */
+  const findSec = (page, idx) => {
+    const pg = document.getElementById('pg-' + page);
+    if (!pg) return null;
+    const secs = pg.querySelectorAll('.sec');
+    for (const s of secs) {
+      const hd = s.querySelector('.hd');
+      if (hd && hd.querySelector('.idx') && hd.querySelector('.idx').textContent.trim() === idx) return s;
+    }
+    return null;
+  };
+  const goTab = (dataP) => {
+    const tg = document.getElementById('pg-' + dataP);
+    if (tg) tg.classList.add('on');
+    document.querySelectorAll('.page').forEach(x => x.classList.remove('on'));
+    if (tg) tg.classList.add('on');
+    // 同步 tab 高亮：只高亮第一个匹配 tab（避免多个同页 tab 同时亮）
+    document.querySelectorAll('.tab').forEach(x => x.classList.remove('on'));
+    const firstTab = [...document.querySelectorAll('.tab')].find(x => x.dataset.p === dataP);
+    if (firstTab) firstTab.classList.add('on');
+  };
+  /* 概览页快捷入口（qk-tile onclick 调用，需全局可见） */
+  window.goTab = goTab;
+  window.qkGo = (page, idx) => {
+    setTimeout(() => {
+      const sec = findSec(page, idx);
+      const tg = document.getElementById('pg-' + page);
+      if (sec) {
+        sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        sec.style.boxShadow = '0 0 0 2px #b6f36a, 0 0 22px rgba(182,243,106,.45)';
+        setTimeout(() => { sec.style.boxShadow = ''; }, 1600);
+      } else if (tg) {
+        tg.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 380);
+  };
+  window.qkInboxTile = () => {
+    setTimeout(() => {
+      const poolPg = document.getElementById('pg-pool');
+      if (poolPg && !poolPg.classList.contains('on')) {
+        document.querySelectorAll('.page').forEach(x => x.classList.remove('on'));
+        poolPg.classList.add('on');
+        document.querySelectorAll('.tab').forEach(x => x.classList.remove('on'));
+        const firstPoolTab = [...document.querySelectorAll('.tab')].find(x => x.dataset.p === 'pool');
+        if (firstPoolTab) firstPoolTab.classList.add('on');
+      }
+      const firstAddrBtn = document.querySelector('#addrBody button[data-addr]');
+      if (firstAddrBtn) {
+        const sec2 = findSec('pool', 'L-01');
+        if (sec2) sec2.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const addr = firstAddrBtn.dataset.addr;
+        setTimeout(() => { try { window.inbox(addr); } catch(e) { console.error(e); } }, 300);
+      }
+    }, 380);
+  };
+  const navMap = [
+    { label: '概览',     page: 'overview', idx: null },
+    { label: '子号池',   page: 'pool',     idx: null },
+    { label: '子号',     page: 'pool',     idx: null },
+    { label: '提号入口', page: 'pool',     idx: 'F-01' },
+    { label: '提号',     page: 'pool',     idx: 'F-01' },
+    { label: 'GPT',      page: 'pool',     idx: 'F-01' },
+    { label: '母号池',   page: 'accounts', idx: 'L-03' },
+    { label: '母号',     page: 'accounts', idx: 'L-03' },
+    { label: '绑定邮箱', page: 'mailbox',  idx: 'L-02' },
+    { label: '收件探测', page: 'mailbox',  idx: 'L-04' },
+    { label: '收件箱',   page: 'pool',     idx: 'L-01', action: 'inbox' },
+    { label: '产号任务', page: 'tasks',    idx: null },
+    { label: '任务',     page: 'tasks',    idx: null },
+    { label: '代理配置', page: 'config',   idx: 'C-04' },
+    { label: '设置',     page: 'config',   idx: null }
+  ];
+  document.querySelectorAll('.tab').forEach(t => {
+    t.addEventListener('click', () => {
+      const label = (t.textContent || '').trim();
+      // 精确匹配优先，其次按标签长度降序做子串匹配（防「子号池/子号」误命中）
+      let hit = navMap.find(n => n.label === label);
+      if (!hit) {
+        const cands = navMap.filter(n => label.indexOf(n.label) !== -1);
+        hit = cands.sort((a,b) => b.label.length - a.label.length)[0];
+      }
+      if (!hit) return;
+      const page = hit.page;
+      const tg = document.getElementById('pg-' + page);
+      setTimeout(() => {
+        const sec = findSec(page, hit.idx);
+        if (hit.action === 'inbox') {
+          // 真收件箱：切到 pool 页，从地址表第一行拿地址，调用生产 inbox(addr) 打开抽屉
+          const poolPg = document.getElementById('pg-pool');
+          if (poolPg && !poolPg.classList.contains('on')) {
+            document.querySelectorAll('.page').forEach(x => x.classList.remove('on'));
+            poolPg.classList.add('on');
+          }
+          const firstAddrBtn = document.querySelector('#addrBody button[data-addr]');
+          const sec2 = findSec('pool', 'L-01');
+          if (firstAddrBtn && sec2) {
+            sec2.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            const addr = firstAddrBtn.dataset.addr;
+            setTimeout(() => { try { window.inbox(addr); } catch(e) { console.error(e); } }, 300);
+          } else if (sec2) {
+            sec2.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+          return;
+        }
+        if (sec) {
+          sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          sec.style.boxShadow = '0 0 0 2px #b6f36a, 0 0 22px rgba(182,243,106,.45)';
+          setTimeout(() => { sec.style.boxShadow = ''; }, 1600);
+        } else if (tg) {
+          tg.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }, 350);
+    }, true);
+  });
+  window.addEventListener('load', () => { sync(); bindTotal(); injectClearButtons(); });
+  document.addEventListener('DOMContentLoaded', injectClearButtons);
+  setInterval(injectClearButtons, 2000);
+})();
+</script>
+</body>
+</html>
