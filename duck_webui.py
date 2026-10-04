@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "duck_webui.json")
+DUCK_DISABLE_BG = os.environ.get("DUCK_DISABLE_BG", "").strip().lower() in ("1", "true", "yes")
 
 # 脚本所在目录优先（防止旧版 /root/duck_pool 遮蔽新版代码），再回退旧路径
 sys.path.insert(0, ROOT)
@@ -47,7 +48,7 @@ app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
 DEFAULT_CONFIG = {
     "cf_api_url": "https://your-cf-worker.example.workers.dev",
     "cf_admin_token": "cfadmin",
-    "cf_domain": "your-domain.example",   # 实际绑定池（与 duck_pool.py 默认对齐）
+    "cf_domain": "your-domain.example",   # 2026-09-27：与 duck_pool.py 默认对齐（实际绑定池）
     "cf_proxy": "socks5h://127.0.0.1:1081",
     "proxies": ["socks5://127.0.0.1:1081", "socks5://127.0.0.1:1082",
                 "socks5://127.0.0.1:1082", "socks5://127.0.0.1:1084",
@@ -56,7 +57,7 @@ DEFAULT_CONFIG = {
     "concurrency": 3,
     "mail_source": "cf",   # cf | outlook | hotmail | icloud
     "mail_sources_enabled": {"cf": True, "outlook": True, "hotmail": True, "icloud": True},
-    "extract_token": "duckpool2026",   # 提号 API 访问令牌
+    "extract_token": os.environ.get("DUCK_EXTRACT_TOKEN", ""),   # 提号 API 访问令牌
     "auto_supply": False,      # 自动供给开关：池子水位低时自动补货（注册账号+生成地址）
     "supply_min": 20,          # 未用地址低于此值触发补货
     "supply_target": 50,       # 补货目标水位
@@ -319,128 +320,173 @@ def _mark_addr_cooldown(username: str) -> None:
     conn.commit()
 
 
-def _gen_addresses_wrapper(task: Task, count: int):
-    """多线程从账号池生成 @duck.com 地址（每线程一个账号，串行生成防重复）。
+ADDR_BATCH_PER_ACCT = max(1, int(os.environ.get("ADDR_BATCH_PER_ACCT", "5") or "5"))
+_GEN_LOCK = threading.Lock()   # 产号任务(手动/自动补号/定时)全局互斥
 
-    优化（2026-09）：只选今日未打满的号（单号日限 DAILY_ADDR_LIMIT），
-    已打满的号不再遍历白试——定时补货/多次生产不会全池空扫。
+
+def _gen_addresses_wrapper(task: Task, count: int):
+    """顺序游标产号：从上次游标后按 username 顺序生成 @duck.com 地址。
+
+    用户要求（2026-10-03）：自动补号/自动产子号/手动按钮统一逻辑——
+    从游标顺序续进，今日已生成过子号的母号标记跳过（不重复产），
+    到尾末回绕继续，绝不每次从头抽干前几个号；每号每批
+    ADDR_BATCH_PER_ACCT 个，全局 total 达标即停。游标每处理完一个号
+    即写入 meta 表，任务中断也不丢进度。
     """
-    conn = _db()
-    today = time.strftime("%Y-%m-%d")
-    now_ts = time.time()
-    accounts = conn.execute(
-        "SELECT a.username, a.access_token, "
-        "COALESCE((SELECT count(*) FROM addresses ad "
-        "          WHERE ad.username=a.username AND ad.created_at LIKE ?),0) AS today_cnt, "
-        "COALESCE(a.fingerprint,'') AS fingerprint "
-        "FROM accounts a "
-        "WHERE a.access_token != '' AND (a.status IS NULL OR a.status='' OR a.status='ok') "
-        "AND (a.addr_cooldown_until IS NULL OR a.addr_cooldown_until=0 "
-        "     OR a.addr_cooldown_until <= ?)",
-        (today + '%', now_ts)).fetchall()
-    # 过滤今日已打满的号
-    accounts = [r for r in accounts if r[2] < duck_pool.DAILY_ADDR_LIMIT]
-    # 冷却中的号跳过（日志可见，但不再遍历白试）
-    cooled = conn.execute(
-        "SELECT count(*) FROM accounts WHERE access_token != '' "
-        "AND (status IS NULL OR status='' OR status='ok') "
-        "AND addr_cooldown_until > ?", (now_ts,)).fetchone()[0]
-    if cooled:
-        task.add_log(f"[跳过] {cooled} 个母号在子号冷却中（明日恢复），不遍历")
-    # conn 由线程本地管理，无需 close
-    if not accounts:
-        task.add_log("[!] 账号池为空或全部号今日已打满/冷却，无需生成")
+    if not _GEN_LOCK.acquire(blocking=False):
+        task.add_log("[!] 已有产号任务进行中，本次跳过（防并发重复产号）")
         if task.status != "cancelled":
             task.status = "done"
         task.done = task.total
         return
-
-    used_addrs: set = set()
-    lock = threading.Lock()
-    stop = threading.Event()
-    pool_proxies = available_proxies() or [duck_pool.CF_PROXY]
-    if not pool_proxies:
-        pool_proxies = [duck_pool.CF_PROXY]
-
-    def _worker(acct, px):
-        if task.stop_event.is_set():
+    try:
+        conn = _db()
+        today = time.strftime("%Y-%m-%d")
+        now_ts = time.time()
+        rows = conn.execute(
+            "SELECT a.username, a.access_token, "
+            "COALESCE((SELECT count(*) FROM addresses ad "
+            "          WHERE ad.username=a.username AND ad.created_at LIKE ?),0) AS today_cnt, "
+            "COALESCE(a.fingerprint,'') AS fingerprint "
+            "FROM accounts a "
+            "WHERE a.access_token != '' AND (a.status IS NULL OR a.status='' OR a.status='ok') "
+            "AND (a.addr_cooldown_until IS NULL OR a.addr_cooldown_until=0 "
+            "     OR a.addr_cooldown_until <= ?) "
+            "ORDER BY a.username",
+            (today + '%', now_ts)).fetchall()
+        # 冷却中的号跳过（日志可见，但不再遍历白试）
+        cooled = conn.execute(
+            "SELECT count(*) FROM accounts WHERE access_token != '' "
+            "AND (status IS NULL OR status='' OR status='ok') "
+            "AND addr_cooldown_until > ?", (now_ts,)).fetchone()[0]
+        if cooled:
+            task.add_log(f"[跳过] {cooled} 个母号在子号冷却中（明日恢复），不遍历")
+        # conn 由线程本地管理，无需 close
+        # 顺序游标续进：先在完整排序列表定位上次号（含今日已产号，避免
+        # "上次号今日已产被过滤后查不到→从头"的缺口），从其后开始到尾末回绕，
+        # 再过滤今日已生成过子号的号（用户要求：已产今天标记不生成）
+        cursor = duck_pool.gen_cursor_get()
+        start = 0
+        if cursor:
+            idx = next((i for i, r in enumerate(rows) if r[0] == cursor), -1)
+            if idx != -1:
+                start = idx + 1
+                task.add_log(f"[游标] 从 {cursor} 后继续")
+            else:
+                task.add_log(f"[游标] 上次号 {cursor} 已不在池中，从头开始")
+        else:
+            task.add_log("[游标] 首次/无记录，从第一个号开始")
+        ordered = rows[start:] + rows[:start]
+        accounts = [r for r in ordered if r[2] == 0]
+        if not accounts:
+            task.add_log("[!] 今日无未产号（全部今日已产/无效/冷却），无需生成")
+            if task.status != "cancelled":
+                task.status = "done"
+            task.done = task.total
             return
-        u, at, _, fp = acct
-        # 2026-09-27b：子号生成复用母号注册指纹（无=老号回退随机）
-        http = _HTTP(px.replace("socks5://", "socks5h://"), imp=(fp or None))
-        local_ok = 0
-        dup_same = 0
-        fail_reason = ""
-        while not stop.is_set():
-            if task.stop_event.is_set():
+        task.add_log(f"[产号] 可产 {len(accounts)} 个母号，每号每批 {ADDR_BATCH_PER_ACCT} 个，达标 {task.total} 即停")
+
+        used_addrs: set = set()
+        lock = threading.Lock()
+        stop = threading.Event()
+        pool_proxies = available_proxies() or [duck_pool.CF_PROXY]
+        if not pool_proxies:
+            pool_proxies = [duck_pool.CF_PROXY]
+        batch = ADDR_BATCH_PER_ACCT
+
+        next_idx = 0
+        idx_lock = threading.Lock()
+
+        def _worker():
+            if task.stop_event.is_set() or stop.is_set():
                 return
-            # 全局配额：以 DB 实际插入成功数为准，达标即全员停止
-            ok_n, _, _ = task.snapshot()
-            if ok_n >= task.total:
-                stop.set()
+            with idx_lock:
+                nonlocal next_idx
+                i = next_idx
+                next_idx += 1
+            if i >= len(accounts):
                 return
-            # 2026-09-27c：单号上限改为 DAILY_ADDR_LIMIT（实测 20/号/日），
-            # 不再按 total 均分——total 小（如 70/7 号）时旧逻辑每号只产 10 个。
-            # 全局配额（ok_n >= task.total）仍生效，任务按总数达标即停。
-            if local_ok >= duck_pool.DAILY_ADDR_LIMIT:
-                break
-            code, d = api_generate_address(http, at)
-            if code not in (200, 201) or not d.get("address"):
-                # 403/额度 = access_token 级限制（每账号每日）→ 写冷却到次日，产号直接跳过
-                if code in (400, 403) or "quota" in str(d).lower() or "max_number" in str(d).lower():
-                    _mark_addr_cooldown(u)
-                    fail_reason = "额度满"
-                elif code == 0:
-                    # 仅连接类失败（code==0 网络/代理不可达）才禁用代理
-                    disable_proxy(px, "代理不可达", 1.0)
-                    fail_reason = f"网络错({px})"
-                else:
-                    fail_reason = f"HTTP {code}"
-                break
-            addr = f"{d['address']}@duck.com"
-            inserted = False
-            with lock:
-                # 全局配额检查 + 插入收敛到同一把锁内（防多线程超额：done > total）
+            acct = accounts[i]
+            px = pool_proxies[i % len(pool_proxies)]
+            u, at, _, fp = acct
+            # 2026-09-27b：子号生成复用母号注册指纹（无=老号回退随机）
+            http = _HTTP(px.replace("socks5://", "socks5h://"), imp=(fp or None))
+            local_ok = 0
+            dup_same = 0
+            fail_reason = ""
+            for _ in range(batch):   # 每号每批固定 batch 个，顺序轮转不抽干
+                if stop.is_set() or task.stop_event.is_set():
+                    break
+                # 全局配额：以 DB 实际插入成功数为准，达标即全员停止
                 ok_n, _, _ = task.snapshot()
                 if ok_n >= task.total:
                     stop.set()
                     break
-                if addr in used_addrs:
-                    dup_same += 1
-                    if dup_same >= 8:   # 额度满：DDG 反复返回同一地址，跳过该号
+                code, d = api_generate_address(http, at)
+                if code not in (200, 201) or not d.get("address"):
+                    # 403/额度 = access_token 级限制（每账号每日）→ 写冷却到次日，产号直接跳过
+                    if code in (400, 403) or "quota" in str(d).lower() or "max_number" in str(d).lower():
                         _mark_addr_cooldown(u)
-                        fail_reason = "额度满(重复地址)"
+                        fail_reason = "额度满"
+                    elif code == 0:
+                        # 仅连接类失败（code==0 网络/代理不可达）才禁用代理
+                        disable_proxy(px, "代理不可达", 1.0)
+                        fail_reason = f"网络错({px})"
+                    else:
+                        fail_reason = f"HTTP {code}"
+                    break
+                addr = f"{d['address']}@duck.com"
+                inserted = False
+                with lock:
+                    # 全局配额检查 + 插入收敛到同一把锁内（防多线程超额：done > total）
+                    ok_n, _, _ = task.snapshot()
+                    if ok_n >= task.total:
+                        stop.set()
                         break
-                    continue
-                dup_same = 0   # 地址已变，重置重复计数
-                used_addrs.add(addr)
-                # 只有 DB 真正插入（新地址）才计数，重复地址不算成功
-                inserted = db_add_address(addr, u)
-            if inserted:
-                task.bump(ok=1, done=1)
-                local_ok += 1
-            else:
-                continue   # 重复地址：不计数（done 仅随 ok 增长），继续尝试
-            ok_n, _, _ = task.snapshot()
-            if ok_n >= task.total:
-                stop.set()
-            time.sleep(1.2)
-        # 每账号一行汇总（成功/失败原因），不再每地址刷屏
-        if local_ok:
-            task.add_log(f"✅ {u} +{local_ok} 地址")
-        elif fail_reason:
-            task.add_log(f"⚠️ {u} 跳过: {fail_reason}")
-            task.bump(fail=1)
+                    if addr in used_addrs:
+                        dup_same += 1
+                        if dup_same >= 8:   # 额度满：DDG 反复返回同一地址，跳过该号
+                            _mark_addr_cooldown(u)
+                            fail_reason = "额度满(重复地址)"
+                            break
+                        continue
+                    dup_same = 0   # 地址已变，重置重复计数
+                    used_addrs.add(addr)
+                    # 只有 DB 真正插入（新地址）才计数，重复地址不算成功
+                    inserted = db_add_address(addr, u)
+                if inserted:
+                    task.bump(ok=1, done=1)
+                    local_ok += 1
+                else:
+                    continue   # 重复地址：不计数（done 仅随 ok 增长），继续尝试
+                ok_n, _, _ = task.snapshot()
+                if ok_n >= task.total:
+                    stop.set()
+                time.sleep(1.2)
+            # 游标推进：仅当本号实际产过地址或明确失败（额度满/网络/HTTP）时
+            # 才记录，防止中断（0 成功且无失败）把未产号越过导致丢进度
+            if local_ok >= 1 or fail_reason:
+                try:
+                    duck_pool.gen_cursor_set(u)
+                except Exception:
+                    pass
+            # 每账号一行汇总（成功/失败原因），不再每地址刷屏
+            if local_ok:
+                task.add_log(f"✅ {u} +{local_ok} 地址")
+            elif fail_reason:
+                task.add_log(f"⚠️ {u} 跳过: {fail_reason}")
+                task.bump(fail=1)
 
-    with ThreadPoolExecutor(max_workers=min(len(accounts), 4)) as ex:
-        futs = [ex.submit(_worker, a, pool_proxies[i % len(pool_proxies)])
-                for i, a in enumerate(accounts)]
-        for f in futs:
-            f.result()
-    if task.status != "cancelled":
-        task.status = "done"
-    ok_n, fail_n, _ = task.snapshot()
-    task.add_log(f"📊 完成: 新增 {ok_n} 地址 / 跳过 {fail_n}")
+        with ThreadPoolExecutor(max_workers=min(len(accounts), 4)) as ex:
+            futs = [ex.submit(_worker) for _ in accounts]
+            for f in futs:
+                f.result()
+        if task.status != "cancelled":
+            task.status = "done"
+        ok_n, fail_n, _ = task.snapshot()
+        task.add_log(f"📊 完成: 新增 {ok_n} 地址 / 跳过 {fail_n}")
+    finally:
+        _GEN_LOCK.release()
 
 
 def _start_task(task: Task, fn, *args):
@@ -563,8 +609,9 @@ def _supply_loop():
 
 
 # 启动守护线程（FastAPI import 时启动一次）
-_SUPPLY_THREAD = threading.Thread(target=_supply_loop, daemon=True)
-_SUPPLY_THREAD.start()
+if not DUCK_DISABLE_BG:
+    _SUPPLY_THREAD = threading.Thread(target=_supply_loop, daemon=True)
+    _SUPPLY_THREAD.start()
 
 
 # ── 定时产号（主人指定 N 小时自动生成一批 @duck.com 地址） ──
@@ -621,8 +668,9 @@ def _prod_loop():
                 pass
 
 
-_PROD_THREAD = threading.Thread(target=_prod_loop, daemon=True)
-_PROD_THREAD.start()
+if not DUCK_DISABLE_BG:
+    _PROD_THREAD = threading.Thread(target=_prod_loop, daemon=True)
+    _PROD_THREAD.start()
 
 
 # ── 代理池（检测/禁用/恢复） ──
@@ -686,8 +734,9 @@ def _proxy_loop():
             pass
 
 
-_PROXY_THREAD = threading.Thread(target=_proxy_loop, daemon=True)
-_PROXY_THREAD.start()
+if not DUCK_DISABLE_BG:
+    _PROXY_THREAD = threading.Thread(target=_proxy_loop, daemon=True)
+    _PROXY_THREAD.start()
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -1283,10 +1332,8 @@ def _api_inbox_impl(address: str):
     dom = bind_email.split("@")[-1].lower()
     cfg = load_config()
     meta = conn.execute("SELECT source, credential FROM bind_mailboxes WHERE email=?", (bind_email,)).fetchone()
-    # 老数据按 accounts/attempts 与配置域回退判断；新注册一律有 bind_mailboxes 记录。
-    cfg_dom = str(load_config().get("cf_domain", "")).lower().lstrip("@") or "your-domain.example"
-    src_cf = "cf" if (dom and dom == cfg_dom) else ""
-    source = (meta[0] if meta else "") or src_cf
+    # 老数据按 accounts/attempts 与域名回退判断；新注册一律有 bind_mailboxes 记录。
+    source = (meta[0] if meta else "") or ("cf" if dom in duck_pool._cf_domain_list() else "")
     credential = meta[1] if meta else ""
     if not source:
         ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()
@@ -1303,10 +1350,12 @@ def _api_inbox_impl(address: str):
                           "x-admin-auth": cfg.get("cf_admin_token", "cfadmin")})
         s.proxies = {"http": cfg.get("cf_proxy"), "https": cfg.get("cf_proxy")}
         r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
-                  params={"limit": 20, "offset": 0, "address": bind_email}, timeout=15)
+                  params={"limit": 30, "offset": 0, "address": bind_email}, timeout=15)
         if r.status_code == 200:
             d = r.json()
             for m in (d.get("results") or []) if isinstance(d, dict) else []:
+                if str(m.get("address", "")) != bind_email:
+                    continue
                 raw = duck_pool._decode_mail_raw(str(m.get("raw") or ""))
                 import re, html as _html
                 # 与 duck_pool.OTP_RE 同口径：兼容新格式 email/login?otp=...&amp;user=
@@ -1368,82 +1417,73 @@ class BindMailboxClearReq(BaseModel):
 
 @app.post("/api/bind-mailboxes/delete")
 def api_bind_mailboxes_delete(req: BindMailboxDeleteReq):
-    """软禁用指定绑定邮箱；保留行及凭据，Outlook 号由其独立页面管理。"""
+    """硬删除指定绑定邮箱行（含凭据），不可恢复。Outlook 号由独立页面管理。"""
     if not req.emails:
-        return {"ok": True, "disabled": 0}
+        return {"ok": True, "deleted": 0}
     conn = _db()
-    now = time.time()
-    disabled = 0
+    deleted = 0
     try:
         for email in req.emails:
             cur = conn.execute(
-                "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
-                "health_reason='[manual-delete]' WHERE lower(email)=lower(?)",
-                (now, email),
-            )
-            disabled += cur.rowcount
+                "DELETE FROM bind_mailboxes WHERE lower(email)=lower(?)", (email,))
+            deleted += cur.rowcount
         conn.commit()
     except Exception as e:
         conn.rollback()
         raise HTTPException(500, str(e))
-    return {"ok": True, "disabled": disabled}
+    return {"ok": True, "deleted": deleted}
 
 
 @app.post("/api/bind-mailboxes/clear")
 def api_bind_mailboxes_clear(req: BindMailboxClearReq):
-    """软禁用绑定邮箱（按来源或全部）；保留行及凭据。
+    """硬删除绑定邮箱（按来源或全部）；真删行与凭据，不可恢复。
 
+    用户要求（2026-10-03）：清空 = 真删除，不是软禁用。
     source 为空=全部；可选 cf/outlook/hotmail/icloud（2026-09-27 分类清空）。
     """
     conn = _db()
     src = (req.source or "").strip().lower()
-    # 2026-09-27: source 白名单校验（cf/outlook/hotmail/icloud/空），非法值 400
+    # source 白名单校验（cf/outlook/hotmail/icloud/空），非法值 400
     if src and src not in SOURCE_KEYS:
         raise HTTPException(400, f"未知来源: {src}（仅 {'/'.join(SOURCE_KEYS)}/空）")
     try:
-        now = time.time()
+        deleted = 0
         if src:
-            # 按来源清空：bind_mailboxes 按 source 过滤
+            # 按来源硬删除：bind_mailboxes 按 source 过滤
             cur = conn.execute(
-                "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
-                "health_reason='[manual-clear:' || ? || ']' "
-                "WHERE lower(source)=lower(?)",
-                (now, src, src))
-            disabled = cur.rowcount
-            # Outlook/Hotmail 额外处理 outlook_accounts 台账（api_bind_mailboxes UNION 的来源）
-            if src in ("outlook", "hotmail"):
+                "DELETE FROM bind_mailboxes WHERE lower(source)=lower(?)", (src,))
+            deleted += cur.rowcount
+            # Outlook/Hotmail 额外删 outlook_accounts 台账（按域区分：outlook 池=全集- hotmail 域）
+            if src == "outlook":
+                outlook_doms = sorted(set(duck_pool.OUTLOOK_ALL_DOMAINS) - set(duck_pool.HOTMAIL_DOMAINS))
+                ph = ",".join("?" * len(outlook_doms))
                 cur2 = conn.execute(
-                    "UPDATE outlook_accounts SET status='disabled', fail_reason="
-                    "COALESCE(fail_reason,'')||' [manual-clear]' "
-                    "WHERE status!='done'")
-                disabled += cur2.rowcount
+                    "DELETE FROM outlook_accounts WHERE substr(email, instr(email,'@')+1) IN (%s)"
+                    % ph,
+                    [*outlook_doms])
+                deleted += cur2.rowcount
+            elif src == "hotmail":
+                ph = ",".join("?" * len(duck_pool.HOTMAIL_DOMAINS))
+                cur2 = conn.execute(
+                    "DELETE FROM outlook_accounts WHERE substr(email, instr(email,'@')+1) IN (%s)"
+                    % ph,
+                    [*sorted(duck_pool.HOTMAIL_DOMAINS)])
+                deleted += cur2.rowcount
             elif src == "icloud":
-                cur2 = conn.execute(
-                    "UPDATE icloud_accounts SET status='disabled', fail_reason="
-                    "COALESCE(fail_reason,'')||' [manual-clear]' "
-                    "WHERE status!='done'")
-                disabled += cur2.rowcount
+                cur2 = conn.execute("DELETE FROM icloud_accounts")
+                deleted += cur2.rowcount
         else:
-            cur = conn.execute(
-                "UPDATE bind_mailboxes SET health_status='disabled', health_checked_at=?, "
-                "health_reason='[manual-clear]'",
-                (now,))
-            disabled = cur.rowcount
-            cur2 = conn.execute(
-                "UPDATE outlook_accounts SET status='disabled', fail_reason="
-                "COALESCE(fail_reason,'')||' [manual-clear]' "
-                "WHERE status!='done'")
-            disabled += cur2.rowcount
-            cur3 = conn.execute(
-                "UPDATE icloud_accounts SET status='disabled', fail_reason="
-                "COALESCE(fail_reason,'')||' [manual-clear]' "
-                "WHERE status!='done'")
-            disabled += cur3.rowcount
+            cur = conn.execute("DELETE FROM bind_mailboxes")
+            deleted += cur.rowcount
+            cur2 = conn.execute("DELETE FROM outlook_accounts")
+            deleted += cur2.rowcount
+            cur3 = conn.execute("DELETE FROM icloud_accounts")
+            deleted += cur3.rowcount
         conn.commit()
     except Exception as e:
         conn.rollback()
         raise HTTPException(500, str(e))
-    return {"ok": True, "disabled": disabled}
+    return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/bind-mailboxes")
@@ -2072,10 +2112,38 @@ def api_outlook_aliases(limit: int = 100, base: str = ""):
     else:
         rows = conn.execute("SELECT id, base_email, alias_email, status, created_at FROM outlook_aliases ORDER BY id DESC LIMIT ?",
                             (limit,)).fetchall()
-    conn.close()
     items = [{"id": r[0], "base_email": r[1], "alias_email": r[2],
               "status": r[3], "created_at": r[4]} for r in rows]
     return {"ok": True, "items": items}
+
+
+class AliasDeleteReq(BaseModel):
+    ids: list[int] = Field(default_factory=list, description="别名 id 列表")
+    emails: list[str] = Field(default_factory=list, description="别名邮箱列表（与 ids 二选一）")
+
+
+@app.post("/api/outlook/aliases/delete")
+def api_outlook_aliases_delete(req: AliasDeleteReq):
+    """硬删除已生成的正式别名行（不可恢复）；仅删本地台账，微软账号中的别名不受影响。"""
+    if not req.ids and not req.emails:
+        return {"ok": True, "deleted": 0}
+    conn = _db()
+    deleted = 0
+    try:
+        if req.ids:
+            ph = ",".join("?" * len(req.ids))
+            cur = conn.execute(f"DELETE FROM outlook_aliases WHERE id IN ({ph})", req.ids)
+            deleted += cur.rowcount
+        if req.emails:
+            for em in req.emails:
+                cur = conn.execute(
+                    "DELETE FROM outlook_aliases WHERE lower(alias_email)=lower(?)", (em,))
+                deleted += cur.rowcount
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(500, str(e))
+    return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/extract")

@@ -8,7 +8,7 @@ duck_pool.py — DuckDuckGo Email Protection 邮箱池自动化
 流程（每账号）:
   1. dry_run 预检 user/email
   2. POST /api/auth/signup  → 触发 rc 鸭子 captcha
-  3. 下载 9 张 tile → vision(vision-model) 视觉识别鸭子 → 提交 ca/cp → status=created
+  3. 下载 9 张 tile → 视觉识别判定鸭子 → 提交 ca/cp → status=created
   4. 轮询收件箱拿确认邮件 → 提取 OTP passphrase
   5. GET /api/email/verify?otp=..&user=.. → token
   6. GET /api/email/dashboard → access_token（长期）
@@ -44,7 +44,6 @@ import threading
 import time
 import urllib.request
 import urllib.parse
-import yaml
 from datetime import datetime
 from typing import Optional
 
@@ -104,17 +103,51 @@ def _ua_for(imp: str) -> str:
     except Exception:
         pass
     return UA
-VISION_BASE = os.environ.get("VISION_BASE", "https://vision-gateway.example.com/v1")
-VISION_MODEL = os.environ.get("VISION_MODEL", "vision-model")
+# ── 可部署配置：全部支持环境变量覆盖（一键部署时在 .env / systemd 里指定）──
+VISION_BASE_DEF = os.environ.get("VISION_BASE", "http://127.0.0.1:3000/v1")
+VISION_MODEL_DEF = os.environ.get("VISION_MODEL", "vision-3.0-flash")
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 
 # Cloudflare 域名邮箱（自建 worker，稳定可控）
-CF_API_URL = os.environ.get("CF_API_URL", "https://your-cf-worker.example.workers.dev")
-CF_ADMIN_TOKEN = "cfadmin"
-# 2026-09-27：默认域名对齐实际验证过的绑定池（自有 CF 域，可配置），
-# 避免无配置时新绑定邮箱落在被 DDG 标记的临时域导致静默拒发。
-CF_DOMAIN = os.environ.get("CF_DOMAIN", "your-domain.example")
-CF_PROXY = "socks5h://127.0.0.1:1081"  # 1080 出口异常时统一走健康 hy2 1081
+CF_API_URL = os.environ.get("CF_API_URL", "https://cf-temp-mail.example.workers.dev")
+CF_ADMIN_TOKEN = os.environ.get("CF_ADMIN_TOKEN", "cfadmin")
+# 2026-09-27：默认域名对齐实际验证过的绑定池，避免无配置时新绑定邮箱导致 DDG 静默拒发。
+CF_DOMAIN = os.environ.get("CF_DOMAIN", "example.com")
+CF_PROXY = os.environ.get("CF_PROXY", "socks5h://127.0.0.1:1081")  # 默认出口代理（按部署环境调整）
+
+
+def _cf_domain_list() -> set[str]:
+    """返回 CF 自建域集合（小写，无 @ 前缀），供迁移/提号兜底使用。"""
+    try:
+        import json as _json
+        import os as _os
+        s = {}
+        with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                                "duck_webui.json")) as f:
+            s = _json.load(f)
+        cfg = {
+            "domain": _os.environ.get("CF_DOMAIN") or s.get("cf_domain") or CF_DOMAIN,
+            "domains": _os.environ.get("CF_DOMAINS") or s.get("cf_domains") or "",
+        }
+    except Exception:
+        cfg = {"domain": CF_DOMAIN, "domains": ""}
+    domains = {d.strip().lower().lstrip("@") for d in
+               str(cfg.get("domains") or "").split(",") if d.strip()}
+    domains.add(str(cfg.get("domain") or "").lower().lstrip("@"))
+    domains.discard("")
+    return domains
+
+
+def _cf_domain_match(email: str) -> bool:
+    """判断邮箱是否为 CF 自建域绑定（配置 cf_domain 可扩展）。
+
+    2026-09-29：cf_register 产号不写 attempts 表，迁移回填曾把 CF 绑定误标
+    legacy_unknown+retired，导致 GPT duck provider 收信走 fmail 永久超时。
+    """
+    dom = (email or "").split("@")[-1].lower()
+    if not dom:
+        return False
+    return dom in _cf_domain_list()
 CF_SMTP_SUBJECT = "Confirm your forwarding address"
 
 # Hotmail 号池（2026-09-27 新增，替代 fmail/Temp-Mail）：hotmail 专属域。
@@ -158,7 +191,7 @@ _TID_KB_PATH = os.path.join(SAMPLE_DIR, "tid_kb.json")
 _TID_KB_LOCK = threading.Lock()
 
 
-# ---------- 配置读取（视觉网关：面板 duck_webui.json 优先，config.yaml/默认兜底） ----------
+# ---------- 配置读取（视觉网关：面板 duck_webui.json 优先，环境变量/默认兜底） ----------
 
 _VISION_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_webui.json")
 
@@ -172,45 +205,55 @@ def _vision_cfg() -> dict:
         return {"base": "", "model": "", "api_key": ""}
 
 def _vision_base() -> str:
-    return _vision_cfg()["base"] or VISION_BASE
+    return _vision_cfg()["base"] or VISION_BASE_DEF
 
 def _vision_model() -> str:
-    return _vision_cfg()["model"] or VISION_MODEL
-
-_vision_key_cache: Optional[str] = None
-_vision_key_lock = threading.Lock()
-
+    return _vision_cfg()["model"] or VISION_MODEL_DEF
 
 def _vision_key() -> str:
-    # 面板配置优先（实时）；未填时回退 VISION_API_KEY 环境变量 / 通用配置文件
+    # 视觉识别网关密钥：优先面板配置（duck_webui.json），未填时读环境变量 VISION_API_KEY
     vk = _vision_cfg()["api_key"]
     if vk:
         return vk
-    global _vision_key_cache
-    if _vision_key_cache:
-        return _vision_key_cache
-    with _vision_key_lock:
-        if _vision_key_cache:
-            return _vision_key_cache
-        k = os.environ.get("VISION_API_KEY", "")
-        if k:
-            _vision_key_cache = k
-            return k
-        cfg_path = os.environ.get("VISION_CONFIG_PATH", "~/.config/vision-gateway.yaml")
-        try:
-            import yaml
-            with open(os.path.expanduser(cfg_path)) as f:
-                cfg = yaml.safe_load(f) or {}
-            k = cfg.get("api_key", "")
-            if k:
-                _vision_key_cache = k
-                return k
-        except Exception:
-            pass
-        raise RuntimeError("VISION_API_KEY 未配置（视觉识别网关 API key）")
+    env_key = os.environ.get("VISION_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    # 无密钥时使用占位（面板不配置视觉网关时，验证码识别功能不可用，其余功能正常）
+    return ""
 
 
 # ---------- 网络层（curl_cffi，支持 http / socks5h 代理） ----------
+
+_SUPP_FP_CACHE: Optional[set] = None
+_CC_FUSE = 0
+_CC_FUSE_UNTIL = 0.0
+_CC_LAST_LOG = 0.0
+_CC_FUSE_LOCK = threading.Lock()
+
+
+def _curl_cffi_supported_fps(fps: set) -> set:
+    """试建 Session 过滤当前 curl_cffi 实际支持的 impersonate 目标（结果模块级缓存）。
+
+    2026-10-03：0.15.0 无 get_supported_impersonate_targets() 且白名单含 firefox104
+    等旧版指纹 → Session 初始化失败 → dry_run 重试浪费。构造不联网，毫秒级，只算一次。
+    探测失败时保守返回全量（保持旧行为）。
+    """
+    global _SUPP_FP_CACHE
+    if _SUPP_FP_CACHE is None:
+        cache: set = set()
+        try:
+            from curl_cffi import requests as _cr
+            for fp in fps:
+                try:
+                    _cr.Session(impersonate=fp).close()
+                    cache.add(fp)
+                except Exception:
+                    pass
+        except Exception:
+            cache = set(fps)
+        _SUPP_FP_CACHE = cache
+    return _SUPP_FP_CACHE or set(fps)
+
 
 class _HTTP:
     """统一请求封装。优先 curl_cffi（支持 socks5h），回退 urllib。
@@ -220,8 +263,15 @@ class _HTTP:
 
     def __init__(self, proxy: str, imp: Optional[str] = None, ja3: Optional[str] = None,
                  akamai: Optional[str] = None):
+        global _CC_FUSE, _CC_FUSE_UNTIL, _CC_LAST_LOG
         self.proxy = proxy
         self._cc = None
+        self._ua = UA
+        with _CC_FUSE_LOCK:
+            if _CC_FUSE_UNTIL > time.time():
+                self._opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                return
         try:
             import curl_cffi.requests as cr
             # 2026-09-16 修复：必须 impersonate（真实 Chrome TLS 指纹），否则 DDG
@@ -231,19 +281,22 @@ class _HTTP:
             # 2026-09-27：白名单校验 DUCK_FINGERPRINTS，非法值丢弃，空列表回退默认。
             # 2026-09-27b：imp 参数支持母号指纹绑定——子号生成复用母号注册指纹。
             _SUPPORTED_FP = {
+                # 2026-10-03：收窄到 curl_cffi 0.15.0 实测支持的子集（试建探明 35 个，
+                # 白名单∩支持 = 21 个）。firefox104 等旧版指纹创建不报错、请求时报错
+                # "Impersonating X is not supported" → dry_run 重试浪费，已剔除。
                 "chrome99", "chrome100", "chrome101", "chrome104", "chrome107",
                 "chrome110", "chrome116", "chrome119", "chrome120", "chrome123",
-                "chrome124", "chrome126", "chrome127", "chrome128", "chrome131",
-                "chrome133", "chrome136", "chrome137", "chrome138", "chrome141",
-                "firefox99", "firefox100", "firefox101", "firefox102", "firefox104",
-                "firefox105", "firefox106", "firefox108", "firefox109", "firefox110",
-                "firefox117", "firefox120", "firefox123", "firefox128", "firefox133",
-                "firefox136",
-                "edge99", "edge101", "edge122", "edge127", "edge131",
-                "safari15_3", "safari15_5", "safari17_0", "safari17_2",
-                "safari17_4_1", "safari18_0", "safari18_1",
+                "chrome124", "chrome131", "chrome136",
+                "firefox133",
+                "edge99", "edge101",
+                "safari15_3", "safari15_5", "safari17_0", "safari18_0",
                 "chrome_android",
             }
+            # 2026-10-03：运行时裁剪到当前 curl_cffi 实际支持的 impersonate 目标，
+            # 避免随机选中旧版才有的指纹（如 firefox104）→ Session 初始化失败→ dry_run 重试浪费。
+            _supp_now = _curl_cffi_supported_fps(_SUPPORTED_FP)
+            if _supp_now:
+                _SUPPORTED_FP = {fp for fp in _SUPPORTED_FP if fp in _supp_now} or _SUPPORTED_FP
             _FP_RAW = os.environ.get(
                 "DUCK_FINGERPRINTS",
                 "chrome99,chrome100,chrome101,chrome104,chrome107,chrome110,chrome116,"
@@ -268,9 +321,11 @@ class _HTTP:
                     self._cc = cr.Session(ja3=ja3, akamai=akamai) if akamai else cr.Session(ja3=ja3)
                 elif imp and imp in _SUPPORTED_FP:
                     self._imp = imp   # 母号绑定：固定使用注册指纹
+                    self._cc = cr.Session(impersonate=imp)
                 elif imp:
                     logger.warning("[fp] 指定指纹 %s 不在白名单，回退随机", imp)
                     self._imp = random.choice(_FP)
+                    self._cc = cr.Session(impersonate=self._imp)
                 else:
                     self._imp = random.choice(_FP)
                     self._cc = cr.Session(impersonate=self._imp)
@@ -292,8 +347,19 @@ class _HTTP:
                     "http": proxy.replace("socks5://", "socks5h://"),
                     "https": proxy.replace("socks5://", "socks5h://"),
                 }
+            with _CC_FUSE_LOCK:
+                _CC_FUSE = 0
+                _CC_FUSE_UNTIL = 0.0
         except Exception as e:
-            logger.warning("[http] curl_cffi 初始化失败，回退 urllib（无 TLS 指纹，UA 固定 Android）: %s", e)
+            with _CC_FUSE_LOCK:
+                _CC_FUSE += 1
+                if _CC_FUSE >= 5:
+                    _CC_FUSE_UNTIL = time.time() + min(3600, 10 * (6 ** min((_CC_FUSE // 5) - 1, 3)))
+                _cc_should_log = time.time() - _CC_LAST_LOG >= 60
+                if _cc_should_log:
+                    _CC_LAST_LOG = time.time()
+            if _cc_should_log:
+                logger.warning("[http] curl_cffi 初始化失败，回退 urllib（无 TLS 指纹，UA 固定 Android）: %s", e)
             self._cc = None
         self._opener = None
         if self._cc is None:
@@ -312,7 +378,7 @@ class _HTTP:
             headers: Optional[dict] = None, timeout: int = 30, retries: int = 2) -> tuple[int, dict]:
         """统一请求。网络层错误（status 0，curl 97/28/35 等链路抖动）自动重试。
 
-        2026-09-28：住宅链 1099 间歇抖动（~1/3 连接 curl 97），产号/建号
+        2026-09-28：默认出口代理间歇抖动，产号/建号
         链路常撞抖动窗口白烧注册机会。只重试网络层错误，4xx/5xx 业务错误不重试。
         """
         last: tuple = (0, {"err": "no attempt"})
@@ -548,6 +614,11 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             elif is_icloud:
                 source = "icloud"
                 hs, reason = "", ""
+            elif _cf_domain_match(email):
+                # 2026-09-29：CF 自建域绑定——cf_register 产号不写 attempts，
+                # 此前迁移误标 legacy_unknown+retired 导致 GPT duck provider 走 fmail 收信 OTP 超时。
+                source = "cf"
+                hs, reason = "", ""
             elif source in ("fmail", "tempmail"):
                 source = source
                 hs, reason = "retired", "已下线：fmail/Temp-Mail 源不再支持"
@@ -570,6 +641,18 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                       )""")
         conn.execute("""UPDATE bind_mailboxes AS b SET source='icloud', health_status='', health_reason=NULL
                       WHERE EXISTS (SELECT 1 FROM icloud_accounts o WHERE lower(o.email)=lower(b.email))""")
+        # 2026-09-29：CF 自建域存量纠正——此前迁移把 CF 绑定误标 legacy_unknown/fmail+retired，
+        # 仅 INSERT OR IGNORE 无法覆盖已有错误行；按 CF 域名单定向纠正（不覆盖已有正确 source）。
+        try:
+            cf_doms = _cf_domain_list()
+            if cf_doms:
+                ph = ",".join("?" * len(cf_doms))
+                conn.execute(
+                    f"UPDATE bind_mailboxes SET source='cf', health_status='', health_reason=NULL "
+                    f"WHERE source IN ('legacy_unknown','fmail','tempmail') "
+                    f"AND lower(substr(email, instr(email,'@')+1)) IN ({ph})", list(cf_doms))
+        except Exception:
+            pass
     except Exception:
         pass
     # 轻量迁移：老库补 status 列（accounts.status 供测活标记用）
@@ -667,6 +750,33 @@ def bind_mailbox_upsert(email: str, source: str, credential: str = "") -> None:
     conn.commit()
 
 
+def _meta_table() -> None:
+    """确保 meta 键值表存在（产号顺序游标等元数据）。"""
+    _db().execute(
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+
+
+def gen_cursor_get() -> str:
+    """产号顺序游标：上次产号任务最后处理到的母号 username（空=从头开始）。
+
+    用户要求（2026-10-03）：补号/产子号从游标顺序续进，已生成子号的
+    今天标记不生成，绝不每次从头抽干前几个号。手动/自动/定时共用。
+    """
+    _meta_table()
+    row = _db().execute(
+        "SELECT value FROM meta WHERE key='addr_gen_cursor'").fetchone()
+    return (row[0] or "") if row else ""
+
+
+def gen_cursor_set(username: str) -> None:
+    """记录产号游标：每处理完一个母号即更新，任务中断也不丢进度。"""
+    _meta_table()
+    _db().execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('addr_gen_cursor', ?)",
+        (username,))
+    _db().commit()
+
+
 def db_add_account(username: str, email: str, at: str, fingerprint: str = "") -> None:
     """登记 DDG 母号。红线：已存在的 access_token 一律不覆盖（防止错误 token 换掉有效凭证）。
 
@@ -726,8 +836,9 @@ def _bad_binds_from_gpt() -> set:
     import sqlite3 as _sq
     import re as _re
     bad: set = set()
-    p = "/root/.openclaw/workspace/gpt-outlook-register/webui/webui.db"
-    if not os.path.exists(p):
+    # GPT 面板 runs 表路径：跨项目可选集成，由 GPT_WEBUI_DB 注入；未配置则跳过
+    p = os.environ.get("GPT_WEBUI_DB", "")
+    if not p or not os.path.exists(p):
         return bad
     try:
         now = time.time()
@@ -887,6 +998,26 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
                 "WHERE address=? AND (used_for IS NULL OR used_for='')",
                 (f"{used_for_prefix}:{now}", batch, addr))
             if cur.rowcount > 0:
+                # 2026-09-29：提号时自动兜底登记绑定邮箱 source——GPT duck provider
+                # _bind_meta 查 bind_mailboxes 若缺失/误标，会 fallback 到 fmail 收信 OTP 超时。
+                # 提号侧按账号反查绑定邮箱，CF 域标 cf，outlook 域标 outlook，防止误标 legacy_unknown。
+                brow = conn.execute(
+                    "SELECT ac.email FROM accounts ac WHERE ac.username=?", (uname,)).fetchone()
+                if brow and brow[0]:
+                    bem = brow[0].lower()
+                    if _cf_domain_match(bem):
+                        bsrc = "cf"
+                    elif bem.rsplit("@", 1)[-1] in OUTLOOK_ALL_DOMAINS:
+                        bsrc = "outlook"
+                    else:
+                        bsrc = ""
+                    if bsrc:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO bind_mailboxes(email,source,credential,created_at,health_status,health_reason) "
+                            "VALUES(?,?,'','','','')", (bem, bsrc))
+                        conn.execute(
+                            "UPDATE bind_mailboxes SET source=?, health_status='', health_reason=NULL "
+                            "WHERE lower(email)=? AND source='legacy_unknown'", (bsrc, bem))
                 extracted.append((addr, uname))
         conn.commit()
         return extracted
@@ -1125,13 +1256,13 @@ def api_generate_address(http: _HTTP, at: str) -> tuple[int, dict]:
                     headers={"Authorization": f"Bearer {at}"})
 
 
-# ---------- captcha 视觉识别（vision vision-model） ----------
+# ---------- captcha 视觉识别（自建视觉网关） ----------
 
 def save_captcha_samples(cp: str, tiles: list[str], imgs: list[bytes],
                          label_map: dict) -> None:
     """把一轮验证码的 9 张 tile 落盘，供本地训练鸭子二分类模型。
 
-    labels: {tid: 1(有鸭子)/0(没有)}（vision 判定，挑战通过后由
+    labels: {tid: 1(有鸭子)/0(没有)}（视觉网关判定，挑战通过后由
     mark_captcha_ok() 确认为真值）。目录名用 cp 的 md5（cp 本身 296 字符
     超文件系统 255 限制），完整 cp 存 labels.json 里。
     """
@@ -1152,7 +1283,7 @@ def save_captcha_samples(cp: str, tiles: list[str], imgs: list[bytes],
 
 
 def mark_captcha_ok(cp: str) -> None:
-    """挑战通过（DDG 接受了 vision 答案）→ 该批次标签视为真值。"""
+    """挑战通过（DDG 接受了识别答案）→ 该批次标签视为真值。"""
     try:
         d = os.path.join(SAMPLE_DIR, hashlib.md5(cp.encode()).hexdigest())
         p = os.path.join(d, "labels.json")
@@ -1251,7 +1382,7 @@ def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str | None = 
             last_err = str(e)[:150]
         time.sleep(1.5 * (attempt + 1))
     # fallback 视觉模型
-    for fb in ("z-ai/glm-5.3-flash", "vision-model-2.5-flash", "moonshotai/kimi-k3"):
+    for fb in ("z-ai/glm-5.3-flash", "vision-fallback-2", "moonshotai/kimi-k3"):
         try:
             fb_payload = dict(payload, model=fb)
             _, d = http.req(
@@ -1267,7 +1398,7 @@ def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str | None = 
                 time.sleep(5)
         except Exception:
             continue
-    raise RuntimeError(f"vision 识别失败(主5次+fallback): {last_err}")
+    raise RuntimeError(f"视觉识别失败(主5次+fallback): {last_err}")
 
 
 def _parse_duck_ans(ans: str) -> int:
@@ -1291,7 +1422,7 @@ DUCK_QUESTION = ("图中是否有鸭子图案？任何形式的鸭子都算：�
 def solve_captcha(http: _HTTP, cp: str) -> str:
     """下载 9 张 tile，流水线识别（恒定 3 并发，完成一个立刻补下一个）。
 
-    每张 tile 用 vision 问 5 次取多数；tiles 用主 http 串行下载（保持与
+    每张 tile 用视觉网关问 5 次取多数；tiles 用主 http 串行下载（保持与
     signup 同连接同 IP，避免挑战会话被 IP 漂移打断）。
     """
     tiles = cp.split("-")
@@ -1310,7 +1441,7 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
             return i, ("有鸭子" if kb_ans else "没有鸭子")
         img_b64 = base64.b64encode(imgs[i]).decode()
         votes = []
-        # 主人指示：vision-model 识图够准，同模型双票即可（温度0=结果稳定）
+        # 识别模型识图够准，同模型双票即可（温度0=结果稳定）
         for _ in range(2):
             ans = _vision_ask(vision_http, img_b64, DUCK_QUESTION,
                             model=_vision_model()).strip()
@@ -1318,7 +1449,7 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
             if vv >= 0:
                 votes.append(vv)
             else:
-                logger.warning(f"    tile{i+1} vision-model 无法解析: {ans[:40]}")
+                logger.warning(f"    tile{i+1} 识别无法解析: {ans[:40]}")
         final = 1 if sum(votes) >= 2 else 0
         _tid_kb_record(tid, final)   # 累积到知识库
         logger.debug(f"    tile{i+1}: {votes} → {'有鸭子' if final else '没有鸭子'}")
@@ -1326,7 +1457,7 @@ def solve_captcha(http: _HTTP, cp: str) -> str:
         return i, ("有鸭子" if final else "没有鸭子")
 
     labels: dict[str, int] = {}
-    vision_http = _HTTP("")   # vision 是内网自建网关，直连；只有 DDG 请求走住宅链
+    vision_http = _HTTP("")   # 视觉网关为自建直连；DDG 请求走出口代理
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         futures: dict[concurrent.futures.Future, int] = {}
@@ -1461,7 +1592,8 @@ def cf_wait_confirm_mail(email: str, proxy: str | None = None,
             try:
                 r = s.get(
                     f"{cfg['url']}/admin/mails",
-                    params={"limit": 20, "offset": 0, "address": email},
+                    # 2026-10-03：必须带 address SQL 过滤，全量读=每次扫全表→D1 日读 500 万行超限
+                    params={"limit": 30, "offset": 0, "address": email},
                     timeout=15)
                 if r.status_code == 200:
                     d = r.json()
@@ -1478,6 +1610,8 @@ def cf_wait_confirm_mail(email: str, proxy: str | None = None,
                                     key=lambda x: x.get("id", 0) if isinstance(x, dict) else 0,
                                     reverse=True):
                         if not isinstance(m, dict):
+                            continue
+                        if str(m.get("address", "")) != email:
                             continue
                         mid = str(m.get("id", ""))
                         if not mid or mid in seen:
@@ -2546,6 +2680,15 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
         if not reg_fp:
             logger.warning("[注册] 母号 %s 无有效 TLS 指纹（可能回退 urllib），fingerprint 留空", user)
         db_add_account(user, email, at, reg_fp)
+        # 2026-10-04 多智能体交叉验证定案：register_one 成功（确认信+verify+dashboard/access_token）
+        # = 确认绑定完成可放行 → 自动打标 forwarding_enabled=1（统一 cf/outlook/hotmail/icloud 全部源）。
+        # 仅精确标记本注册状态机成功的账号，不污染 db_add_account 的导入/旁路调用方；
+        # 恢复路径也须先走完收信/verify/dashboard 才到这里，半成品不会误标。
+        conn = _db()
+        conn.execute(
+            "UPDATE accounts SET forwarding_enabled=1 WHERE username=?",
+            (user,))
+        conn.commit()
         attempt_record(user, email, "done", proxy, mail_source)
         if mail_source in ("outlook", "hotmail"):
             # 绑定邮箱已绑该 DDG 账号，一个邮箱只能绑一个 → 标 done 不再复用
@@ -2604,11 +2747,12 @@ def cmd_register(args) -> None:
         logger.info("[register] 已清理 wait_mail/signup_created 死半成品（无 resend 机制）")
     except Exception as ce:
         logger.warning(f"[register] 半成品清理失败(不影响注册): {ce}")
-    # 默认走住宅链 1099（业务约定）；用户显式 --proxy 时以其为准
+    # 默认走环境变量 DUCK_PROXIES 或内置出口；用户显式 --proxy 时以其为准
     if getattr(args, "proxy", None) and args.proxy != PROXY_DEFAULT:
         proxies = [args.proxy]
     else:
-        proxies = args.proxies or ["socks5h://127.0.0.1:1099"]
+        env_px = os.environ.get("DUCK_PROXIES", "")
+        proxies = args.proxies or ([x.strip() for x in env_px.split(",") if x.strip()] or ["socks5h://127.0.0.1:1081"])
     ok = 0
     for i in range(n):
         last_err = ""
