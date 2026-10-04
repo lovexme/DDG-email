@@ -56,7 +56,7 @@ DEFAULT_CONFIG = {
     "concurrency": 3,
     "mail_source": "cf",   # cf | outlook | hotmail | icloud
     "mail_sources_enabled": {"cf": True, "outlook": True, "hotmail": True, "icloud": True},
-    "extract_token": "duckpool2026",   # 提号 API 访问令牌
+    "extract_token": os.environ.get("DUCK_EXTRACT_TOKEN", ""),   # 提号 API 访问令牌
     "auto_supply": False,      # 自动供给开关：池子水位低时自动补货（注册账号+生成地址）
     "supply_min": 20,          # 未用地址低于此值触发补货
     "supply_target": 50,       # 补货目标水位
