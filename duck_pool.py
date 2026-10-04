@@ -225,6 +225,10 @@ def _vision_key() -> str:
 # ---------- 网络层（curl_cffi，支持 http / socks5h 代理） ----------
 
 _SUPP_FP_CACHE: Optional[set] = None
+_CC_FUSE = 0
+_CC_FUSE_UNTIL = 0.0
+_CC_LAST_LOG = 0.0
+_CC_FUSE_LOCK = threading.Lock()
 
 
 def _curl_cffi_supported_fps(fps: set) -> set:
@@ -259,8 +263,15 @@ class _HTTP:
 
     def __init__(self, proxy: str, imp: Optional[str] = None, ja3: Optional[str] = None,
                  akamai: Optional[str] = None):
+        global _CC_FUSE, _CC_FUSE_UNTIL, _CC_LAST_LOG
         self.proxy = proxy
         self._cc = None
+        self._ua = UA
+        with _CC_FUSE_LOCK:
+            if _CC_FUSE_UNTIL > time.time():
+                self._opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                return
         try:
             import curl_cffi.requests as cr
             # 2026-09-16 修复：必须 impersonate（真实 Chrome TLS 指纹），否则 DDG
@@ -336,8 +347,19 @@ class _HTTP:
                     "http": proxy.replace("socks5://", "socks5h://"),
                     "https": proxy.replace("socks5://", "socks5h://"),
                 }
+            with _CC_FUSE_LOCK:
+                _CC_FUSE = 0
+                _CC_FUSE_UNTIL = 0.0
         except Exception as e:
-            logger.warning("[http] curl_cffi 初始化失败，回退 urllib（无 TLS 指纹，UA 固定 Android）: %s", e)
+            with _CC_FUSE_LOCK:
+                _CC_FUSE += 1
+                if _CC_FUSE >= 5:
+                    _CC_FUSE_UNTIL = time.time() + min(3600, 10 * (6 ** min((_CC_FUSE // 5) - 1, 3)))
+                _cc_should_log = time.time() - _CC_LAST_LOG >= 60
+                if _cc_should_log:
+                    _CC_LAST_LOG = time.time()
+            if _cc_should_log:
+                logger.warning("[http] curl_cffi 初始化失败，回退 urllib（无 TLS 指纹，UA 固定 Android）: %s", e)
             self._cc = None
         self._opener = None
         if self._cc is None:
@@ -2658,6 +2680,15 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
         if not reg_fp:
             logger.warning("[注册] 母号 %s 无有效 TLS 指纹（可能回退 urllib），fingerprint 留空", user)
         db_add_account(user, email, at, reg_fp)
+        # 2026-10-04 多智能体交叉验证定案：register_one 成功（确认信+verify+dashboard/access_token）
+        # = 确认绑定完成可放行 → 自动打标 forwarding_enabled=1（统一 cf/outlook/hotmail/icloud 全部源）。
+        # 仅精确标记本注册状态机成功的账号，不污染 db_add_account 的导入/旁路调用方；
+        # 恢复路径也须先走完收信/verify/dashboard 才到这里，半成品不会误标。
+        conn = _db()
+        conn.execute(
+            "UPDATE accounts SET forwarding_enabled=1 WHERE username=?",
+            (user,))
+        conn.commit()
         attempt_record(user, email, "done", proxy, mail_source)
         if mail_source in ("outlook", "hotmail"):
             # 绑定邮箱已绑该 DDG 账号，一个邮箱只能绑一个 → 标 done 不再复用

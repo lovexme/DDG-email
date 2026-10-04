@@ -69,7 +69,7 @@ DEFAULT_CONFIG = {
     "concurrency": 3,
     "mail_source": "cf",   # cf | outlook | hotmail | icloud
     "mail_sources_enabled": {"cf": True, "outlook": True, "hotmail": True, "icloud": True},
-    "extract_token": os.environ.get("DUCK_EXTRACT_TOKEN", "change-me"),
+    "extract_token": os.environ.get("DUCK_EXTRACT_TOKEN", ""),
     "auto_supply": False,      # 自动供给开关：池子水位低时自动补货（注册账号+生成地址）
     "supply_min": 20,          # 未用地址低于此值触发补货
     "supply_target": 50,       # 补货目标水位
@@ -172,6 +172,61 @@ def disable_proxy(url: str, reason: str, hours: float = 1.0) -> None:
 
 
 # ── 后台任务管理 ──
+_TASKS_DB_SCHEMA = """CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, kind TEXT, title TEXT, status TEXT,
+    started_at REAL, finished_at REAL, total INTEGER, done INTEGER,
+    ok INTEGER, fail INTEGER, log_json TEXT, updated_at REAL)"""
+
+
+def _task_db_init():
+    try:
+        conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(_TASKS_DB_SCHEMA)
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[tasks] 建表失败: {e}")
+
+
+def _task_db_write(task, finished_at=None):
+    try:
+        with task._lock:
+            values = (task.id, task.kind, task.title, task.status, task.started_at,
+                      finished_at, task.total, task.done, task.ok, task.fail,
+                      json.dumps(task.log[-300:], ensure_ascii=False), time.time())
+        conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("INSERT INTO tasks(id,kind,title,status,started_at,finished_at,total,done,ok,fail,log_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                     "ON CONFLICT(id) DO UPDATE SET status=excluded.status,finished_at=COALESCE(excluded.finished_at, tasks.finished_at),total=excluded.total,done=excluded.done,ok=excluded.ok,fail=excluded.fail,log_json=excluded.log_json,updated_at=excluded.updated_at", values)
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[tasks] 落库失败: {e}")
+
+
+def _task_db_items():
+    try:
+        conn = sqlite3.connect(duck_pool.DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout=30000")
+        rows = conn.execute("SELECT id,kind,title,status,started_at,finished_at,total,done,ok,fail,log_json FROM tasks").fetchall()
+        conn.close()
+        now = time.time()
+        out = []
+        for r in rows:
+            try:
+                logs = json.loads(r[10] or "[]")
+            except Exception:
+                logs = []
+            out.append({"id": r[0], "kind": r[1], "title": r[2], "status": r[3], "total": r[6], "done": r[7], "ok": r[8], "fail": r[9], "log": logs[-80:], "started_at": r[4], "finished_at": r[5], "elapsed": round((r[5] or now) - r[4], 1)})
+        return out
+    except Exception as e:
+        print(f"[tasks] 读取失败: {e}")
+        return []
+
+
+_task_db_init()
+
 class Task:
     def __init__(self, kind: str, title: str, total: int):
         self.id = uuid.uuid4().hex[:10]
@@ -186,17 +241,20 @@ class Task:
         self.started_at = time.time()
         self._lock = threading.Lock()
         self.stop_event = threading.Event()
+        _task_db_write(self)
 
     def request_stop(self):
         self.stop_event.set()
         with self._lock:
             self.status = "cancelled"
+        _task_db_write(self, time.time())
 
     def add_log(self, line: str):
         with self._lock:
             self.log.append(f"[{time.strftime('%H:%M:%S')}] {line}")
             if len(self.log) > 300:
                 self.log = self.log[-300:]
+        _task_db_write(self)
 
     def bump(self, ok: int = 0, fail: int = 0, done: int = 0):
         """线程安全地更新计数。"""
@@ -204,7 +262,9 @@ class Task:
             self.ok += ok
             self.fail += fail
             self.done += done
-            return self.ok, self.fail, self.done
+            result = self.ok, self.fail, self.done
+        _task_db_write(self)
+        return result
 
     def snapshot(self) -> tuple:
         with self._lock:
@@ -349,6 +409,7 @@ def _gen_addresses_wrapper(task: Task, count: int):
         task.add_log("[!] 已有产号任务进行中，本次跳过（防并发重复产号）")
         if task.status != "cancelled":
             task.status = "done"
+            _task_db_write(task, time.time())
         task.done = task.total
         return
     try:
@@ -394,6 +455,7 @@ def _gen_addresses_wrapper(task: Task, count: int):
             task.add_log("[!] 今日无未产号（全部今日已产/无效/冷却），无需生成")
             if task.status != "cancelled":
                 task.status = "done"
+            _task_db_write(task, time.time())
             task.done = task.total
             return
         task.add_log(f"[产号] 可产 {len(accounts)} 个母号，每号每批 {ADDR_BATCH_PER_ACCT} 个，达标 {task.total} 即停")
@@ -495,6 +557,7 @@ def _gen_addresses_wrapper(task: Task, count: int):
                 f.result()
         if task.status != "cancelled":
             task.status = "done"
+            _task_db_write(task, time.time())
         ok_n, fail_n, _ = task.snapshot()
         task.add_log(f"📊 完成: 新增 {ok_n} 地址 / 跳过 {fail_n}")
     finally:
@@ -520,6 +583,7 @@ def _start_task(task: Task, fn, *args):
                 task.add_log(f"[!] 任务异常: {type(e).__name__}: {str(e)[:150]}")
                 with task._lock:
                     task.status = "error"
+                _task_db_write(task, time.time())
             except Exception:
                 pass
 
@@ -1192,9 +1256,11 @@ def api_gen_addresses(req: GenReq):
 
 @app.get("/api/tasks")
 def api_tasks():
+    db_items = {item["id"]: item for item in _task_db_items()}
     with TASKS_LOCK:
-        items = [t.progress() for t in TASKS.values()]
-    items.sort(key=lambda x: x["started_at"], reverse=True)
+        for task in TASKS.values():
+            db_items[task.id] = task.progress()
+    items = sorted(db_items.values(), key=lambda x: x["started_at"], reverse=True)
     return {"ok": True, "items": items}
 
 
@@ -1804,6 +1870,7 @@ def _plus_split_worker(task: Task, count: int, workers: int, proxy: str):
         task.add_log("[!] 没有可分裂的 done 基底号（都已分裂过或池空）")
         if task.status != "cancelled":
             task.status = "done"
+            _task_db_write(task, time.time())
         return
 
     def _do_one(base: str, idx: int) -> None:
@@ -1931,6 +1998,7 @@ def _alias_gen_worker(task: Task, count: int, workers: int, proxy: str, base_ema
         task.add_log("[!] 没有可用的 done 基底号（需要 done + 有真实密码 + 别名未满10）")
         if task.status != "cancelled":
             task.status = "done"
+            _task_db_write(task, time.time())
         return
 
     # 单飞锁：微软同一账号不能并发创建别名；不同账号可并行（但共用恢复邮箱读码，加全局锁更稳）
@@ -2106,6 +2174,7 @@ def _alias_register_worker(task: Task, count: int, workers: int, proxy: str):
         task.add_log("[!] 没有可用的 ready 别名（先跑「生成正式别名」或同步 8897 别名）")
         if task.status != "cancelled":
             task.status = "done"
+            _task_db_write(task, time.time())
         return
     task.total = len(rows)
     task.add_log(f"开始用 {len(rows)} 个 ready 别名注册 DDG 母号（{workers} 线程，proxy={proxy}）")
