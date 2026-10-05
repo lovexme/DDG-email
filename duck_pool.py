@@ -531,6 +531,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         acols = [r[1] for r in conn.execute("PRAGMA table_info(addresses)").fetchall()]
         if "tags" not in acols:
             conn.execute("ALTER TABLE addresses ADD COLUMN tags TEXT DEFAULT ''")
+        # 2026-10-05：DDG 侧别名 active 健康状态（逆向报告 9.1 实测 GET active 可用）。
+        # remote_active: 1=active / 0=inactive / NULL=未检查；active_checked_at 检查时间戳。
+        if "remote_active" not in acols:
+            conn.execute("ALTER TABLE addresses ADD COLUMN remote_active INTEGER")
+        if "active_checked_at" not in acols:
+            conn.execute("ALTER TABLE addresses ADD COLUMN active_checked_at REAL")
+        if "active_check_error" not in acols:
+            conn.execute("ALTER TABLE addresses ADD COLUMN active_check_error TEXT")
     except Exception:
         pass
     conn.execute("""CREATE TABLE IF NOT EXISTS attempts(
@@ -931,10 +939,13 @@ def enable_bind_mailbox(email: str) -> int:
     return cur.rowcount
 
 
-def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list[tuple[str, str]]:
+def db_extract_addresses(count: int, used_for_prefix: str = "extracted",
+                         require_healthy: bool = False,
+                         healthy_ttl: float = 43200) -> list[tuple[str, str]]:
     """原子提取 count 个未用地址并标记为已使用。
 
     用事务 + WHERE used_for IS NULL 条件更新保证不超卖。
+    require_healthy=True 时仅提取 DDG 侧确认 active 且检查未过期的地址（fail-closed）。
     返回 [(address, username), ...]，数量可能少于 count（库存不足）。
     """
     # 2026-09-17 v4 修复：bad 计算必须在 BEGIN IMMEDIATE 之前！
@@ -979,10 +990,16 @@ def db_extract_addresses(count: int, used_for_prefix: str = "extracted") -> list
             # 原过滤：AND ac.username NOT LIKE 'duck%'
         )
         params: list = []
+        if require_healthy:
+            # 2026-10-05：仅提 DDG 侧确认 active 且检查未过期的地址（fail-closed）。
+            # remote_active IS NULL（旧数据未检查）不交付；健康检查缓存 TTL 默认 12h。
+            sql += ("AND a.remote_active=1 AND a.active_checked_at IS NOT NULL "
+                    "AND a.active_checked_at >= ? ")
+            params.append(time.time() - healthy_ttl)
         if bad:
             ph = ",".join("?" * len(bad))
             sql += f"AND ac.email NOT IN ({ph}) "
-            params = sorted(bad)
+            params.extend(sorted(bad))
         sql += "ORDER BY a.created_at ASC LIMIT ?"
         params.append(count)
         rows = conn.execute(sql, params).fetchall()
@@ -1254,6 +1271,131 @@ def api_dashboard(http: _HTTP, token: str) -> tuple[int, dict]:
 def api_generate_address(http: _HTTP, at: str) -> tuple[int, dict]:
     return http.req(f"{API_EMAIL}/addresses", "POST", b"{}",
                     headers={"Authorization": f"Bearer {at}"})
+
+
+# ---------- 别名 active 健康检查（2026-10-05，逆向报告 9.1 实测端点） ----------
+
+def api_address_active(http: _HTTP, local_addr: str, at: str = "") -> tuple[int, dict]:
+    """GET /api/email/addresses?address=<local> 查询别名激活状态。
+
+    address 必须传纯 local 部分（不带 @duck.com），带后缀返回 404 not_found。
+    at=母号 access_token，作为 Bearer 鉴权（缺省会 401）。
+    返回 (code, resp_json)。
+    """
+    headers = {}
+    if at:
+        headers["Authorization"] = f"Bearer {at}"
+    return http.req(f"{API_EMAIL}/addresses?address={urllib.parse.quote(local_addr)}",
+                    "GET", None, headers=headers or None)
+
+
+def health_check_one(username: str, local_addr: str, fp: str = "",
+                     proxy: str = "") -> dict:
+    """单个地址健康检查：GET active -> 写回 addresses(remote_active/checked_at/error)。
+
+    401 不把地址标 inactive（可能是母号 token 失效，不是地址停用）；
+    429/网络错误只记 error，保留上次结论，避免误杀健康地址。
+    """
+    at = None
+    try:
+        conn = _db()
+        row = conn.execute(
+            "SELECT access_token FROM accounts WHERE username=?", (username,)).fetchone()
+        conn.close()
+        at = row[0] if row else None
+    except Exception:
+        at = None
+    if not at:
+        return {"local": local_addr, "code": 0, "active": None, "error": "无母号token"}
+    http = _HTTP(proxy or PROXY_DEFAULT, imp=(fp or None))
+    try:
+        code, d = api_address_active(http, local_addr, at)
+    except Exception:
+        code, d = 0, {}
+    finally:
+        try:
+            http.close()
+        except Exception:
+            pass
+    active = None
+    error = ""
+    if code == 200 and isinstance(d, dict) and "active" in d:
+        active = 1 if d.get("active") else 0
+    elif code == 401:
+        error = "token_invalid_or_semantics"
+    elif code == 404:
+        error = "address_not_found"
+    elif code == 429:
+        error = "rate_limited"
+    elif code == 0:
+        error = "network_error"
+    else:
+        error = f"http_{code}"
+    try:
+        conn = _db()
+        conn.execute(
+            "UPDATE addresses SET remote_active=?, active_checked_at=?, "
+            "active_check_error=? WHERE address=?",
+            (active, time.time(), error or None, f"{local_addr}@duck.com"))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    return {"local": local_addr, "code": code, "active": active, "error": error}
+
+
+def db_health_candidates(limit: int = 10, ttl: float = 43200) -> list:
+    """选需检查的未提取地址：remote_active IS NULL 或 checked_at 过期。
+
+    返回 [(address, username, fingerprint, local)]，最多 limit 个。
+    只选转发已启用母号的未提取地址，避免无效请求。
+    """
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT a.address, a.username, COALESCE(ac.fingerprint,''), "
+            "substr(a.address, 1, instr(a.address,'@')-1) FROM addresses a "
+            "JOIN accounts ac ON ac.username=a.username "
+            "WHERE (a.used_for IS NULL OR a.used_for='') "
+            "AND COALESCE(ac.status,'') NOT IN ('deleted','bind_lost') "
+            "AND COALESCE(ac.forwarding_enabled,0)=1 "
+            "AND (a.remote_active IS NULL OR a.active_checked_at IS NULL "
+            "     OR a.active_checked_at < ?) "
+            "ORDER BY COALESCE(a.active_checked_at,0) ASC LIMIT ?",
+            (time.time() - ttl, limit)).fetchall()
+    except Exception:
+        rows = []
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return rows
+
+
+def db_health_check_once(limit: int = 10, max_workers: int = 3,
+                         ttl: float = 43200, proxy: str = "") -> dict:
+    """一轮健康检查：候选 -> 低并发 GET active -> 写回。
+
+    返回 {checked, ok, inactive, err}。QPS 受 max_workers + 每轮 limit 限制。
+    """
+    cands = db_health_candidates(limit, ttl)
+    if not cands:
+        return {"checked": 0, "ok": 0, "inactive": 0, "err": 0}
+    import concurrent.futures as _cf
+    results = []
+    with _cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(health_check_one, u, local, fp, proxy)
+                for _addr, u, fp, local in cands]
+        for f in _cf.as_completed(futs):
+            try:
+                results.append(f.result())
+            except Exception:
+                pass
+    ok = sum(1 for r in results if r.get("active") == 1)
+    inactive = sum(1 for r in results if r.get("active") == 0)
+    err = len(results) - ok - inactive
+    return {"checked": len(results), "ok": ok, "inactive": inactive, "err": err}
 
 
 # ---------- captcha 视觉识别（自建视觉网关） ----------

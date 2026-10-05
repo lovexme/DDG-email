@@ -450,15 +450,17 @@ def _gen_addresses_wrapper(task: Task, count: int):
         else:
             task.add_log("[游标] 首次/无记录，从第一个号开始")
         ordered = rows[start:] + rows[:start]
-        accounts = [r for r in ordered if r[2] == 0]
+        # 2026-10-05（逆向报告 4.1 预取模型）：按剩余日配额补货，而非"今日 0 产才产"。
+        # today_cnt=r[2]；达到 DAILY_ADDR_LIMIT(20) 的母号不再进本轮，其余按剩余额度补。
+        accounts = [r for r in ordered if r[2] < duck_pool.DAILY_ADDR_LIMIT]
         if not accounts:
-            task.add_log("[!] 今日无未产号（全部今日已产/无效/冷却），无需生成")
+            task.add_log("[!] 所有可用母号的今日地址配额均已用尽（或均处于冷却/无效），无需生成")
             if task.status != "cancelled":
                 task.status = "done"
             _task_db_write(task, time.time())
             task.done = task.total
             return
-        task.add_log(f"[产号] 可产 {len(accounts)} 个母号，每号每批 {ADDR_BATCH_PER_ACCT} 个，达标 {task.total} 即停")
+        task.add_log(f"[产号] 可产 {len(accounts)} 个母号，每号按剩余配额补产（上限 {ADDR_BATCH_PER_ACCT}/批，日配额 {duck_pool.DAILY_ADDR_LIMIT}），达标 {task.total} 即停")
 
         used_addrs: set = set()
         lock = threading.Lock()
@@ -482,7 +484,12 @@ def _gen_addresses_wrapper(task: Task, count: int):
                 return
             acct = accounts[i]
             px = pool_proxies[i % len(pool_proxies)]
-            u, at, _, fp = acct
+            u, at, today_cnt, fp = acct
+            # 2026-10-05：批大小 = min(每批上限, 今日剩余配额)，防超产到 DAILY_ADDR_LIMIT
+            batch = min(ADDR_BATCH_PER_ACCT,
+                        max(0, duck_pool.DAILY_ADDR_LIMIT - (today_cnt or 0)))
+            if batch <= 0:
+                return
             # 2026-09-27b：子号生成复用母号注册指纹（无=老号回退随机）
             http = _HTTP(px.replace("socks5://", "socks5h://"), imp=(fp or None))
             local_ok = 0
@@ -745,6 +752,37 @@ def _prod_loop():
 
 _PROD_THREAD = threading.Thread(target=_prod_loop, daemon=True)
 _PROD_THREAD.start()
+
+
+# ---- 2026-10-05：地址 active 健康检查后台预热线程（逆向报告 9.1）----
+HEALTH_STATE = {"last_at": 0, "last_result": ""}
+
+
+def _health_loop():
+    """地址健康检查守护线程：每 30s 看是否有 TTL 过期/未检查的未提取地址，
+    有则低并发补一轮（每轮最多 10 个、3 worker），结果写回 remote_active 缓存。
+    只预热缓存，真正的 fail-closed 判定在 api_extract 的 require_healthy 提取里。"""
+    while True:
+        try:
+            time.sleep(30)
+            cfg = load_config()
+            try:
+                res = duck_pool.db_health_check_once(
+                    limit=10, max_workers=3, ttl=43200,
+                    proxy=str(cfg.get("cf_proxy") or ""))
+                if res.get("checked"):
+                    HEALTH_STATE["last_at"] = time.time()
+                    HEALTH_STATE["last_result"] = (
+                        f"检查 {res['checked']} 个: active={res['ok']} "
+                        f"inactive={res['inactive']} err={res['err']}")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
+_HEALTH_THREAD = threading.Thread(target=_health_loop, daemon=True)
+_HEALTH_THREAD.start()
 
 
 # ── 代理池（检测/禁用/恢复） ──
@@ -2334,12 +2372,30 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
     给 GPT Outlook Register 面板或第三方用。已提取的地址不会重复返回。
     token 校验防别人乱提。
     底层使用事务 + 条件更新保证不超卖（并发安全）。
+    2026-10-05（逆向报告 9.1）：优先提 DDG 侧确认 active 且检查未过期的地址
+    （fail-closed）；缓存不足时在锁外低并发补一轮健康检查再提，避免实时全量 GET
+    造成 DDG 风控流量。
     """
     cfg = load_config()
     if token != cfg.get("extract_token"):
         raise HTTPException(401, "token 无效")
     with EXTRACT_LOCK:   # 限流：避免瞬时大量并发压垮 DB
-        extracted = db_extract_addresses(count, used_for_prefix="extracted")
+        extracted = db_extract_addresses(count, used_for_prefix="extracted",
+                                         require_healthy=True)
+    missing = count - len(extracted)
+    if missing > 0:
+        # 锁外补健康检查（低并发 3，单轮最多 6 个），随后再按健康条件提取
+        try:
+            duck_pool.db_health_check_once(
+                limit=min(missing + 2, 6), max_workers=3, ttl=43200,
+                proxy=str(cfg.get("cf_proxy") or ""))
+        except Exception:
+            pass
+        with EXTRACT_LOCK:
+            more = db_extract_addresses(count - len(extracted),
+                                        used_for_prefix="extracted",
+                                        require_healthy=True)
+            extracted += more
     items = [{"address": r[0], "username": r[1]} for r in extracted]
     batch = time.strftime("%Y%m%d%H%M%S")
     rem = _unused_count()
