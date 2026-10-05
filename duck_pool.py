@@ -177,6 +177,9 @@ OUTLOOK_TOKEN_ENDPOINTS = [
 ]
 OUTLOOK_IMAP_SCOPE = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access"
 OUTLOOK_GRAPH_SCOPE = "https://graph.microsoft.com/.default"
+# 2026-10-05：新批 hotmail 只授权了 Mail.Read（graph/.default 恒 AADSTS90023），
+# Mail.Read scope 换的 token 同样能读 graph mailFolders —— 作为降级 scope。
+OUTLOOK_MAILREAD_SCOPE = "https://graph.microsoft.com/Mail.Read offline_access"
 
 # 注册状态机参数
 ATTEMPT_MAX_RETRY = 3          # 半成品最大恢复次数
@@ -2116,7 +2119,7 @@ def _outlook_refresh_access_token(refresh_token: str, client_id: str,
 
 
 def outlook_wait_confirm_mail(email: str, password: str, client_id: str,
-                              refresh_token: str, timeout: int = 300,
+                              refresh_token: str, timeout: int = 120,
                               issued_after: float | None = None,
                               expected_sender: str = "forwarded-by@duck.com",
                               expect_user: str = "") -> str:
@@ -2166,7 +2169,16 @@ def _outlook_wait_graph(email: str, client_id: str, refresh_token: str,
     deadline = time.time() + timeout
     baseline = issued_after if issued_after is not None else time.time()
     initial = refresh_token
-    data = _outlook_refresh_access_token(initial, client_id, OUTLOOK_GRAPH_SCOPE)
+
+    def _graph_refresh(rt: str):
+        """graph/.default 优先，90023（无该权限）时降级 Mail.Read scope。
+        2026-10-05：新批 hotmail 只有 Mail.Read 授权；Mail.Read token 可读 mailFolders。"""
+        try:
+            return _outlook_refresh_access_token(rt, client_id, OUTLOOK_GRAPH_SCOPE)
+        except Exception:
+            return _outlook_refresh_access_token(rt, client_id, OUTLOOK_MAILREAD_SCOPE)
+
+    data = _graph_refresh(initial)
     access_token = data["access_token"]
     cached_refresh = data.get("refresh_token") or initial
     if cached_refresh != initial:
@@ -2176,13 +2188,13 @@ def _outlook_wait_graph(email: str, client_id: str, refresh_token: str,
     while time.time() < deadline:
         for folder in ("inbox", "junkemail"):
             try:
-                params = urllib.parse.urlencode({"$top":"15", "$orderby":"receivedDateTime DESC", "$select":"id,from,body,bodyPreview,receivedDateTime"})
+                params = urllib.parse.urlencode({"$top":"5", "$orderby":"receivedDateTime DESC", "$select":"id,from,body,bodyPreview,receivedDateTime"})
                 req = urllib.request.Request(f"https://graph.microsoft.com/v1.0/me/mailFolders/{folder}/messages?{params}", headers={"Authorization": f"Bearer {access_token}"})
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     messages = json.loads(resp.read().decode()).get("value") or []
             except urllib.error.HTTPError as e:
                 if e.code == 401 and not refreshed:
-                    data = _outlook_refresh_access_token(cached_refresh, client_id, OUTLOOK_GRAPH_SCOPE)
+                    data = _graph_refresh(cached_refresh)
                     access_token = data["access_token"]
                     rotated = data.get("refresh_token") or cached_refresh
                     if rotated != cached_refresh:
@@ -2915,6 +2927,11 @@ def cmd_register(args) -> None:
                 break
             except Exception as e:
                 last_err = str(e)
+                # 2026-10-05：确认信拒发/收信失败类不用换出口重试（DDG 不重发确认信），
+                # 重试只会 3×300s 空转烧时间。直接跳下个号。
+                if any(k in last_err for k in ("确认邮件超时", "收信失败", "确认信", "confirm mail")):
+                    logger.warning(f"[!] {e} (等信失败不再重试)")
+                    break
                 logger.warning(f"[!] 出口失败: {e} (换出口重试)")
                 time.sleep(5)
         else:
