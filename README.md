@@ -7,7 +7,8 @@ DDG (duck.com) 邮箱批量注册 + 接码池。注册 DDG 账号，通过绑定
 | 文件 | 说明 |
 |---|---|
 | `duck_pool.py` | 核心库：DDG 注册、鸭子验证码识别（视觉模型 + KB 知识库）、CF/Outlook/Hotmail/iCloud 收发信、母号指纹绑定 |
-| `duck_webui.py` | WebUI 服务 (FastAPI, 端口 5910)：账号/地址/任务/配置/提号/号池 API |
+| `duck_webui_quackdeck.py` | WebUI 服务 (FastAPI, 端口 5911, QuackDeck 主用)：账号/地址/任务/配置/提号/号池 API；含地址 active 健康检查（fail-closed 提取）与按剩余日配额产号 |
+| `duck_webui.py` | 旧版 WebUI（端口 5910，已停用 2026-10-05；提号唯一入口 = 5911） |
 | `duck_webui.html` | 前端页面（配置、代理池管理、任务、收件箱抽屉、Hotmail/iCloud 台账） |
 | `plus_register_batch.py` | Outlook +tag 分裂母号 / 正式别名注册批量脚本 |
 | `chain_proxy.py` | 本地 SOCKS5 链式转发器（本机→境外节点→住宅出口） |
@@ -30,23 +31,23 @@ pip install fastapi uvicorn pydantic curl_cffi pyyaml requests
 ## 启动
 
 ```bash
-python3 duck_webui.py --host :: --port 5910 --no-browser
+python3 duck_webui_quackdeck.py --host :: --port 5911 --no-browser
 ```
 
 首次启动自动生成 `duck_webui.json`（默认配置）和 `duck_pool.db`（SQLite）。
 
-systemd 示例（`/etc/systemd/system/duck-mail-pool-webui.service`）：
+systemd 示例（`/etc/systemd/system/quackdeck-webui.service`）：
 
 ```ini
 [Unit]
-Description=DDG Mail Pool WebUI
+Description=QuackDeck DDG Mail Pool WebUI
 After=network-online.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/root/duck_pool
-ExecStart=/usr/bin/python3 /root/duck_pool/duck_webui.py --host :: --port 5910 --no-browser
+ExecStart=/usr/bin/python3 /root/duck_pool/duck_webui_quackdeck.py --host :: --port 5911 --no-browser
 Restart=always
 RestartSec=5
 
@@ -125,7 +126,7 @@ python3 harvest_captcha.py --proxy socks5://127.0.0.1:1099 --rounds 50 --sleep 8
 ## 提号 API
 
 ```bash
-curl "http://127.0.0.1:5910/api/extract?count=10&token=你的token"
+curl "http://127.0.0.1:5911/api/extract?count=10&token=你的token"
 ```
 
 返回未用地址（事务 + 条件更新防超卖），GPT Outlook Register 面板 duck 源用它批量提号。
