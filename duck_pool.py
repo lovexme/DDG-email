@@ -1296,6 +1296,29 @@ def db_unused_count() -> int:
     return n
 
 
+def db_healthy_unused_count(ttl: float = 43200) -> int:
+    """healthy 口径未提取数：remote_active=1 且检查未过期（fail-closed 可提口径）。
+
+    2026-10-06（3 模型交叉）：supply/prod 水位必须用此口径——raw unused 高但
+    healthy=0 时（近空/TTL 过期）补货不触发，是今日 14:08 空池事故没被自动挡住的原因。
+    """
+    conn = _db()
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM addresses a JOIN accounts ac ON ac.username=a.username "
+            "WHERE (a.used_for IS NULL OR a.used_for='') "
+            "AND COALESCE(ac.forwarding_enabled,0)=1 AND a.remote_active=1 "
+            "AND a.active_checked_at >= ?", (time.time() - ttl,)).fetchone()[0]
+        return n
+    except Exception:
+        return 0
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 # ---------- DDG API ----------
 
 def gen_username() -> str:
@@ -1341,22 +1364,24 @@ def api_generate_address(http: _HTTP, at: str) -> tuple[int, dict]:
 
 # ---------- 别名 active 健康检查（2026-10-05，逆向报告 9.1 实测端点） ----------
 
-def api_address_active(http: _HTTP, local_addr: str, at: str = "") -> tuple[int, dict]:
+def api_address_active(http: _HTTP, local_addr: str, at: str = "",
+                       timeout: int = 30) -> tuple[int, dict]:
     """GET /api/email/addresses?address=<local> 查询别名激活状态。
 
     address 必须传纯 local 部分（不带 @duck.com），带后缀返回 404 not_found。
     at=母号 access_token，作为 Bearer 鉴权（缺省会 401）。
+    timeout 可压低（提取补查传 8s，防死代理拖 94s）。
     返回 (code, resp_json)。
     """
     headers = {}
     if at:
         headers["Authorization"] = f"Bearer {at}"
     return http.req(f"{API_EMAIL}/addresses?address={urllib.parse.quote(local_addr)}",
-                    "GET", None, headers=headers or None)
+                    "GET", None, headers=headers or None, timeout=timeout)
 
 
 def health_check_one(username: str, local_addr: str, fp: str = "",
-                     proxy: str = "") -> dict:
+                     proxy: str = "", timeout: int = 30) -> dict:
     """单个地址健康检查：GET active -> 写回 addresses(remote_active/checked_at/error)。
 
     401 不把地址标 inactive（可能是母号 token 失效，不是地址停用）；
@@ -1375,7 +1400,7 @@ def health_check_one(username: str, local_addr: str, fp: str = "",
         return {"local": local_addr, "code": 0, "active": None, "error": "无母号token"}
     http = _HTTP(proxy or PROXY_DEFAULT, imp=(fp or None))
     try:
-        code, d = api_address_active(http, local_addr, at)
+        code, d = api_address_active(http, local_addr, at, timeout=timeout)
     except Exception:
         code, d = 0, {}
     finally:
@@ -1440,7 +1465,8 @@ def db_health_candidates(limit: int = 10, ttl: float = 43200) -> list:
 
 
 def db_health_check_once(limit: int = 10, max_workers: int = 3,
-                         ttl: float = 43200, proxy: str = "") -> dict:
+                         ttl: float = 43200, proxy: str = "",
+                         timeout: int = 30) -> dict:
     """一轮健康检查：候选 -> 低并发 GET active -> 写回。
 
     返回 {checked, ok, inactive, err}。QPS 受 max_workers + 每轮 limit 限制。
@@ -1451,7 +1477,7 @@ def db_health_check_once(limit: int = 10, max_workers: int = 3,
     import concurrent.futures as _cf
     results = []
     with _cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = [ex.submit(health_check_one, u, local, fp, proxy)
+        futs = [ex.submit(health_check_one, u, local, fp, proxy, timeout)
                 for _addr, u, fp, local in cands]
         for f in _cf.as_completed(futs):
             try:

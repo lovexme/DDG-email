@@ -611,11 +611,12 @@ def _unused_count() -> int:
 
 
 def _do_supply() -> dict:
-    """补货：先尽量用现有账号生成地址；水位仍低则注册新账号再生成。"""
+    """补货：先尽量用现有账号生成地址；水位（healthy 口径）仍低则注册新账号再生成。"""
     cfg = load_config()
     log: list[str] = []
     free0 = _unused_count()
-    log.append(f"当前未用 {free0}，目标 {cfg.get('supply_target')}")
+    healthy0 = duck_pool.db_healthy_unused_count()
+    log.append(f"当前未用 {free0}（healthy 可提 {healthy0}），目标 {cfg.get('supply_target')}")
     # 1) 现有账号生成
     need = cfg.get("supply_target", 50) - free0
     if need > 0:
@@ -623,9 +624,10 @@ def _do_supply() -> dict:
         _gen_addresses_wrapper(t, need)
         log += [l for l in t.log if not l.startswith("[") or True][-6:]
     free1 = _unused_count()
-    log.append(f"生成后未用 {free1}")
-    # 2) 水位仍低 → 注册新账号补充产能
-    if free1 < cfg.get("supply_min", 20):
+    healthy1 = duck_pool.db_healthy_unused_count()
+    log.append(f"生成后未用 {free1}（healthy 可提 {healthy1}）")
+    # 2) 水位（healthy 口径，2026-10-06：raw 高但 healthy=0 也要触发补货）仍低 → 注册新账号
+    if healthy1 < cfg.get("supply_min", 20):
         proxies = available_proxies()   # dict 迁移后必须用可用代理 URL 列表
         if not proxies:
             log.append("无可用代理，跳过注册补货（代理池全禁用/为空）")
@@ -2391,6 +2393,13 @@ def api_outlook_aliases_delete(req: AliasDeleteReq):
     return {"ok": True, "deleted": deleted}
 
 
+# 2026-10-06（3 模型交叉）：补查全局 single-flight + 5s 冷却——448 并发补查收敛为 ≤1 轮，
+# 防 SQLite 锁风暴 + uvicorn 线程池饱和（今日 14:08 事故：448×3=1344 并发 DDG GET + WAL 写拥塞）
+_RECHECK_LOCK = threading.Lock()
+_RECHECK_LAST_AT = 0.0
+_RECHECK_COOLDOWN = 5.0
+
+
 @app.get("/api/extract")
 def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
     """提号 API：返回 count 个未提取的 @duck.com 地址，并标记为已提取。
@@ -2401,22 +2410,34 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
     2026-10-05（逆向报告 9.1）：优先提 DDG 侧确认 active 且检查未过期的地址
     （fail-closed）；缓存不足时在锁外低并发补一轮健康检查再提，避免实时全量 GET
     造成 DDG 风控流量。
+    2026-10-06（3 模型交叉）：raw 池空立即快速失败（不补查）；补查全局去抖 5s。
     """
     cfg = load_config()
     if token != cfg.get("extract_token"):
         raise HTTPException(401, "token 无效")
+    if _unused_count() == 0:
+        # 池空快速失败：不发起补查，防 448 并发各自补查拖垮 5911
+        return {"ok": True, "extracted": [], "count": 0, "batch": time.strftime("%Y%m%d%H%M%S"),
+                "remaining": 0, "reason": "pool_empty"}
     with EXTRACT_LOCK:   # 限流：避免瞬时大量并发压垮 DB
         extracted = db_extract_addresses(count, used_for_prefix="extracted",
                                          require_healthy=True)
     missing = count - len(extracted)
     if missing > 0:
-        # 锁外补健康检查（低并发 3，单轮最多 6 个），随后再按健康条件提取
-        try:
-            duck_pool.db_health_check_once(
-                limit=min(missing + 2, 6), max_workers=3, ttl=43200,
-                proxy=str(cfg.get("cf_proxy") or ""))
-        except Exception:
-            pass
+        # 锁外补健康检查（single-flight：全局 5s 内只放行一轮，其余跳过补查直接二次提取）
+        _recheck_ok = False
+        with _RECHECK_LOCK:
+            _now = time.time()
+            if _now - _RECHECK_LAST_AT >= _RECHECK_COOLDOWN:
+                _RECHECK_LAST_AT = _now
+                _recheck_ok = True
+        if _recheck_ok:
+            try:
+                duck_pool.db_health_check_once(
+                    limit=min(missing + 2, 6), max_workers=3, ttl=43200,
+                    proxy=str(cfg.get("cf_proxy") or ""), timeout=8)
+            except Exception:
+                pass
         with EXTRACT_LOCK:
             more = db_extract_addresses(count - len(extracted),
                                         used_for_prefix="extracted",
