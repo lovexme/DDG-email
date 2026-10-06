@@ -806,8 +806,8 @@ def source_circuit_state(mail_source: str) -> dict:
 
 def source_circuit_blocked(mail_source: str, threshold: int = 6,
                            window_n: int = 10, cooldown_s: int = 1800) -> bool:
-    """判定源是否熔断：最近 window_n 个名额里确认信超时>=threshold 或冷却期内。
-    threshold 默认 6/10（参考 6 模型建议：10 名额 6 超时停批）。"""
+    """判定源是否熔断：冷却期内 或 最近 window_n 个名额里确认信超时>=threshold。
+    连续失败触发写冷却（source_circuit_record 内），冷却过期即半开重试——下个失败会重新写冷却。"""
     st = source_circuit_state(mail_source)
     now = time.time()
     if st.get("cooldown_until", 0) > now:
@@ -816,8 +816,6 @@ def source_circuit_blocked(mail_source: str, threshold: int = 6,
         recent = [x for x in st["window"] if x[1] > now - 3600][-window_n:]
         if len(recent) >= window_n and sum(1 for x in recent if x[0] == "fail") >= threshold:
             return True
-    if st.get("consecutive", 0) >= 3:
-        return True
     return False
 
 
