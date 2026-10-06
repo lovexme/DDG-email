@@ -1859,7 +1859,9 @@ setTimeout(olkAliasRefresh, 1500);
   const qkClearAddr = async () => {
     const n = (typeof addrState !== 'undefined' && addrState.total) || document.querySelectorAll('#addrBody tr').length || 0;
     if (!confirm(`危险操作：不可恢复，将删除全部 ${n} 个子号。确认继续？`)) return;
-    const d = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    const ck = prompt('输入清空密钥 (X-Clear-Key)：') || '';
+    if (!ck) { toast('未输入密钥，已取消'); return; }
+    const d = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json','X-Clear-Key':ck}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
     if (!d.ok) { toast('清空子号失败: ' + (d.detail || d.text || '')); return; }
     toast(`已清空全部 ${d.cleared || 0} 个子号`);
     if (typeof loadAddr === 'function') loadAddr();
@@ -1868,7 +1870,9 @@ setTimeout(olkAliasRefresh, 1500);
   const qkClearAcct = async () => {
     const n = (typeof acctState !== 'undefined' && acctState.total) || document.querySelectorAll('#acctBody tr').length || 0;
     if (!confirm(`将删除全部 ${n} 个母号及其全部子号，不可恢复。确认继续？`)) return;
-    const d = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    const ck = prompt('输入清空密钥 (X-Clear-Key)：') || '';
+    if (!ck) { toast('未输入密钥，已取消'); return; }
+    const d = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json','X-Clear-Key':ck}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
     if (!d.ok) { toast('清空母号失败: ' + (d.detail || d.text || '')); return; }
     toast(`已清空 ${d.accounts || 0} 个母号及 ${d.addresses || 0} 个子号`);
     if (typeof loadAccts === 'function') loadAccts();

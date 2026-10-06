@@ -788,6 +788,71 @@ def gen_cursor_set(username: str) -> None:
     _db().commit()
 
 
+# ---------- 源级熔断（2026-10-06，6 模型交叉结论） ----------
+
+def source_circuit_state(mail_source: str) -> dict:
+    """读某邮箱源的熔断状态。meta 表 JSON 持久化，跨进程/重启生效。"""
+    try:
+        _meta_table()
+        row = _db().execute(
+            "SELECT value FROM meta WHERE key=?", (f"circuit:{mail_source}",)).fetchone()
+        if row and row[0]:
+            import json as _json
+            return _json.loads(row[0])
+    except Exception:
+        pass
+    return {"window": [], "cooldown_until": 0, "consecutive": 0}
+
+
+def source_circuit_blocked(mail_source: str, threshold: int = 6,
+                           window_n: int = 10, cooldown_s: int = 1800) -> bool:
+    """判定源是否熔断：最近 window_n 个名额里确认信超时>=threshold 或冷却期内。
+    threshold 默认 6/10（参考 6 模型建议：10 名额 6 超时停批）。"""
+    st = source_circuit_state(mail_source)
+    now = time.time()
+    if st.get("cooldown_until", 0) > now:
+        return True
+    if len(st.get("window", [])) >= max(1, window_n - 1):
+        recent = [x for x in st["window"] if x[1] > now - 3600][-window_n:]
+        if len(recent) >= window_n and sum(1 for x in recent if x[0] == "fail") >= threshold:
+            return True
+    if st.get("consecutive", 0) >= 3:
+        return True
+    return False
+
+
+def source_circuit_record(mail_source: str, ok: bool, fail_code: str = "",
+                          cooldown_s: int = 1800) -> None:
+    """记录一个名额结果：成功入窗、失败入窗+连续失败计数；连续 3 失败或窗口超阈值写冷却。
+    窗口口径与 source_circuit_blocked 一致：最近 1 小时、满 10 条、失败>=6。"""
+    try:
+        _meta_table()
+        st = source_circuit_state(mail_source)
+        now = time.time()
+        win = [x for x in st.get("window", []) if x[1] > now - 3600][-10:]
+        win.append(("ok" if ok else "fail", now))
+        st["window"] = win
+        st["consecutive"] = st.get("consecutive", 0) + 1 if not ok else 0
+        # 连续 3 失败 或 最近 10 名额 6 失败 -> 冷却 cooldown_s
+        if st["consecutive"] >= 3 or (
+                len(win) >= 10 and sum(1 for x in win if x[0] == "fail") >= 6):
+            st["cooldown_until"] = now + cooldown_s
+            logger.warning(f"[熔断] 邮箱源 {mail_source} 连续失败熔断，冷却至 "
+                           f"{time.strftime('%H:%M:%S', time.localtime(st['cooldown_until']))} "
+                           f"（window={[(x[0], time.strftime('%H:%M', time.localtime(x[1]))) for x in win[-8:]]}）")
+        import json as _json
+        _db().execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+            (f"circuit:{mail_source}", _json.dumps(st)))
+        _db().commit()
+    except Exception as _ce:
+        # 2026-10-06：熔断记录失败不影响主流程，但留日志可查
+        try:
+            logger.warning(f"[熔断] source_circuit_record 记录失败: {type(_ce).__name__}: {_ce}")
+        except Exception:
+            pass
+
+
 def db_add_account(username: str, email: str, at: str, fingerprint: str = "") -> None:
     """登记 DDG 母号。红线：已存在的 access_token 一律不覆盖（防止错误 token 换掉有效凭证）。
 
@@ -2795,9 +2860,16 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
                 otp = outlook_wait_confirm_mail(
                     email, outlook_acc["password"], outlook_acc["client_id"],
                     outlook_acc["refresh_token"], issued_after=issued_after, expected_sender="forwarded-by@duck.com", expect_user=user)
-            except Exception:
-                # 收信失败：号标记失败，避免下次再轮到这个废号
-                outlook_release(email, ok=False, reason="收信失败")
+            except Exception as _we:
+                # 2026-10-06（6 模型交叉结论）：确认信超时/拒发类失败不烧号——号本身没坏，
+                # 只是 DDG 侧拒发/投递延迟，回 available 下轮可重试；token 失效等确定性坏号才标 failed。
+                if isinstance(_we, TimeoutError) or "确认邮件超时" in str(_we) or "confirm mail" in str(_we).lower():
+                    outlook_release(email, ok=True)   # in_use -> available（条件更新，不误伤新认领）
+                    logger.warning(f"[收信] {email} 确认信超时/拒发：号回 available 不烧（{type(_we).__name__}）")
+                    source_circuit_record(mail_source, False, "confirm_timeout")
+                else:
+                    outlook_release(email, ok=False, reason="收信失败")
+                    source_circuit_record(mail_source, False, "read_fail")
                 raise
         elif mail_source == "icloud":
             try:
@@ -2861,9 +2933,15 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
                 "WHERE email=?", (email,))
             conn.commit()
         log(f"✅ 注册成功: {user}@duck.com (绑定 {email})")
+        source_circuit_record(mail_source, True)   # 2026-10-06：源级熔断窗口记成功
         return {"user": user, "email": email, "access_token": at,
                 "recovered": bool(rec)}
     except Exception as e:
+        # 2026-10-06：所有失败进熔断窗口（成功/收信失败已单独记，这里兜底其余失败类型）。
+        # 确认信超时/拒发类已在收信分支记过，避免重复计数。
+        _is_confirm = isinstance(e, TimeoutError) or "确认邮件超时" in str(e) or "confirm mail" in str(e).lower()
+        if not _is_confirm:
+            source_circuit_record(mail_source, False, "register_fail")
         if user:
             # 等信超时等可恢复错误 → wait_mail；确定性失败 → failed
             # failed 前检查：若已被并发进程完成（done）则绝不覆盖
@@ -2889,6 +2967,13 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
 def cmd_register(args) -> None:
     n = args.count or 1
     mail_source = args.mail_source or "cf"
+    # 2026-10-06（6 模型交叉结论）：源级熔断——冷却/连续失败中直接拒绝启动
+    if source_circuit_blocked(mail_source):
+        st = source_circuit_state(mail_source)
+        until = time.strftime("%H:%M:%S", time.localtime(st.get("cooldown_until", 0)))
+        logger.error(f"[熔断] 邮箱源 {mail_source} 处于熔断冷却中（至 {until}，"
+                     f"连续失败 {st.get('consecutive', 0)}），拒绝启动注册")
+        sys.exit(2)
     # 2026-09-28 修复：wait_mail/signup_created 半成品没有 resend 机制（DDG 不会
     # 重发确认信），恢复只会干等 300s。起批前把死半成品标 failed，避免注册 slot
     # 被同一半成品循环消耗（实测 3/3 全烧在同一半成品上）。
@@ -2909,6 +2994,19 @@ def cmd_register(args) -> None:
         proxies = args.proxies or ([x.strip() for x in env_px.split(",") if x.strip()] or ["socks5h://127.0.0.1:1081"])
     ok = 0
     for i in range(n):
+        # 2026-10-06：canary——前 3 个名额任一失败即停批（探针偏严：首个失败就怀疑源异常，
+        # 避免在拒发窗口浪费后续名额；若需"3 个全失败才停"可放宽此处）
+        if i < 3 and i > 0 and ok == 0:
+            logger.error("[canary] 前 {} 个探针全部失败，停批（源可能拒发/风控）".format(i))
+            break
+        # 2026-10-06：批间评估——每 50 个检查近 30 个失败率，>50% 停批
+        if i > 0 and i % 50 == 0:
+            st = source_circuit_state(mail_source)
+            win = st.get("window", [])
+            recent = [x for x in win if x[1] > time.time() - 1800][-30:]
+            if len(recent) >= 10 and sum(1 for x in recent if x[0] == "fail") / len(recent) > 0.5:
+                logger.error(f"[批间评估] 近 {len(recent)} 个名额失败率 >50%，停批")
+                break
         last_err = ""
         for attempt in range(3):
             px = proxies[(i * 3 + attempt) % len(proxies)]
