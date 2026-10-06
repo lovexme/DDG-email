@@ -561,11 +561,18 @@ def _do_supply() -> dict:
                             if enabled.get(s, True)), None)
             if not src:
                 log.append("所有邮箱源均已禁用，跳过注册补货")
+            elif duck_pool.source_circuit_blocked(src):
+                # 2026-10-06（与 5911 quackdeck 一致）：源级熔断——冷却中跳过自动注册补货
+                _st = duck_pool.source_circuit_state(src)
+                _until = time.strftime("%H:%M:%S", time.localtime(_st.get("cooldown_until", 0)))
+                log.append(f"[熔断] 邮箱源 {src} 冷却中（至 {_until}），跳过注册补货")
             else:
                 log.append(f"尝试注册 {n_reg} 个新 DDG 账号补充产能 (邮箱源 {src})")
                 t2 = Task("supply-reg", f"自动注册 {n_reg} 账号", n_reg)
                 _run_register_batch(t2, n_reg, proxies, src)
                 log.append(f"注册结果 成功{t2.ok}/失败{t2.fail}")
+                # 2026-10-06（与 5911 一致）：注册结果进熔断窗口（连续失败自动冷却）
+                duck_pool.source_circuit_record(src, t2.fail == 0, "supply-reg")
             # 注册完再生成一轮
             free2 = _unused_count()
             need2 = cfg.get("supply_target", 50) - free2
@@ -965,6 +972,11 @@ def api_register(req: RegisterReq):
         raise HTTPException(400, "请先启用至少一个邮箱源")
     if not enabled.get(req.mail_source, True):
         raise HTTPException(400, "该邮箱源未启用，请到配置页启用")
+    # 2026-10-06（与 5911 quackdeck 一致）：源级熔断——冷却/连续失败中拒绝启动新注册
+    if duck_pool.source_circuit_blocked(req.mail_source):
+        _st = duck_pool.source_circuit_state(req.mail_source)
+        _until = time.strftime("%H:%M:%S", time.localtime(_st.get("cooldown_until", 0)))
+        raise HTTPException(409, f"邮箱源 {req.mail_source} 熔断冷却中（至 {_until}），拒绝注册")
     # 优先请求指定代理，否则用代理池中当前可用（未被禁用的）
     proxies = req.proxies or available_proxies() or []
     proxies = [p for p in proxies if p.strip()]
