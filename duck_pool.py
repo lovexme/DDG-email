@@ -2896,6 +2896,15 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
             if _dc is None:
                 _dc = domain_validate_now(http, _domain)
             if _dc == "invalid":
+                # 释放已认领的绑定邮箱（域被拒，号本身没坏，回 available 不滞留 in_use）
+                try:
+                    if mail_source in ("outlook", "hotmail") and outlook_acc:
+                        outlook_release(outlook_acc.get("email") or email, ok=True)
+                        log(f"[域预检] 已释放认领邮箱 {outlook_acc.get('email')}")
+                    elif mail_source == "icloud" and icloud_acc:
+                        icloud_release(email, ok=True)
+                except Exception:
+                    pass
                 raise RuntimeError(f"域预检拦截: {_domain} 被 DDG 域策略拒绝")
 
             log(f"[1/6] 预检 user={user} email={email}")
@@ -3094,19 +3103,6 @@ def cmd_register(args) -> None:
         logger.error(f"[熔断] 邮箱源 {mail_source} 处于熔断冷却中（至 {until}，"
                      f"连续失败 {st.get('consecutive', 0)}），拒绝启动注册")
         sys.exit(2)
-    # 2026-10-06（HAR 多智能体）：域级预检批量门——代表域未缓存时测一次，invalid 整批拒绝启动
-    _rep_domain = {"hotmail": "hotmail.com", "outlook": "outlook.com"}.get(mail_source)
-    if _rep_domain and domain_check_get(_rep_domain) is None:
-        try:
-            _h = _HTTP(proxies[0] if getattr(args, "proxies", None) or args.proxy
-                       else "socks5h://127.0.0.1:1081")
-            _r = domain_validate_now(_h, _rep_domain)
-            _h.close()
-        except Exception:
-            _r = "unknown"
-        if _r == "invalid":
-            logger.error(f"[域预检] 代表域 {_rep_domain} 被 DDG 拒绝，拒绝启动注册（{mail_source} 源）")
-            sys.exit(2)
     # 2026-09-28 修复：wait_mail/signup_created 半成品没有 resend 机制（DDG 不会
     # 重发确认信），恢复只会干等 300s。起批前把死半成品标 failed，避免注册 slot
     # 被同一半成品循环消耗（实测 3/3 全烧在同一半成品上）。
@@ -3125,6 +3121,19 @@ def cmd_register(args) -> None:
     else:
         env_px = os.environ.get("DUCK_PROXIES", "")
         proxies = args.proxies or ([x.strip() for x in env_px.split(",") if x.strip()] or ["socks5h://127.0.0.1:1081"])
+    # 2026-10-06（HAR 多智能体）：域级预检批量门——代表域未缓存时测一次，invalid 整批拒绝启动
+    # 放在 proxies 初始化后（依赖 proxies[0]）
+    _rep_domain = {"hotmail": "hotmail.com", "outlook": "outlook.com"}.get(mail_source)
+    if _rep_domain and domain_check_get(_rep_domain) is None:
+        try:
+            _h = _HTTP(proxies[0])
+            _r = domain_validate_now(_h, _rep_domain)
+            _h.close()
+        except Exception:
+            _r = "unknown"
+        if _r == "invalid":
+            logger.error(f"[域预检] 代表域 {_rep_domain} 被 DDG 拒绝，拒绝启动注册（{mail_source} 源）")
+            sys.exit(2)
     ok = 0
     # ---- 2026-10-06：并发自适应（AIMD 线程池；--concurrency 0=自动，N=固定） ----
     import concurrent.futures
