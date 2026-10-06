@@ -1329,7 +1329,7 @@ def gen_username() -> str:
 
 def api_validate_email(http: _HTTP, email: str) -> tuple[int, dict]:
     """域级预检端点（2026-10-06 HAR 发现）：GET /api/auth/validate-email-address?email=xxx。
-    真实 App 在 dry_run 后 signup 前调用一次。空响应/error = 域被 DDG 域策略拒绝（rzoone 型封禁）。"""
+    真实 App 在 dry_run 后 signup 前调用一次。空响应/error = 域被 DDG 域策略拒绝（封禁域型）。"""
     return http.req(
         f"{API_AUTH}/validate-email-address?email={urllib.parse.quote(email)}", "GET",
         headers={"Origin": "https://duckduckgo.com", "Referer": "https://duckduckgo.com/"})
@@ -1379,7 +1379,7 @@ def domain_validate_now(http: _HTTP, domain: str, proxy: str = "",
     if code == 0:
         # 网络层错误：不硬拦截（防死代理误杀），按未知处理，dry_run 仍会兜底
         return "unknown"
-    # 空响应/非 valid/error = 域被拒（rzoone 空响应 / yueyb secure_reply_not_supported）
+    # 空响应/非 valid/error = 域被拒（封禁域空响应 / 域策略 error）
     reason = json.dumps(d, ensure_ascii=False)[:120] if isinstance(d, dict) else str(d)[:120] or f"http_{code}"
     domain_check_set(domain, "invalid", reason)
     logger.warning(f"[域预检] {domain} validate 异常（{reason}），标记 invalid 跳过该域")
@@ -2890,7 +2890,7 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
             user = gen_username()
 
             # 2026-10-06（HAR 多智能体）：域级预检 validate-email-address（TTL 6h 缓存）。
-            # 拦截域策略拒绝（rzoone 空响应/yueyb error），防 signup 白试烧绑定邮箱。
+            # 拦截域策略拒绝（封禁域空响应/域策略 error），防 signup 白试烧绑定邮箱。
             _domain = email.split("@")[-1].lower()
             _dc = domain_check_get(_domain)
             if _dc is None:
