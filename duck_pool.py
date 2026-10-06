@@ -1561,7 +1561,16 @@ def _tid_kb_record(tid: str, lab: int) -> None:
         _save_tid_kb(kb)
 
 
+_VIS_SEM = threading.BoundedSemaphore(3)   # 2026-10-06：进程级视觉并发限流（自建网关 QPS 低）
+
+
 def _vision_ask(http: _HTTP, image_b64: str, question: str, model: str | None = None) -> str:
+    """进程级视觉并发限流（在途 <=3）：并发升档时保护自建视觉网关。"""
+    with _VIS_SEM:
+        return _vision_ask_raw(http, image_b64, question, model)
+
+
+def _vision_ask_raw(http: _HTTP, image_b64: str, question: str, model: str | None = None) -> str:
     model = model or _vision_model()
     payload = {
         "model": model,
@@ -2964,6 +2973,19 @@ def register_one(proxy: str, verbose: bool = True, mail_source: str = "cf",
 
 # ---------- 命令实现 ----------
 
+
+def _fail_code(e) -> str:
+    """失败码归一化（AIMD/指标用）：418/429/timing/90023/70000/timeout/network/captcha/other。"""
+    s = str(e).lower()
+    for pat, code in (("err_bn", "418"), ("418", "418"), ("429", "429"),
+                      ("timing", "timing"), ("90023", "90023"), ("70000", "70000"),
+                      ("超时", "timeout"), ("timeout", "timeout"),
+                      ("识别", "captcha"), ("curl", "network"), ("connect", "network")):
+        if pat in s:
+            return code
+    return "other"
+
+
 def cmd_register(args) -> None:
     n = args.count or 1
     mail_source = args.mail_source or "cf"
@@ -2993,49 +3015,112 @@ def cmd_register(args) -> None:
         env_px = os.environ.get("DUCK_PROXIES", "")
         proxies = args.proxies or ([x.strip() for x in env_px.split(",") if x.strip()] or ["socks5h://127.0.0.1:1081"])
     ok = 0
-    for i in range(n):
-        # 2026-10-06：canary——前 3 个名额任一失败即停批（探针偏严：首个失败就怀疑源异常，
-        # 避免在拒发窗口浪费后续名额；若需"3 个全失败才停"可放宽此处）
-        if i < 3 and i > 0 and ok == 0:
-            logger.error("[canary] 前 {} 个探针全部失败，停批（源可能拒发/风控）".format(i))
-            break
-        # 2026-10-06：批间评估——每 50 个检查近 30 个失败率，>50% 停批
-        if i > 0 and i % 50 == 0:
-            st = source_circuit_state(mail_source)
-            win = st.get("window", [])
-            recent = [x for x in win if x[1] > time.time() - 1800][-30:]
-            if len(recent) >= 10 and sum(1 for x in recent if x[0] == "fail") / len(recent) > 0.5:
-                logger.error(f"[批间评估] 近 {len(recent)} 个名额失败率 >50%，停批")
-                break
-        last_err = ""
-        for attempt in range(3):
-            px = proxies[(i * 3 + attempt) % len(proxies)]
-            logger.info(f"\n===== 注册账号 {i+1}/{n}  出口={px}  邮箱={mail_source} =====")
+    # ---- 2026-10-06：并发自适应（AIMD 线程池；--concurrency 0=自动，N=固定） ----
+    import concurrent.futures
+    fixed_conc = int(getattr(args, "concurrency", 0) or 0)
+    conc_max = max(1, min(int(os.environ.get("DUCK_REG_CONC_MAX", "16") or 16), 50))
+    conc = 3
+    try:
+        _meta_table()
+        _row = _db().execute("SELECT value FROM meta WHERE key='reg_conc_advice'").fetchone()
+        if _row and _row[0]:
+            conc = max(1, min(int(_row[0]), conc_max))
+    except Exception:
+        pass
+    if fixed_conc:
+        conc = max(1, min(fixed_conc, 50))
+    _aimd = {"win": [], "cooldown_until": 0}
+    _lk = threading.Lock()
+    _results_seen = 0
+
+    def _do_one(_i):
+        """单号注册（3 次出口尝试，等信失败不重试）。返回 (ok_bool, fail_code)。"""
+        _last = ""
+        for _attempt in range(3):
+            _px = proxies[(_i * 3 + _attempt) % len(proxies)]
+            logger.info(f"\n===== 注册账号 {_i+1}/{n}  出口={_px}  邮箱={mail_source} =====")
             try:
-                res = register_one(px, mail_source=mail_source)
-                ok += 1
-                # 2026-09-28：注册后自动验证转发启用（治本：只打标真启用号）
-                if getattr(args, "verify_fwd", False) and isinstance(res, dict):
+                _res = register_one(_px, mail_source=mail_source)
+                if getattr(args, "verify_fwd", False) and isinstance(_res, dict):
                     try:
                         import verify_forwarding as _vf
-                        vr = _vf.verify_one(res.get("user", ""))
-                        logger.info(f"  转发验证: {vr.get('detail', '?')}")
-                    except Exception as ve:
-                        logger.warning(f"  转发验证失败(不影响注册): {ve}")
-                break
-            except Exception as e:
-                last_err = str(e)
-                # 2026-10-05：确认信拒发/收信失败类不用换出口重试（DDG 不重发确认信），
-                # 重试只会 3×300s 空转烧时间。直接跳下个号。
-                if any(k in last_err for k in ("确认邮件超时", "收信失败", "确认信", "confirm mail")):
-                    logger.warning(f"[!] {e} (等信失败不再重试)")
+                        _vr = _vf.verify_one(_res.get("user", ""))
+                        logger.info(f"  转发验证: {_vr.get('detail', '?')}")
+                    except Exception as _ve:
+                        logger.warning(f"  转发验证失败(不影响注册): {_ve}")
+                return (True, "")
+            except Exception as _e:
+                _last = str(_e)
+                if any(k in _last for k in ("确认邮件超时", "收信失败", "确认信", "confirm mail")):
+                    logger.warning(f"[!] {_e} (等信失败不再重试)")
                     break
-                logger.warning(f"[!] 出口失败: {e} (换出口重试)")
+                logger.warning(f"[!] 出口失败: {_e} (换出口重试)")
                 time.sleep(5)
-        else:
-            logger.error(f"[!] 账号 {i+1} 三次出口均失败: {last_err}")
-        if i < n - 1:
-            time.sleep(3)
+        logger.error(f"[!] 账号 {_i+1} 三次出口均失败: {_last}")
+        return (False, _fail_code(RuntimeError(_last)))
+
+    futs: list = []
+    _idx = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=conc_max) as _ex:
+        while _idx < n:
+            while len(futs) < conc and _idx < n:
+                futs.append(_ex.submit(_do_one, _idx))
+                _idx += 1
+            if not futs:
+                break
+            _done, _pending = concurrent.futures.wait(
+                futs, return_when=concurrent.futures.FIRST_COMPLETED)
+            for _f in list(_done):
+                try:
+                    _okb, _fc = _f.result()
+                except Exception as _fe:
+                    _okb, _fc = False, _fail_code(_fe)
+                futs.remove(_f)
+                with _lk:
+                    _results_seen += 1
+                    if _okb:
+                        ok += 1
+                    # AIMD 窗口（最近 6 个）：全成功零风控 +1；风控信号减半+冷却；失败率>50% -1
+                    _aimd["win"].append(("ok" if _okb else "fail", _fc))
+                    _aimd["win"] = _aimd["win"][-6:]
+                    _now = time.time()
+                    _w = _aimd["win"]
+                    _risk = [x for x in _w if x[1] in ("418", "429", "timing", "network")]
+                    if _now >= _aimd["cooldown_until"] and len(_w) >= 5:
+                        _fails = sum(1 for x in _w if x[0] == "fail")
+                        if _fails == 0 and not _risk:
+                            if conc < conc_max:
+                                conc += 1
+                                logger.info(f"[AIMD] 窗口全成功，并发 {conc}")
+                        elif _fails / len(_w) > 0.5:
+                            conc = max(1, conc - 1)
+                            logger.info(f"[AIMD] 失败率>50%，并发降 {conc}")
+                    if _risk:
+                        conc = max(1, conc // 2)
+                        _aimd["cooldown_until"] = _now + 900
+                        logger.warning(f"[AIMD] 风控信号({_risk[0][1]}) 并发减半 {conc}，冷却 900s")
+                    try:
+                        _meta_table()
+                        _db().execute(
+                            "INSERT OR REPLACE INTO meta(key,value) VALUES('reg_conc_advice',?)",
+                            (str(conc),))
+                        _db().commit()
+                    except Exception:
+                        pass
+                    # canary：前 3 个结果全失败 -> 不再补新任务
+                    if _results_seen == 3 and ok == 0:
+                        logger.error("[canary] 前 3 个探针全部失败，停批（源可能拒发/风控）")
+                        _idx = n
+                    # 批间评估：每 50 个检查源窗口失败率
+                    if _results_seen > 0 and _results_seen % 50 == 0:
+                        _st = source_circuit_state(mail_source)
+                        _win = _st.get("window", [])
+                        _recent = [x for x in _win if x[1] > time.time() - 1800][-30:]
+                        if len(_recent) >= 10 and sum(1 for x in _recent if x[0] == "fail") / len(_recent) > 0.5:
+                            logger.error(f"[批间评估] 近 {len(_recent)} 个名额失败率 >50%，停批")
+                            _idx = n
+            if _idx >= n and not futs:
+                break
     logger.info(f"\n完成: 成功 {ok}/{n}")
 
 
@@ -3112,6 +3197,8 @@ def main() -> None:
                    help="出口代理列表（轮换），默认 [1080, 1091, 1084, 7890]")
     r.add_argument("--verify-fwd", action="store_true",
                    help="注册后自动验证转发启用（163发测试信→读绑定箱，真启用才打标可提号）")
+    r.add_argument("--concurrency", type=int, default=0,
+                   help="并发数：0=自动（AIMD 自适应，上限 DUCK_REG_CONC_MAX 默认 16）；N=固定并发")
     r.set_defaults(func=cmd_register)
 
     a = sub.add_parser("addresses", help="给账号生成私密地址")
