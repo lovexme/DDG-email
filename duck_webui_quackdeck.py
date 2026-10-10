@@ -1534,6 +1534,210 @@ def api_inbox(address: str):
         return {"ok": False, "address": address, "detail": f"收件箱查询失败: {type(e).__name__}: {str(e)[:120]}"}
 
 
+# ===================== 收件箱修复 helper（2026-10-10）=====================
+# 修复：outlook/hotmail 源收件箱改为 Graph 直列最近 15 封（原来只等 OTP 18s 超时空）；
+#       cf 源正文/主题/OTP 解析质量提升。只改本文件，不动 duck_pool.py 注册链路函数。
+
+import re as _re
+import html as _html
+import json as _json
+import logging as _logging
+import urllib.request as _urq
+import urllib.parse as _urp
+import urllib.error as _ure
+from email import message_from_bytes as _mfbytes, message_from_string as _mfstr
+from email.header import decode_header as _dechdr
+from email.utils import parseaddr as _parseaddr
+
+_inbox_log = _logging.getLogger("quackdeck.inbox")
+
+
+def _mime_subject(raw_subject) -> str:
+    """RFC2047 解码主题；每片段 decode('utf-8','replace') 拼接，空则 (无主题)"""
+    if not raw_subject:
+        return "(无主题)"
+    try:
+        parts = []
+        for frag, enc in _dechdr(str(raw_subject)):
+            if isinstance(frag, bytes):
+                try:
+                    parts.append(frag.decode(enc or "utf-8", "replace"))
+                except LookupError:  # 未知字符集回退 utf-8
+                    parts.append(frag.decode("utf-8", "replace"))
+            else:
+                parts.append(frag)
+        s = "".join(parts).strip()
+    except Exception:
+        s = str(raw_subject).strip()
+    return s or "(无主题)"
+
+
+def _clean_html_body(s: str, limit: int = 500) -> str:
+    """先整块剥 <style>/<script>，再剥标签，再 unescape，压缩空白，截断"""
+    s = s or ""
+    s = _re.sub(r"(?is)<(style|script)\b.*?</\1\s*>", " ", s)
+    s = _re.sub(r"(?is)<!--.*?-->", " ", s)
+    s = _re.sub(r"(?s)<[^>]+>", " ", s)
+    s = _html.unescape(s)
+    s = _re.sub(r"\s+", " ", s).strip()
+    return s[:limit]
+
+
+def _safe_otp(text: str) -> str:
+    """extract_otp 找不到会抛 RuntimeError，吞掉返回空串。
+
+    收件箱场景补充纯文本验证码兜底（ChatGPT/OpenAI 邮件常见「verification code
+    to continue: 123456」正文格式），只影响收件箱展示，不动 duck_pool.extract_otp
+    （注册链路仍用原提取器，避免误提）。
+    """
+    try:
+        v = duck_pool.extract_otp(text) or ""
+        if v:
+            return v
+    except Exception:
+        pass
+    # 纯文本兜底：verification code / Verifizierungscode / Bestätigungscode + 6 位码
+    m = _re.search(r"(?:verification code|verifizierungscode|best[aä]tigungscode)[^0-9]{0,30}([0-9]{6})", text, _re.I)
+    return m.group(1) if m else ""
+
+
+def _outlook_graph_list(bind_email: str, cid: str, rt: str, top: int = 15):
+    """Graph 直列收件箱最近 N 封，不轮询等待。
+
+    与 _outlook_wait_graph 同款：GRAPH_SCOPE 优先，失败降级 MAILREAD_SCOPE；
+    401 重刷一次、403 强制降级 MAILREAD；轮换 refresh_token 用真实签名
+    _outlook_persist_refresh_token(email, old, new) 持久化。
+    任何失败不抛异常：返回 (mails, detail)，已收集邮件照常返回。
+    """
+    mails, detail = [], ""
+    state = {"rt": rt, "token": None}
+
+    def _refresh(force_scope: str | None = None) -> bool:
+        last_err = None
+        scopes = [force_scope] if force_scope else \
+            (duck_pool.OUTLOOK_GRAPH_SCOPE, duck_pool.OUTLOOK_MAILREAD_SCOPE)
+        if force_scope is None and state["token"]:
+            return True  # 已有 token 且未强制降级，直接复用
+        for scope in scopes:
+            try:
+                r = duck_pool._outlook_refresh_access_token(state["rt"], cid, scope)
+                access = r.get("access_token")
+                if not access:
+                    raise RuntimeError("空 access_token")
+                state["token"] = access
+                new_rt = r.get("refresh_token")
+                if new_rt and new_rt != state["rt"]:
+                    old = state["rt"]
+                    state["rt"] = new_rt
+                    try:
+                        duck_pool._outlook_persist_refresh_token(bind_email, old, new_rt)
+                    except Exception as e:
+                        _inbox_log.warning("persist refresh_token 失败 %s: %s", bind_email, e)
+                return True
+            except Exception as e:
+                last_err = e
+                _inbox_log.warning("graph refresh scope=%s 失败 %s: %s", scope, bind_email, e)
+        raise RuntimeError(f"token 刷新失败: {last_err}")
+
+    def _fetch() -> list:
+        qs = _urp.urlencode({
+            "$top": str(top),
+            "$orderby": "receivedDateTime DESC",
+            "$select": "id,from,subject,body,bodyPreview,receivedDateTime",
+        }, quote_via=_urp.quote)
+        url = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?" + qs
+        req = _urq.Request(url, headers={"Authorization": "Bearer " + state["token"]})
+        with _urq.urlopen(req, timeout=15) as resp:
+            return _json.loads(resp.read().decode("utf-8", "replace")).get("value", [])
+
+    try:
+        _refresh()
+        try:
+            items = _fetch()
+        except _ure.HTTPError as e:
+            # 401：token 过期，重刷一次再试；403：GRAPH scope 权限不足，降级 MAILREAD 重试
+            if e.code == 401:
+                _refresh()
+                items = _fetch()
+            elif e.code == 403:
+                _refresh(force_scope=duck_pool.OUTLOOK_MAILREAD_SCOPE)
+                items = _fetch()
+            else:
+                raise
+    except Exception as e:
+        _inbox_log.warning("outlook graph 列收件箱失败 %s: %s", bind_email, e)
+        return mails, f"Graph 读取失败: {e}"
+
+    for it in items:
+        try:  # 单封解析失败不影响其它邮件
+            body_obj = it.get("body") or {}
+            content = body_obj.get("content") or ""
+            if content:
+                full = content
+                body = _clean_html_body(content, limit=2000)
+            else:
+                full = body = it.get("bodyPreview") or ""
+                body = body[:2000]
+            addr = ((it.get("from") or {}).get("emailAddress") or {}).get("address", "")
+            mails.append({
+                "id": it.get("id", ""),
+                "from": addr,
+                "otp": _safe_otp(full),
+                "raw_len": len(content or full),
+                "subject": (it.get("subject") or "").strip() or "(无主题)",
+                "date": it.get("receivedDateTime", ""),
+                "body": body,
+            })
+        except Exception as e:
+            _inbox_log.warning("解析 Graph 邮件失败 %s: %s", it.get("id"), e)
+    return mails, detail
+
+
+def _parse_cf_mail(m: dict) -> dict:
+    """解析单封 cf 邮件：真实 From、RFC2047 主题、去 CSS 正文、extract_otp"""
+    raw = m.get("raw") or ""
+    msg = _mfbytes(raw) if isinstance(raw, bytes) else _mfstr(raw)
+
+    real_from = _parseaddr(str(msg.get("From") or ""))[1]
+    sender = real_from or m.get("source") or ""
+
+    plain, htm = "", ""
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            payload = part.get_payload(decode=True) or b""
+            text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        except Exception:
+            text = str(part.get_payload() or "")
+        if ctype == "text/plain" and not plain:
+            plain = text
+        elif ctype == "text/html" and not htm:
+            htm = text
+
+    if plain.strip():
+        body = _re.sub(r"\s+", " ", _html.unescape(plain)).strip()[:2000]
+    else:
+        body = _clean_html_body(htm, limit=2000)
+
+    raw_str = raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+    # OTP：优先解析后正文（plain/html 清洗），再回退 raw（与注册链路 extract_otp 行为一致，
+    # 避免 base64/HTML 编码正文漏提——多模型审查意见）
+    otp_text = (plain + "\n" + htm) if (plain.strip() or htm.strip()) else raw_str
+    return {
+        "id": m.get("id", ""),
+        "from": sender,
+        "otp": _safe_otp(otp_text),
+        "raw_len": len(raw_str.encode("utf-8", "replace")),
+        "subject": _mime_subject(msg.get("Subject")),
+        "date": str(msg.get("Date") or m.get("date") or ""),
+        "body": body,
+    }
+
+
 def _api_inbox_impl(address: str):
     conn = _db()
     row = conn.execute(
@@ -1564,71 +1768,48 @@ def _api_inbox_impl(address: str):
         s.headers.update({"User-Agent": duck_pool.UA, "Content-Type": "application/json",
                           "x-admin-auth": cfg.get("cf_admin_token", "cfadmin")})
         s.proxies = {"http": cfg.get("cf_proxy"), "https": cfg.get("cf_proxy")}
-        r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
-                  params={"limit": 30, "offset": 0, "address": bind_email}, timeout=15)
-        if r.status_code == 200:
-            d = r.json()
+        d = None
+        try:
+            r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
+                      params={"limit": 30, "offset": 0, "address": bind_email}, timeout=15)
+            if r.status_code == 200:
+                try:
+                    d = r.json()
+                except Exception as je:
+                    _inbox_log.warning("[inbox] cf worker 响应非法 JSON %s: %s", bind_email, je)
+            else:
+                _inbox_log.warning("[inbox] cf worker 非 200 %s: %s", bind_email, r.status_code)
+        except Exception:
+            raise
+        finally:
+            s.close()  # 多模型审查 must-fix：r.json() 异常路径也保证关闭会话
+        if d:
             for m in (d.get("results") or []) if isinstance(d, dict) else []:
                 if str(m.get("address", "")) != bind_email:
                     continue
-                raw = duck_pool._decode_mail_raw(str(m.get("raw") or ""))
-                import re, html as _html
-                # 与 duck_pool.OTP_RE 同口径：兼容新格式 email/login?otp=...&amp;user=
-                mm = re.search(r"(?:verify\?|/email/login\?)otp=([a-z0-9-]+)",
-                               _html.unescape(raw))
-                otp = mm.group(1) if mm else ""
-                # 解析 MIME：subject / date / 正文摘要（专业邮件客户端字段）
-                subject = ""
-                date = ""
-                body_txt = ""
                 try:
-                    import email as _email
-                    msg = _email.message_from_string(raw)
-                    subject = str(msg.get("Subject", "") or "").strip()
-                    date = str(msg.get("Date", "") or "").strip()
-                    if msg.is_multipart():
-                        parts = [p for p in msg.walk()
-                                 if p.get_content_type() in ("text/plain", "text/html")]
-                        for p in parts:
-                            payload = p.get_payload(decode=True) or b""
-                            try:
-                                enc = p.get_content_charset() or "utf-8"
-                                ptxt = payload.decode(enc, "ignore")
-                            except Exception:
-                                ptxt = payload.decode("utf-8", "ignore")
-                            if p.get_content_type() == "text/plain":
-                                body_txt = ptxt
-                                break
-                            body_txt = re.sub(r"<[^>]+>", " ", ptxt)
-                    else:
-                        payload = msg.get_payload(decode=True) or b""
-                        try:
-                            body_txt = payload.decode(msg.get_content_charset() or "utf-8", "ignore")
-                        except Exception:
-                            body_txt = payload.decode("utf-8", "ignore")
-                        if msg.get_content_type() == "text/html":
-                            body_txt = re.sub(r"<[^>]+>", " ", body_txt)
-                except Exception:
-                    pass
-                body_txt = re.sub(r"\s+", " ", body_txt).strip()[:2000]
-                mails.append({"id": m.get("id"), "from": (m.get("source") or ""),
-                              "otp": otp, "raw_len": len(raw),
-                              "subject": subject, "date": date, "body": body_txt})
+                    mails.append(_parse_cf_mail(m))
+                except Exception as e:
+                    _inbox_log.warning("解析 cf 邮件失败 %s: %s", m.get("id"), e)
+            mails = mails[:15]  # 与 outlook top=15 对齐（多模型审查建议）
     elif source in ("outlook", "hotmail"):
-        # Outlook/Hotmail 绑定号：接入号池 Graph/IMAP XOAUTH2 收信链路（与注册收信一致）
+        # 【修复 2026-10-10】不再调 outlook_wait_confirm_mail（等新确认信 OTP，18s 超时空）：
+        # 改为 Graph 直列收件箱最近 15 封（subject/from/date/body/OTP）。
         orow = conn.execute("SELECT client_id, refresh_token FROM outlook_accounts WHERE email=?", (bind_email,)).fetchone()
         if orow:
-            try:
-                otp = duck_pool.outlook_wait_confirm_mail(bind_email, "", orow[0], orow[1], timeout=18)
-                mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0})
-            except Exception as e:
-                duck_pool.logger.warning(f"[inbox] {source} 收信失败 {bind_email}: {e}")
+            mails, detail = _outlook_graph_list(bind_email, orow[0], orow[1], top=15)
+            if not mails and detail:
+                _inbox_log.warning("[inbox] outlook 收件箱读取失败 %s: %s", bind_email, detail)
+        else:
+            raise HTTPException(410, f"Outlook 凭据缺失，无法读取收件箱: {bind_email}")
     elif source == "icloud":
         # iCloud 隐藏邮箱：relay_url 取件（credential 存 relay_url，API 不回显）
         if credential:
             try:
                 otp = duck_pool.icloud_wait_confirm_mail(bind_email, credential, timeout=18)
-                mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0})
+                # 多模型审查 must-fix：补齐 subject/date/body 保持 mails[] 7 字段契约
+                mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0,
+                              "subject": "(无主题)", "date": "", "body": ""})
             except Exception as e:
                 duck_pool.logger.warning(f"[inbox] icloud 收信失败 {bind_email}: {e}")
         else:
@@ -1637,6 +1818,7 @@ def _api_inbox_impl(address: str):
         raise HTTPException(400, f"未知绑定邮箱来源: {source}")
     return {"ok": True, "address": address, "bind_email": bind_email,
             "mails": mails}
+
 
 
 # ---------- Outlook 号池 API ----------
