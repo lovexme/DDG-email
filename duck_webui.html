@@ -363,6 +363,7 @@ main{margin-inline:auto} input,select,button{min-height:36px} :focus-visible{out
 <dialog id="history" class="mail-dialog" aria-labelledby="historyTitle">
   <h2 id="historyTitle">清理记录</h2>
   <p class="muted">仅列出可恢复的范围清理批次。原有“删除勾选”不在此处。</p>
+  <p id="restoreSummary" role="status" hidden></p>
   <div id="historyList"></div>
   <p id="historyError" role="alert"></p>
   <div class="actions"><button class="btn" id="closeHistory" onclick="$('#history').close()">关闭</button></div>
@@ -719,7 +720,10 @@ async function applyClean(){
 let historySeq = 0;
 async function showHistory(){
   const seq = ++historySeq;
-  if(!$('#history').open) $('#history').showModal();
+  if(!$('#history').open){
+    $('#restoreSummary').hidden = true;
+    $('#history').showModal();
+  }
   $('#historyError').textContent = '';
   $('#historyList').textContent = '正在加载…';
   const d = await j('/api/cleanup/history').catch(()=>null);
@@ -744,6 +748,10 @@ async function showHistory(){
       changing = false;
       $('#closeHistory').disabled = button.disabled = false;
       if(!r?.ok){ $('#historyError').textContent = r?.detail || '请重新核对清理记录。'; return; }
+      const summary = $('#restoreSummary');
+      summary.textContent = `已恢复 ${r.restored} 条，原记录缺失 ${r.missing} 条，关联或状态冲突 ${r.conflicts} 条。`;
+      if(r.missing || r.conflicts) summary.textContent += '缺失和冲突项已跳过，当前记录未被覆盖。';
+      summary.hidden = false;
       reloadMailbox();
       await showHistory();
     };

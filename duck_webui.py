@@ -248,13 +248,7 @@ def api_accounts(page: int = 1, page_size: int = 25, search: str = ""):
     page_size = min(max(1, page_size), 200)
     needle = search.strip().casefold()
     with admin_storage.session(admin_storage.DB_PATH) as conn:
-        parents = mailbox_cleanup.parents(conn, load_config())
-        rows = [row for row in parents.values() if row["status"] != "deleted" and (
-            not needle or any(needle in row[key].casefold()
-                              for key in ("username", "bind_email", "channel")))]
-        total = len(rows)
-        start = (page - 1) * page_size
-        items = rows[start:start+page_size]
+        total, items = mailbox_cleanup.parent_page(conn, load_config(), page, page_size, needle)
         if items:
             names = [row["username"] for row in items]
             params = ",".join("?" for _ in names)

@@ -24,16 +24,8 @@ def _columns(db, table):
     return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
 
 
-def _domain(email):
-    if email.count("@") != 1 or not email.split("@")[0] or any(c.isspace() for c in email):
-        return ""
-    value = email.split("@")[1].lower().removesuffix(".")
-    if not 0 < len(value) <= 253 or not all(
-        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
-        for part in value.split(".")
-    ):
-        return ""
-    return value
+def _key(value):
+    return (value or "").strip().casefold()
 
 
 def _sources(db, cf_domains, subset):
@@ -45,25 +37,23 @@ def _sources(db, cf_domains, subset):
     attempt_sql = "SELECT username,email,mail_source FROM attempts"
     addresses, usernames = [], []
     if subset:
-        addresses = [(r[1] or "").strip().lower() for r in subset]
+        addresses = [_key(r[1]) for r in subset]
         usernames = [r[0] for r in subset]
-        if all(addr.isascii() for addr in addresses):
-            mail_sql += " WHERE lower(trim(email)) IN (" + ",".join("?" for _ in addresses) + ")"
-        else:
-            addresses = []
+        db.create_function("binding_key", 1, _key, deterministic=True)
+        mail_sql += " WHERE binding_key(email) IN (" + ",".join("?" for _ in addresses) + ")"
         attempt_sql += " WHERE username IN (" + ",".join("?" for _ in usernames) + ")"
     if {"email", "source"} <= _columns(db, "bind_mailboxes"):
         for email, source in db.execute(mail_sql, addresses):
             if email and source:
-                bindings[email.strip().casefold()].add(source.strip().lower())
+                bindings[_key(email)].add(_key(source))
     if {"username", "email", "mail_source"} <= _columns(db, "attempts"):
         for user, email, source in db.execute(attempt_sql, usernames):
             if email and source:
-                attempts[user, email.strip().casefold()].add(source.strip().lower())
+                attempts[user, _key(email)].add(_key(source))
 
     def resolve(user, email):
-        domain = _domain(email)
-        evidence = bindings.get(email.casefold(), set()) | attempts.get((user, email.casefold()), set())
+        domain = storage.mailbox_domain(email)
+        evidence = bindings.get(_key(email), set()) | attempts.get((user, _key(email)), set())
         if not evidence and domain and domain in cf_domains:
             return "cf"
         return next(iter(evidence)) if len(evidence) == 1 and evidence <= _CHANNELS else "unknown"
@@ -77,10 +67,33 @@ def _cf_domains(settings):
         raw = os.environ.get(key.upper()) or settings.get(key) or ""
         for entry in raw if isinstance(raw, list) else str(raw).split(","):
             if isinstance(entry, str):
-                domain = _domain("local@" + entry.strip().removeprefix("@"))
+                domain = storage.mailbox_domain("local@" + entry.strip().removeprefix("@"))
                 if domain:
                     domains.add(domain)
     return domains
+
+
+def parent_page(db, settings, page, size, needle):
+    """Only enrich page rows unless a search can also match a channel name."""
+    where = ("username IS NOT NULL AND username<>'' AND COALESCE(status,'')<>'deleted' "
+             "AND " + storage.visible(db, "parent"))
+    if needle:
+        db.create_function("contains_text", 1, lambda v: needle in _key(v))
+        conditions = ["contains_text(username)", "contains_text(email)"]
+        if any(needle in channel for channel in _CHANNELS | {"unknown"}):
+            resolve = _sources(db, _cf_domains(settings), None)
+            db.create_function("matches_channel", 2,
+                               lambda user, email: needle in resolve(user, (email or "").strip()))
+            conditions.append("matches_channel(username,email)")
+        where += " AND (" + " OR ".join(conditions) + ")"
+    total = db.execute(f"SELECT count(*) FROM accounts WHERE {where}").fetchone()[0]
+    start = (page-1)*size
+    if start >= total:
+        return total, []
+    names = [row[0] for row in db.execute(
+        f"SELECT username FROM accounts WHERE {where} ORDER BY created_at DESC,username "
+        "LIMIT ? OFFSET ?", (size, start))]
+    return total, list(parents(db, settings, names).values())
 
 
 def parents(db, settings, names=None, *, include_hidden=False):
@@ -101,7 +114,7 @@ def parents(db, settings, names=None, *, include_hidden=False):
     for username, email, created, status in rows:
         email = (email or "").strip()
         result[username] = dict(username=username, bind_email=email, created_at=created,
-                                status=status or "", domain=_domain(email), channel=resolve(username, email))
+                                status=status or "", domain=storage.mailbox_domain(email), channel=resolve(username, email))
     return result
 
 
@@ -128,7 +141,7 @@ class Commit(Scope):
 
 def _plan(db, scope, expires, settings):
     domain = scope.domain.strip().lower().removesuffix(".")
-    if (not domain or _domain("local@" + domain) != domain
+    if (not domain or storage.mailbox_domain("local@" + domain) != domain
             or scope.channel not in _CHANNELS | {"unknown"}
             or (scope.username and not scope.username.strip())):
         raise HTTPException(422, "请选择明确的渠道和完整绑定域名")
@@ -141,7 +154,12 @@ def _plan(db, scope, expires, settings):
     items = []
     if scope.target != "children":
         active = storage.visible(db, "parent")
-        for (name,) in db.execute(f"SELECT username FROM accounts WHERE {active} ORDER BY username"):
+        sql = f"SELECT username FROM accounts WHERE {active}"
+        args = ()
+        if scope.username:
+            sql += " AND username=?"
+            args = (scope.username,)
+        for (name,) in db.execute(sql + " ORDER BY username", args):
             if name in matched and matched[name]["status"] != "deleted":
                 items.append(("parent", name, name))
     used = 0
@@ -149,8 +167,12 @@ def _plan(db, scope, expires, settings):
         active = storage.visible(db, "child")
         sql = f"""SELECT address,username,used_for FROM addresses
                   WHERE {active} AND address IS NOT NULL AND address<>''
-                  AND COALESCE(used_for,'') NOT GLOB 'deleted:*' ORDER BY address"""
-        for address, name, usage in db.execute(sql):
+                  AND COALESCE(used_for,'') NOT GLOB 'deleted:*'"""
+        args = ()
+        if scope.username:
+            sql += " AND username=?"
+            args = (scope.username,)
+        for address, name, usage in db.execute(sql + " ORDER BY address", args):
             if name in matched:
                 items.append(("child", address, name))
                 used += bool(usage)
@@ -197,14 +219,24 @@ def apply(req: Commit, request: Request):
         db.execute("""CREATE TABLE IF NOT EXISTS admin_cleanup_state(
             id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)""")
         db.execute("INSERT OR IGNORE INTO admin_cleanup_state VALUES(1,0)")
+        storage.enable_tracking(db)
         db.execute("UPDATE admin_cleanup_state SET revision=revision+1 WHERE id=1")
         batch = secrets.token_hex(16)
         now = time.time_ns()
-        db.executemany("INSERT INTO admin_cleared VALUES (?,?,?,?,?,?,?)",
+        db.executemany("INSERT INTO admin_cleared(kind,item,owner,batch,created,channel,domain) "
+                       "VALUES (?,?,?,?,?,?,?)",
                        ((kind, key, owner, batch, now, req.channel, summary["domain"])
                         for kind, key, owner in items))
         return {"ok": True, "batch": batch, "parents": summary["parents"],
                 "children": summary["children"]}
+
+
+def _markers(db):
+    fields = "kind,item,owner,batch,created,channel,domain"
+    sql = f"SELECT {fields},0 detached FROM admin_cleared"
+    if storage.tracking(db):
+        sql += f" UNION ALL SELECT {fields},1 detached FROM admin_detached"
+    return sql
 
 
 @router.get("/history")
@@ -212,10 +244,10 @@ def history():
     with storage.session(storage.DB_PATH) as db:
         if not storage.has_cleared(db):
             return {"ok": True, "items": []}
-        rows = db.execute("""SELECT batch,created,channel,domain,
+        rows = db.execute(f"""SELECT batch,created,channel,domain,
                              sum(kind='parent'),sum(kind='child'),
                              CASE WHEN min(owner)=max(owner) THEN min(owner) END
-                             FROM admin_cleared GROUP BY batch ORDER BY created DESC""")
+                             FROM ({_markers(db)}) GROUP BY batch ORDER BY created DESC""")
         return {"ok": True, "items": [
             dict(batch=b, created=t//1000000, channel=c, domain=d, parents=p, children=a, owner=o)
             for b, t, c, d, p, a, o in rows]}
@@ -230,8 +262,26 @@ def restore(req: Restore):
     with storage.session(storage.DB_PATH, write=True) as db:
         if not storage.has_cleared(db):
             raise HTTPException(404, "批次不存在")
-        count = db.execute("DELETE FROM admin_cleared WHERE batch=?", (req.batch,)).rowcount
-        if not count:
+        # Count only source records that will actually reappear. A newer batch
+        # may now own the same key. Remove markers strictly by batch.
+        rows = db.execute(f"""
+            SELECT CASE
+              WHEN m.kind='parent' AND a.username IS NULL THEN 'missing'
+              WHEN m.kind='child' AND d.address IS NULL THEN 'missing'
+              WHEN m.detached OR a.username IS NULL OR archive_domain(a.email)<>m.domain
+                OR (m.kind='parent' AND (a.status='deleted' OR m.owner<>m.item))
+                OR (m.kind='child' AND (d.username IS NOT m.owner OR d.used_for GLOB 'deleted:*'))
+                THEN 'conflicts'
+              ELSE 'restored' END AS outcome, count(*)
+            FROM ({_markers(db)}) m
+            LEFT JOIN accounts a ON a.username=m.owner
+            LEFT JOIN addresses d ON m.kind='child' AND d.address=m.item
+            WHERE m.batch=? GROUP BY outcome""", (req.batch,))
+        counts = dict(rows)
+        if not counts:
             raise HTTPException(404, "批次已恢复或不存在")
+        db.execute("DELETE FROM admin_cleared WHERE batch=?", (req.batch,))
+        if storage.tracking(db):
+            db.execute("DELETE FROM admin_detached WHERE batch=?", (req.batch,))
         db.execute("UPDATE admin_cleanup_state SET revision=revision+1 WHERE id=1")
-        return {"ok": True, "restored": count}
+        return {"ok": True, "restored": 0, "missing": 0, "conflicts": 0, **counts}
