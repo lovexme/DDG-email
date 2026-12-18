@@ -102,11 +102,24 @@ def prepare(filename, *, create=False):
     return backup
 
 
+def has_cleared(conn):
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_cleared'"
+    ).fetchone())
+
+
+def visible(conn, kind):
+    if not has_cleared(conn):
+        return "1"
+    key = {"parent": "accounts.username", "child": "addresses.address"}[kind]
+    return f"NOT EXISTS (SELECT 1 FROM admin_cleared WHERE kind='{kind}' AND item={key})"
+
+
 def db_mark_used(address: str, used_for: str) -> bool:
     """Only an unused local record can transition to a manual usage label."""
     with session(DB_PATH, write=True) as conn:
         cur = conn.execute(
-            f"UPDATE addresses SET used_for=? WHERE address=? AND {UNUSED}",
+            f"UPDATE addresses SET used_for=? WHERE address=? AND {UNUSED} AND {visible(conn, 'child')}",
             (used_for, address))
         if not cur.rowcount and conn.execute(
                 "SELECT 1 FROM addresses WHERE address=?", (address,)).fetchone():
@@ -124,9 +137,10 @@ def db_soft_delete_addresses(addresses: list[str]) -> dict:
     deleted = 0
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     with session(DB_PATH, write=True) as conn:
+        active = visible(conn, "child")
         for addr in unique:
             cur = conn.execute(
-                f"UPDATE addresses SET used_for=? WHERE address=? AND {UNUSED}",
+                f"UPDATE addresses SET used_for=? WHERE address=? AND {UNUSED} AND {active}",
                 (f"deleted:{now}", addr))
             deleted += cur.rowcount
     return {"deleted": deleted, "skipped": len(unique) - deleted}
@@ -138,7 +152,7 @@ def set_address_meta(address: str, tags: Optional[str] = None, note: Optional[st
     with session(DB_PATH, write=True) as conn:
         row = conn.execute(
             "SELECT COALESCE(tags,''), COALESCE(remark,''), COALESCE(used_for,'') "
-            "FROM addresses WHERE address=?", (address,)).fetchone()
+            f"FROM addresses WHERE address=? AND {visible(conn, 'child')}", (address,)).fetchone()
         if row is None:
             return False
         if (row[2].startswith("deleted:")

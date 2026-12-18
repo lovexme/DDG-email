@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import admin_storage
+import mailbox_cleanup
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "duck_webui.json")
@@ -37,6 +38,11 @@ _ADMIN_ROUTES = {
     ("GET", "/"),
     ("GET", "/api/config"),
     ("GET", "/api/accounts"),
+    ("GET", "/api/cleanup/options"),
+    ("GET", "/api/cleanup/history"),
+    ("POST", "/api/cleanup/preview"),
+    ("POST", "/api/cleanup/apply"),
+    ("POST", "/api/cleanup/restore"),
     ("GET", "/api/addresses"),
     ("POST", "/api/accounts/delete"),
     ("POST", "/api/addresses/delete"),
@@ -232,18 +238,32 @@ def _unique_selection(values):
     return list(dict.fromkeys(values))
 
 
+app.state.settings = load_config
+app.include_router(mailbox_cleanup.router)
+
+
 @app.get("/api/accounts")
-def api_accounts(page: int = 1, page_size: int = 25):
+def api_accounts(page: int = 1, page_size: int = 25, search: str = ""):
     page = max(1, page)
     page_size = min(max(1, page_size), 200)
+    needle = search.strip().casefold()
     with admin_storage.session(admin_storage.DB_PATH) as conn:
-        total = conn.execute("SELECT count(*) FROM accounts").fetchone()[0]
-        rows = conn.execute(
-            "SELECT username, email, created_at, COALESCE(status,'') FROM accounts "
-            "ORDER BY created_at DESC, username LIMIT ? OFFSET ?",
-            (page_size, min(total, (page - 1) * page_size))).fetchall()
-    items = [{"username": r[0], "bind_email": r[1], "created_at": r[2], "status": r[3]}
-             for r in rows]
+        parents = mailbox_cleanup.parents(conn, load_config())
+        rows = [row for row in parents.values() if row["status"] != "deleted" and (
+            not needle or any(needle in row[key].casefold()
+                              for key in ("username", "bind_email", "channel")))]
+        total = len(rows)
+        start = (page - 1) * page_size
+        items = rows[start:start+page_size]
+        if items:
+            names = [row["username"] for row in items]
+            params = ",".join("?" for _ in names)
+            counts = dict(conn.execute(
+                f"SELECT username,count(*) FROM addresses WHERE username IN ({params}) "
+                f"AND {admin_storage.visible(conn, 'child')} "
+                "AND COALESCE(used_for,'') NOT GLOB 'deleted:*' GROUP BY username", names))
+            for row in items:
+                row["children"] = counts.get(row["username"], 0)
     return {"ok": True, "total": total, "page": page,
             "page_size": page_size, "items": items}
 
@@ -256,8 +276,9 @@ class AcctDeleteReq(BaseModel):
 def api_accounts_delete(req: AcctDeleteReq):
     names = _unique_selection(req.usernames)
     with admin_storage.session(admin_storage.DB_PATH, write=True) as conn:
+        active = admin_storage.visible(conn, "parent")
         deleted = sum(conn.execute(
-            "UPDATE accounts SET status='deleted' WHERE username=? "
+            f"UPDATE accounts SET status='deleted' WHERE username=? AND {active} "
             "AND (status IS NULL OR status='')", (name,)).rowcount for name in names)
     return {"ok": True, "deleted": deleted, "skipped": len(names) - deleted}
 
@@ -309,6 +330,7 @@ def api_addresses(limit: int = 50, offset: int = 0, unused: bool = False,
             params.extend([f"%{literal}%"] * 3)
     wanted = set(_terms(tag, tags=True))
     with admin_storage.session(admin_storage.DB_PATH) as conn:
+        where.append(admin_storage.visible(conn, "child"))
         if wanted:
             # Match complete tokens even for old, unnormalized comma lists.
             @lru_cache(maxsize=256)
@@ -326,7 +348,10 @@ def api_addresses(limit: int = 50, offset: int = 0, unused: bool = False,
                 f"SELECT address, username, created_at, used_for, tags, remark FROM addresses {wsql} "
                 "ORDER BY created_at DESC, address LIMIT ? OFFSET ?",
                 params + [limit, max(0, offset)]).fetchall()
+        owners = mailbox_cleanup.parents(conn, load_config(), {r[1] for r in rows if r[1]},
+                                         include_hidden=True) if rows else {}
     items = [{"address": r[0], "username": r[1], "created_at": r[2],
+              "parent": owners.get(r[1]),
               "used_for": r[3] or "", "tags": r[4] or "", "note": r[5] or ""} for r in rows]
     return {"ok": True, "total": total, "items": items}
 

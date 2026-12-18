@@ -50,9 +50,12 @@ test('address interface no longer calls the retired inbox endpoint', () => {
   assert.doesNotMatch(html, /id="drawMails"/)
 })
 
-test('only local address list and address mutations are referenced by the admin UI', () => {
+test('admin UI only references local archive and reversible cleanup endpoints', () => {
   assert.doesNotMatch(html, /setInterval\s*\(/)
-  for (const route of html.match(/\/api\/[a-z_]+/g)) assert.equal(route, '/api/addresses')
+  const routes = new Set(html.match(/\/api\/[a-z_/]+/g))
+  assert.deepEqual(routes, new Set(['/api/addresses','/api/addresses/','/api/addresses/delete',
+    '/api/accounts','/api/cleanup/options','/api/cleanup/preview','/api/cleanup/apply',
+    '/api/cleanup/history','/api/cleanup/restore']))
 })
 
 test('used rows cannot be selected and deleted rows are read only', async () => {

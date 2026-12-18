@@ -247,14 +247,64 @@ main{margin-inline:auto} input,select,button{min-height:36px} :focus-visible{out
   #addrPages{order:1;width:100%;justify-content:center}
   .toast{width:max-content;max-width:90vw;white-space:normal}
 }
+[hidden]{display:none!important}
+.mailnav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 14px}
+.mailnav button[aria-pressed=true]{background:var(--grn);color:white;border-color:var(--grn)}
+.mailnav #historyOpen{margin-left:auto}
+.btn.clear{color:var(--red);border-color:#d6aaa0;background:#fff8f4}
+.btn.clear:hover{background:#ffe9e2}
+.owner-label{display:block;color:var(--grn);font-size:12px;overflow-wrap:anywhere}
+.parent-card{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:16px;padding:14px 0;border-top:1px solid var(--rule2);overflow-wrap:anywhere}
+.parent-card .count{font:14px var(--mono);color:var(--grn)}
+.parent-card small{display:block;color:var(--ink2)}
+#parentList{margin-top:16px}
+.mail-dialog{margin:auto;width:min(92vw,520px);max-height:90dvh;overflow:auto;border:1px solid var(--rule);border-radius:12px;padding:20px;color:var(--ink);background:var(--card)}
+.mail-dialog::backdrop{background:#26231c77}
+.mail-dialog h2{font-size:19px}
+.mail-dialog .field,.mail-dialog p,.mail-dialog .actions{margin-top:12px}
+.mail-dialog select,.mail-dialog input{width:100%;max-width:100%;font:15px var(--sans)}
+.mail-dialog .actions{justify-content:flex-end}
+.mail-dialog [role=alert]{color:var(--red);overflow-wrap:anywhere}
+.mail-dialog [role=alert]:empty{display:none}
+#cleanOwner,#confirmLabel{overflow-wrap:anywhere}
+#planBox{background:var(--paper);padding:14px;border-radius:8px;margin-top:14px;overflow-wrap:anywhere}
+#planBox strong{font-size:16px}
+#historyList .parent-card{grid-template-columns:minmax(0,1fr) auto}
+@media(max-width:640px){
+ .parent-card{grid-template-columns:minmax(0,1fr) auto;gap:8px}
+ .parent-card .actions{grid-column:1/-1}
+ .parent-card button{flex:1}
+ .mailnav #historyOpen{margin-left:0}
+ .mailnav{gap:5px}
+ .mailnav button{flex:1;padding:6px;font-size:13px}
+ .sec>.hd .tip{margin-left:0}
+ .sec>.hd button{margin-left:auto}
+}
 </style>
 </head>
 <body>
 <header class="topbar"><h1 class="brand">DDG 地址管理</h1></header>
 <main class="main">
-  <p class="muted">本页只管理本地地址档案。外部收件箱、批量任务、导入、导出及自动化入口已停用。</p>
-  <div class="sec">
-    <div class="hd"><span class="idx">L-01</span><h2>地址列表</h2><span class="tip" id="addrTotal"></span></div>
+  <nav class="mailnav" aria-label="邮箱档案">
+    <button class="btn" id="childTab" aria-pressed="true" onclick="switchMail(false)">子邮箱</button>
+    <button class="btn" id="parentTab" aria-pressed="false" onclick="switchMail(true)">母邮箱</button>
+    <button class="btn" id="historyOpen" onclick="showHistory()">清理记录</button>
+  </nav>
+  <section id="parents" class="sec" hidden>
+    <div class="hd"><h2>母邮箱</h2><span class="tip" id="parentTotal"></span>
+      <button class="btn clear" onclick="openClean('parents')">按域名清理</button></div>
+    <div class="bd">
+      <div class="frow">
+        <div class="field"><label for="parentSearch">搜索</label><input id="parentSearch" type="text" placeholder="账号、绑定邮箱或渠道"></div>
+        <button class="btn" onclick="loadParents(1)">查询</button>
+      </div>
+      <div id="parentList" aria-live="polite"></div>
+      <div class="pager"><button id="parentPrev" onclick="loadParents(parentPage-1)">上一页</button><span id="parentPg"></span><button id="parentNext" onclick="loadParents(parentPage+1)">下一页</button></div>
+    </div>
+  </section>
+  <div class="sec" id="children">
+    <div class="hd"><h2>子邮箱</h2><span class="tip" id="addrTotal"></span>
+      <button class="btn clear" onclick="openClean('children')">按域名清理</button></div>
     <div class="bd">
       <div class="frow" style="margin-bottom:12px">
         <div class="field"><label for="addrSearch">搜索</label><input type="text" id="addrSearch" oninput="addrFilterChanged()" class="input-m" placeholder="地址、账号或备注"></div>
@@ -275,14 +325,48 @@ main{margin-inline:auto} input,select,button{min-height:36px} :focus-visible{out
       <p id="addrNotice" class="muted" role="status"></p>
       <div class="tw">
         <table class="tb" id="addrTable" aria-label="地址列表">
-          <thead><tr><th><input type="checkbox" id="addrAll" aria-label="选择本页未用地址" class="chk" onclick="toggleAddrAll(this)"></th><th>@duck.com 地址</th><th>账号</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="addrAll" aria-label="选择本页未用地址" class="chk" onclick="toggleAddrAll(this)"></th><th>@duck.com 地址</th><th>母邮箱</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
           <tbody id="addrBody"></tbody>
         </table>
       </div>
       <div class="pager"><button id="prevPage" aria-label="地址列表上一页" onclick="addrPage(-1)">‹</button><span id="addrPages"></span><button id="nextPage" aria-label="地址列表下一页" onclick="addrPage(1)">›</button><span class="mut" id="addrPg"></span><span class="mut">跳转</span><input type="number" id="addrJump" aria-label="地址列表跳转页码" min="1" style="width:60px" onkeydown="if(event.key==='Enter')addrJumpGo()"><button onclick="addrJumpGo()">跳转</button></div>
     </div>
   </div>
+  <p class="muted">仅管理本地档案。按范围清理后可从清理记录恢复，不会删除外部邮件。</p>
 </main>
+<dialog id="clean" class="mail-dialog" aria-labelledby="cleanTitle">
+  <h2 id="cleanTitle">清理本地邮箱档案</h2>
+  <p id="cleanOwner" hidden></p>
+  <div class="field"><label for="channel">邮箱渠道</label><select id="channel"></select></div>
+  <div class="field"><label for="domain">绑定域名（精确匹配）</label><select id="domain"></select></div>
+  <div class="field"><label for="target">清理对象</label><select id="target">
+    <option value="children">仅子邮箱，保留母邮箱</option>
+    <option value="parents">仅母邮箱，保留子邮箱</option>
+    <option value="both">母邮箱和关联子邮箱</option>
+  </select></div>
+  <p class="muted">范围覆盖所有分页，不受当前搜索和状态筛选限制。包含已用档案，保留用途和备注，可按批次恢复。</p>
+  <div id="planBox" hidden>
+    <strong id="planTotal"></strong>
+    <div id="planUsed"></div>
+    <div class="field" id="confirmField">
+      <label id="confirmLabel" for="confirmInput"></label>
+      <input type="text" id="confirmInput" autocomplete="off" spellcheck="false">
+    </div>
+  </div>
+  <p role="alert" id="cleanError"></p>
+  <div class="actions">
+    <button class="btn" id="cancelClean" onclick="$('#clean').close()">取消</button>
+    <button class="btn grn" id="previewClean" onclick="previewClean()">预览范围</button>
+    <button class="btn clear" id="applyClean" onclick="applyClean()" hidden disabled>确认清理</button>
+  </div>
+</dialog>
+<dialog id="history" class="mail-dialog" aria-labelledby="historyTitle">
+  <h2 id="historyTitle">清理记录</h2>
+  <p class="muted">仅列出可恢复的范围清理批次。原有“删除勾选”不在此处。</p>
+  <div id="historyList"></div>
+  <p id="historyError" role="alert"></p>
+  <div class="actions"><button class="btn" id="closeHistory" onclick="$('#history').close()">关闭</button></div>
+</dialog>
 <dialog id="editor" aria-labelledby="editorTitle">
   <form id="metaForm">
     <h2 id="editorTitle">编辑标签和备注</h2>
@@ -332,6 +416,9 @@ function pageBtns(cur, total, goFn){
   return pageList(cur, total).map(n => n === '…'
     ? '<span class="gap">…</span>'
     : `<button class="${n === cur ? 'cur' : ''}" onclick="${goFn}(${n})">${n}</button>`).join('');
+}
+function sourceLabel(source){
+  return ({cf:'CF',outlook:'Outlook',hotmail:'Hotmail',icloud:'iCloud',unknown:'未知渠道'})[source] || source;
 }
 let addrState = { rows:new Map(), page: 1, pageSize: 25, total: 0, checked: new Set(), visible: new Set(), seq: 0, timer: null, deleting: false };
 function syncAddrSelection(){
@@ -407,7 +494,8 @@ async function loadAddr(){
     return `<tr class="${ext ? 'used-row' : ''}">
     <td><input type="checkbox" data-a="${esc(a.address)}" ${a.used_for ? "disabled" : ""} aria-label="选择地址 ${esc(a.address)}" ${checked} onchange="toggleAddrOne(this.dataset.a, this.checked)"></td>
     <td class="mono">${esc(a.address)}</td>
-    <td data-label="账号">${esc(a.username || '-')}</td>
+    <td data-label="母邮箱"><span>${esc(a.username || '-')}
+      ${a.parent?.domain ? `<small class="owner-label">${esc(sourceLabel(a.parent.channel))} · ${esc(a.parent.domain)}</small>` : ''}</span></td>
     <td data-label="生成时间">${esc(a.created_at || '-')}</td>
     <td data-label="用途"><span>${tag}</span></td>
     <td data-label="标签"><span>${tags}</span></td>
@@ -415,6 +503,7 @@ async function loadAddr(){
     <td><div class="actions">
       ${!a.used_for ? `<button class="btn sm grn" data-addr="${esc(a.address)}" onclick="markUsed(this.dataset.addr)">标记已用</button>` : ''}
       ${!del ? `<button class="btn sm" data-addr="${esc(a.address)}" onclick="editMeta(this.dataset.addr)">编辑</button>` : '<span class="muted">只读</span>'}
+      ${!del && a.parent?.domain ? `<button class="btn sm clear" data-owner="${esc(a.address)}" onclick="openClean('children',addrState.rows.get(this.dataset.owner).parent)">清理关联子邮箱</button>` : ''}
     </div></td></tr>`;
   }).join('') || '<tr><td colspan="8" class="muted">暂无地址</td></tr>';
   syncAddrSelection();
@@ -496,6 +585,173 @@ async function markUsed(addr){
   } catch {
     toast('标记结果未确认，请刷新核对后再试。');
   }
+}
+
+let parentPage = 1, parentSeq = 0, parentTimer;
+let parentRows = [];
+function switchMail(parent){
+  $('#parents').hidden = !parent;
+  $('#children').hidden = parent;
+  $('#childTab').setAttribute('aria-pressed',String(!parent));
+  $('#parentTab').setAttribute('aria-pressed',String(parent));
+  if(parent) loadParents(1); else loadAddr();
+}
+async function loadParents(page){
+  clearTimeout(parentTimer);
+  const seq = ++parentSeq;
+  $('#parentList').textContent = '正在加载…';
+  $('#parentPrev').disabled = $('#parentNext').disabled = true;
+  $('#parentTotal').textContent = $('#parentPg').textContent = '';
+  const query = new URLSearchParams({page,search:$('#parentSearch').value.trim()});
+  const d = await j('/api/accounts?' + query).catch(() => null);
+  if(seq !== parentSeq) return;
+  if(!d?.ok){ $('#parentList').textContent = d?.detail || '加载失败，请重试。'; return; }
+  const pages = Math.max(1,Math.ceil(d.total / d.page_size));
+  if(page > pages) return loadParents(pages);
+  parentPage = page;
+  parentRows = d.items;
+  $('#parentTotal').textContent = '共 ' + d.total + ' 条';
+  $('#parentPg').textContent = page + '/' + pages;
+  $('#parentPrev').disabled = page <= 1;
+  $('#parentNext').disabled = page >= pages;
+  $('#parentList').innerHTML = d.items.map((row,i) => `<article class="parent-card">
+    <div><strong>${esc(row.bind_email || '未绑定邮箱')}</strong>
+      <small>${esc(sourceLabel(row.channel))} · ${esc(row.username)}</small></div>
+    <span class="count">子邮箱 ${row.children}</span>
+    <div class="actions">${row.domain ? `<button class="btn clear" onclick="openClean('children',parentRows[${i}])">清理此邮箱</button>` : '<span class="muted">缺少绑定域名</span>'}</div>
+  </article>`).join('') || '暂无母邮箱';
+}
+$('#parentSearch').addEventListener('input',()=>{
+  ++parentSeq;
+  $('#parentList').textContent='正在查询…';
+  clearTimeout(parentTimer);
+  parentTimer=setTimeout(()=>loadParents(1),200);
+});
+function reloadMailbox(){
+  if($('#parents').hidden) loadAddr(); else loadParents(parentPage);
+}
+let cleanOwner = null, choices = [], cleanPlan = null, cleanSeq = 0, changing = false;
+function resetPlan(){
+  cleanSeq++;
+  cleanPlan = null;
+  $('#planBox').hidden = $('#applyClean').hidden = true;
+  $('#confirmInput').value = $('#cleanError').textContent = '';
+  $('#applyClean').disabled = true;
+  $('#previewClean').hidden = false;
+  $('#previewClean').disabled = !$('#domain').value;
+}
+function fillDomains(){
+  const select = $('#domain');
+  select.replaceChildren(new Option('请选择绑定域名',''));
+  for(const item of choices.filter(x=>x.channel === $('#channel').value)){
+    select.add(new Option(item.domain,item.domain));
+  }
+  if(cleanOwner) select.value = cleanOwner.domain;
+  resetPlan();
+}
+async function openClean(target,owner=null){
+  cleanOwner = owner;
+  $('#cleanOwner').hidden = !owner;
+  $('#cleanOwner').textContent = owner ? '仅限 ' + owner.bind_email + '（账号 ' + owner.username + '）' : '';
+  $('#channel').disabled = $('#domain').disabled = !!owner;
+  $('#target').value = target;
+  $('#target').disabled = true;
+  $('#channel').replaceChildren(new Option('正在读取…',''));
+  $('#domain').replaceChildren();
+  resetPlan();
+  $('#clean').showModal();
+  const seq = cleanSeq;
+  const d = owner ? {ok:true,items:[owner]} : await j('/api/cleanup/options').catch(()=>null);
+  if(seq !== cleanSeq || !$('#clean').open) return;
+  $('#target').disabled = false;
+  choices = d?.items || [];
+  $('#channel').replaceChildren(new Option('请选择渠道',''));
+  for(const channel of new Set(choices.map(x=>x.channel))){
+    $('#channel').add(new Option(sourceLabel(channel),channel));
+  }
+  if(owner) $('#channel').value = owner.channel;
+  fillDomains();
+  if(!choices.length) $('#cleanError').textContent = d?.ok ? '没有带绑定域名的母邮箱。' : '无法读取渠道，请关闭后重试。';
+}
+$('#channel').onchange = fillDomains;
+$('#domain').onchange = $('#target').onchange = resetPlan;
+$('#confirmInput').oninput = () => {
+  $('#applyClean').disabled = changing || !cleanPlan || $('#confirmInput').value !== cleanPlan.confirm;
+};
+async function previewClean(){
+  resetPlan();
+  const seq = cleanSeq;
+  const scope = {channel:$('#channel').value,domain:$('#domain').value,
+                 target:$('#target').value,username:cleanOwner?.username || ''};
+  $('#previewClean').disabled = true;
+  const d = await post('/api/cleanup/preview',scope).catch(()=>null);
+  if(seq !== cleanSeq || !$('#clean').open) return;
+  $('#previewClean').disabled = false;
+  if(!d?.ok){ $('#cleanError').textContent = d?.detail || '无法预览，请重试。'; return; }
+  const empty = !d.parents && !d.children;
+  $('#planBox').hidden = false;
+  $('#planTotal').textContent = empty ? '此范围没有待清理档案' : '母邮箱 ' + d.parents + ' 条 · 子邮箱 ' + d.children + ' 条';
+  $('#planUsed').textContent = d.used ? '含已用子邮箱 ' + d.used + ' 条' : '';
+  $('#confirmField').hidden = empty;
+  if(empty) return;
+  cleanPlan = {...scope,token:d.token,confirm:d.confirm};
+  $('#confirmLabel').textContent = '输入 ' + d.confirm + ' 确认范围';
+  $('#previewClean').hidden = true;
+  $('#applyClean').hidden = false;
+  $('#confirmInput').focus();
+}
+$('#clean').oncancel = $('#history').oncancel = e=>{ if(changing) e.preventDefault(); };
+async function applyClean(){
+  if(changing || !cleanPlan || $('#confirmInput').value !== cleanPlan.confirm) return;
+  changing = true;
+  const body = {...cleanPlan,confirm:$('#confirmInput').value};
+  for(const el of $('#clean').querySelectorAll('input,select,button')) el.disabled = true;
+  const d = await post('/api/cleanup/apply',body).catch(()=>null);
+  changing = false;
+  for(const el of $('#clean').querySelectorAll('input,select,button')) el.disabled = false;
+  $('#channel').disabled = $('#domain').disabled = !!cleanOwner;
+  resetPlan();
+  if(!d?.ok){ $('#cleanError').textContent = d?.detail || '结果未确认，请先查看清理记录。'; return; }
+  $('#clean').close();
+  toast('已清理母邮箱 ' + d.parents + ' 条、子邮箱 ' + d.children + ' 条，可在清理记录恢复');
+  reloadMailbox();
+}
+let historySeq = 0;
+async function showHistory(){
+  const seq = ++historySeq;
+  if(!$('#history').open) $('#history').showModal();
+  $('#historyError').textContent = '';
+  $('#historyList').textContent = '正在加载…';
+  const d = await j('/api/cleanup/history').catch(()=>null);
+  if(seq !== historySeq) return;
+  if(!d?.ok){ $('#historyList').textContent = '加载失败，请重试。'; return; }
+  $('#historyList').replaceChildren();
+  for(const item of d.items){
+    const card = document.createElement('article');
+    card.className = 'parent-card';
+    const title = document.createElement('div');
+    title.textContent = sourceLabel(item.channel) + ' · ' + item.domain + (item.owner ? ' · ' + item.owner : '');
+    const detail = document.createElement('small');
+    detail.textContent = new Date(item.created).toLocaleString() + ' · 母 ' + item.parents + ' / 子 ' + item.children;
+    const button = document.createElement('button');
+    button.className = 'btn';
+    button.textContent = '恢复';
+    button.onclick = async ()=>{
+      if(changing || !confirm('恢复 ' + title.textContent + ' 这一批本地档案？')) return;
+      changing = true;
+      $('#closeHistory').disabled = button.disabled = true;
+      const r = await post('/api/cleanup/restore',{batch:item.batch}).catch(()=>null);
+      changing = false;
+      $('#closeHistory').disabled = button.disabled = false;
+      if(!r?.ok){ $('#historyError').textContent = r?.detail || '请重新核对清理记录。'; return; }
+      reloadMailbox();
+      await showHistory();
+    };
+    title.append(detail);
+    card.append(title,button);
+    $('#historyList').append(card);
+  }
+  if(!d.items.length) $('#historyList').textContent = '暂无可恢复的批次';
 }
 
 loadAddr();
