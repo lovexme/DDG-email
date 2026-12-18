@@ -1,15 +1,31 @@
 [Unit]
-Description=DDG Mail Pool WebUI
-After=network-online.target
+Description=DDG Mail Pool Local Administration
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
-User=root
+DynamicUser=yes
+StateDirectory=ddg-email
+StateDirectoryMode=0700
 WorkingDirectory=/opt/DDG-email
-EnvironmentFile=/opt/DDG-email/.env
-ExecStart=/usr/bin/python3 /opt/DDG-email/duck_webui.py --host :: --port 5910 --no-browser
-Restart=always
+# root-owned 0600 file; systemd reads it before dropping privileges.
+EnvironmentFile=/etc/ddg-email/admin.env
+Environment=DDG_DB_PATH=/var/lib/ddg-email/duck_pool.db PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/DDG-email/.venv/bin/python /opt/DDG-email/duck_webui.py --host 127.0.0.1 --port 5910 --no-browser
+Restart=on-failure
 RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target

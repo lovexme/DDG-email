@@ -1,5 +1,7 @@
 # DDG 邮箱池 (duck_pool)
 
+> 本地地址管理版请先读 [加固版范围与离线验证](ADMIN-ONLY.zh-CN.md)。下文保留的是原项目历史说明，不是当前管理版的部署指南。
+
 DDG (duck.com) 邮箱批量注册 + 接码池。注册 DDG 账号，通过绑定邮箱（CF Worker / Outlook / Hotmail / iCloud 隐藏邮箱）接收验证码，生成 `username@duck.com` 地址供 GPT Outlook Register 面板绑定收信。
 
 ## 文件清单

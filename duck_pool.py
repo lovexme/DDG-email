@@ -106,7 +106,7 @@ def _ua_for(imp: str) -> str:
 # ── 可部署配置：全部支持环境变量覆盖（一键部署时在 .env / systemd 里指定）──
 VISION_BASE_DEF = os.environ.get("VISION_BASE", "http://127.0.0.1:3000/v1")
 VISION_MODEL_DEF = os.environ.get("VISION_MODEL", "vision-3.0-flash")
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
+DB_PATH = os.environ.get("DDG_DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 
 # Cloudflare 域名邮箱（自建 worker，稳定可控）
 CF_API_URL = os.environ.get("CF_API_URL", "https://cf-temp-mail.example.workers.dev")
@@ -462,15 +462,26 @@ def _db() -> sqlite3.Connection:
         except Exception:
             conn = None
     if conn is None:
+        # Set permissions before SQLite opens the file or creates sidecars.
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(DB_PATH, flags, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         conn = sqlite3.connect(DB_PATH, timeout=30)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA synchronous=NORMAL")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                _init_schema(conn)
         except Exception:
-            pass
+            conn.close()
+            raise
         _conn_local.conn = conn
-        _init_schema(conn)
     return conn
 
 
@@ -530,20 +541,17 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         address TEXT PRIMARY KEY, username TEXT, created_at TEXT,
         used_for TEXT, remark TEXT)""")
     # 轻量迁移：子号元数据列（tags 逗号分隔；remark 已存在用作 note）
-    try:
-        acols = [r[1] for r in conn.execute("PRAGMA table_info(addresses)").fetchall()]
-        if "tags" not in acols:
-            conn.execute("ALTER TABLE addresses ADD COLUMN tags TEXT DEFAULT ''")
-        # 2026-10-05：DDG 侧别名 active 健康状态（逆向报告 9.1 实测 GET active 可用）。
-        # remote_active: 1=active / 0=inactive / NULL=未检查；active_checked_at 检查时间戳。
-        if "remote_active" not in acols:
-            conn.execute("ALTER TABLE addresses ADD COLUMN remote_active INTEGER")
-        if "active_checked_at" not in acols:
-            conn.execute("ALTER TABLE addresses ADD COLUMN active_checked_at REAL")
-        if "active_check_error" not in acols:
-            conn.execute("ALTER TABLE addresses ADD COLUMN active_check_error TEXT")
-    except Exception:
-        pass
+    acols = [r[1] for r in conn.execute("PRAGMA table_info(addresses)").fetchall()]
+    if "tags" not in acols:
+        conn.execute("ALTER TABLE addresses ADD COLUMN tags TEXT DEFAULT ''")
+    # 2026-10-05：DDG 侧别名 active 健康状态（逆向报告 9.1 实测 GET active 可用）。
+    # remote_active: 1=active / 0=inactive / NULL=未检查；active_checked_at 检查时间戳。
+    if "remote_active" not in acols:
+        conn.execute("ALTER TABLE addresses ADD COLUMN remote_active INTEGER")
+    if "active_checked_at" not in acols:
+        conn.execute("ALTER TABLE addresses ADD COLUMN active_checked_at REAL")
+    if "active_check_error" not in acols:
+        conn.execute("ALTER TABLE addresses ADD COLUMN active_check_error TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS attempts(
         username TEXT PRIMARY KEY, email TEXT, stage TEXT, proxy TEXT,
         mail_source TEXT, retry_count INTEGER DEFAULT 0,
@@ -560,11 +568,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         status TEXT DEFAULT 'available',
         imported_at REAL, last_used_at REAL, fail_reason TEXT,
         health_status TEXT DEFAULT '', health_checked_at REAL, health_reason TEXT)""")
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_icloud_pick "
-                     "ON icloud_accounts(status, last_used_at)")
-    except Exception:
-        pass
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_icloud_pick "
+                 "ON icloud_accounts(status, last_used_at)")
     conn.execute("""CREATE TABLE IF NOT EXISTS bind_mailboxes(
         email TEXT PRIMARY KEY, source TEXT NOT NULL, credential TEXT DEFAULT '',
         created_at TEXT, health_status TEXT DEFAULT '', health_checked_at REAL,
@@ -589,31 +594,27 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_operations_active "
                  "ON operations(op_type, base_email, status, expires_at)")
     # 2026-09-27：高频查询索引（恢复、提号、禁用名单、Outlook 取号/列表）
-    try:
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_recover "
-                     "ON attempts(stage, updated_at)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_addresses_extract "
-                     "ON addresses(used_for, created_at)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_binds_health "
-                     "ON bind_mailboxes(health_status, email)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_outlook_pick "
-                     "ON outlook_accounts(status, last_used_at)")
-    except Exception:
-        pass
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_attempts_recover "
+                 "ON attempts(stage, updated_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_addresses_extract "
+                 "ON addresses(used_for, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_binds_health "
+                 "ON bind_mailboxes(health_status, email)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_outlook_pick "
+                 "ON outlook_accounts(status, last_used_at)")
     # 轻量迁移：主号邮箱 Token 测活状态（与业务占用 status 分离）
-    try:
-        ocols = [r[1] for r in conn.execute("PRAGMA table_info(outlook_accounts)").fetchall()]
-        for col, ddl in (("health_status", "TEXT DEFAULT ''"),
-                         ("health_checked_at", "REAL"),
-                         ("health_reason", "TEXT")):
-            if col not in ocols:
-                conn.execute(f"ALTER TABLE outlook_accounts ADD COLUMN {col} {ddl}")
-    except Exception:
-        pass
-    # 迁移旧绑定：从历史 accounts/attempts 回填来源。
-    # 2026-09-27：fmail/Temp-Mail 源已下线——历史 fmail/tempmail 绑定标 retired 不可用，
-    # 未知来源不再默认为 fmail（避免错误网络访问）。
-    try:
+    ocols = [r[1] for r in conn.execute("PRAGMA table_info(outlook_accounts)").fetchall()]
+    for col, ddl in (("health_status", "TEXT DEFAULT ''"),
+                     ("health_checked_at", "REAL"),
+                     ("health_reason", "TEXT")):
+        if col not in ocols:
+            conn.execute(f"ALTER TABLE outlook_accounts ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY)")
+    migration = "mailbox_binding_sources_v1"
+    if conn.execute("SELECT 1 FROM schema_migrations WHERE name=?", (migration,)).fetchone() is None:
+        # 迁移旧绑定：从历史 accounts/attempts 回填来源。
+        # 2026-09-27：fmail/Temp-Mail 源已下线——历史 fmail/tempmail 绑定标 retired 不可用，
+        # 未知来源不再默认为 fmail（避免错误网络访问）。
         rows = conn.execute("SELECT a.email, COALESCE((SELECT t.mail_source FROM attempts t WHERE t.username=a.username ORDER BY t.updated_at DESC LIMIT 1), '') FROM accounts a").fetchall()
         for email, source in rows:
             email = (email or "").lower()
@@ -651,41 +652,33 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                            )
                       )""")
         conn.execute("""UPDATE bind_mailboxes AS b SET source='icloud', health_status='', health_reason=NULL
-                      WHERE EXISTS (SELECT 1 FROM icloud_accounts o WHERE lower(o.email)=lower(b.email))""")
+                      WHERE source <> 'icloud' AND EXISTS (SELECT 1 FROM icloud_accounts o WHERE lower(o.email)=lower(b.email))""")
         # 2026-09-29：CF 自建域存量纠正——此前迁移把 CF 绑定误标 legacy_unknown/fmail+retired，
         # 仅 INSERT OR IGNORE 无法覆盖已有错误行；按 CF 域名单定向纠正（不覆盖已有正确 source）。
-        try:
-            cf_doms = _cf_domain_list()
-            if cf_doms:
-                ph = ",".join("?" * len(cf_doms))
-                conn.execute(
-                    f"UPDATE bind_mailboxes SET source='cf', health_status='', health_reason=NULL "
-                    f"WHERE source IN ('legacy_unknown','fmail','tempmail') "
-                    f"AND lower(substr(email, instr(email,'@')+1)) IN ({ph})", list(cf_doms))
-        except Exception:
-            pass
-    except Exception:
-        pass
+        cf_doms = _cf_domain_list()
+        if cf_doms:
+            ph = ",".join("?" * len(cf_doms))
+            conn.execute(
+                f"UPDATE bind_mailboxes SET source='cf', health_status='', health_reason=NULL "
+                f"WHERE source IN ('legacy_unknown','fmail','tempmail') "
+                f"AND lower(substr(email, instr(email,'@')+1)) IN ({ph})", list(cf_doms))
+        conn.execute("INSERT INTO schema_migrations(name) VALUES(?)", (migration,))
     # 轻量迁移：老库补 status 列（accounts.status 供测活标记用）
-    try:
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()]
-        if "status" not in cols:
-            conn.execute("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT ''")
-        # 母号子号冷却：额度满/403 后标记到次日，产号跳过（避免定时产号全池白试）
-        if "addr_cooldown_until" not in cols:
-            conn.execute(
-                "ALTER TABLE accounts ADD COLUMN addr_cooldown_until REAL DEFAULT 0")
-        # 母号指纹绑定（2026-09-27b）：注册时实际 TLS 指纹，子号生成复用
-        if "fingerprint" not in cols:
-            conn.execute(
-                "ALTER TABLE accounts ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
-        # 母号转发启用标记（2026-09-28）：提号只提转发已启用号（空壳号地址 DDG 550 拒收）
-        if "forwarding_enabled" not in cols:
-            conn.execute(
-                "ALTER TABLE accounts ADD COLUMN forwarding_enabled INTEGER DEFAULT 0")
-    except Exception:
-        pass
-    conn.commit()
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()]
+    if "status" not in cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN status TEXT DEFAULT ''")
+    # 母号子号冷却：额度满/403 后标记到次日，产号跳过（避免定时产号全池白试）
+    if "addr_cooldown_until" not in cols:
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN addr_cooldown_until REAL DEFAULT 0")
+    # 母号指纹绑定（2026-09-27b）：注册时实际 TLS 指纹，子号生成复用
+    if "fingerprint" not in cols:
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''")
+    # 母号转发启用标记（2026-09-28）：提号只提转发已启用号（空壳号地址 DDG 550 拒收）
+    if "forwarding_enabled" not in cols:
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN forwarding_enabled INTEGER DEFAULT 0")
 
 
 # ---------- 注册状态机（防半成品账号 + 重试上限 + 超时放弃） ----------

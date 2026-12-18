@@ -14,7 +14,12 @@
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import copy
+import hmac
 import json
+import tempfile
 import re
 import os
 import sqlite3
@@ -24,25 +29,95 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
-from urllib.parse import quote
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(ROOT, "duck_webui.json")
-DUCK_DISABLE_BG = os.environ.get("DUCK_DISABLE_BG", "").strip().lower() in ("1", "true", "yes")
+# Compatibility symbol: this management service must not start legacy automation.
+DUCK_DISABLE_BG = True
 
 # 脚本所在目录优先（防止旧版 /root/duck_pool 遮蔽新版代码），再回退旧路径
 sys.path.insert(0, ROOT)
 if os.path.isdir("/root/duck_pool") and ROOT != "/root/duck_pool":
     sys.path.append("/root/duck_pool")
 import duck_pool
-from duck_pool import _HTTP, api_generate_address, _db, db_add_address, db_unused_count, db_extract_addresses
+from duck_pool import _HTTP, api_generate_address, _db, db_add_address, db_unused_count
 
-app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None)
+app = FastAPI(title="DDG 邮箱池", docs_url=None, redoc_url=None, openapi_url=None)
+
+# Expand this allowlist only after reviewing the underlying action. Background,
+# mailbox/verification, export links, and service automation are not UI actions.
+_ADMIN_ROUTES = {
+    ("GET", "/"),
+    ("GET", "/api/config"),
+    ("GET", "/api/accounts"),
+    ("GET", "/api/addresses"),
+    ("POST", "/api/accounts/delete"),
+    ("POST", "/api/addresses/delete"),
+}
+_ADMIN_ADDR_WRITE = re.compile(r"/api/addresses/[^/]+/(?:mark|meta)")
+_ADMIN_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+}
+
+def _admin_authorized(header: str, password: str) -> bool:
+    scheme, _, encoded = header.partition(" ")
+    if scheme.lower() != "basic" or not encoded or len(encoded) > 8192:
+        return False
+    try:
+        name, sep, supplied = base64.b64decode(encoded, validate=True).partition(b":")
+    except (ValueError, binascii.Error):
+        return False
+    valid_name = hmac.compare_digest(name, b"admin")
+    valid_password = hmac.compare_digest(supplied, password.encode("utf-8"))
+    return bool(sep) and valid_name and valid_password
+
+
+def _guard_response(code: int, detail: str, *, challenge: bool = False):
+    headers = dict(_ADMIN_HEADERS)
+    if challenge:
+        headers["WWW-Authenticate"] = 'Basic realm="DDG admin", charset="UTF-8"'
+    return JSONResponse({"ok": False, "detail": detail}, status_code=code, headers=headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(_request: Request, _error: RequestValidationError):
+    # Validation inputs may contain private configuration fields.
+    return _guard_response(422, "Invalid request")
+
+
+@app.middleware("http")
+async def _admin_boundary(request: Request, call_next):
+    method, path = request.method, request.scope["path"]
+    if (method, path) != ("GET", "/api/health"):
+        password = os.environ.get("DDG_ADMIN_PASSWORD", "")
+        if len(password.strip()) < 24:
+            return _guard_response(503, "Admin access is not configured")
+        if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return _guard_response(403, "Cross-origin access denied")
+        if not _admin_authorized(request.headers.get("authorization", ""), password):
+            return _guard_response(401, "Admin authentication required", challenge=True)
+        if method not in ("GET", "HEAD"):
+            if request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}":
+                return _guard_response(403, "Same-origin request required")
+        if (method, path) not in _ADMIN_ROUTES and not (
+            method == "POST" and _ADMIN_ADDR_WRITE.fullmatch(path)
+        ):
+            return _guard_response(410, "This action is disabled")
+    try:
+        response = await call_next(request)
+    except Exception:
+        return _guard_response(500, "Internal service error")
+    response.headers.update(_ADMIN_HEADERS)
+    return response
+
 
 # ── 配置（可前端修改） ──
 DEFAULT_CONFIG = {
@@ -82,36 +157,99 @@ SOURCE_SPECS = {
 SOURCE_KEYS = tuple(SOURCE_SPECS.keys())
 
 
+class ConfigUnreadable(RuntimeError):
+    pass
+
+
+@app.exception_handler(ConfigUnreadable)
+async def config_unreadable(_request, _exception):
+    return JSONResponse(status_code=503, content={
+        "ok": False, "detail": "配置文件无法读取或格式错误，原文件未修改",
+    })
+
+
+class ConfigSnapshot(dict):
+    def __init__(self, values):
+        super().__init__(values)
+        self.original = copy.deepcopy(values)
+
+
+def _reject_nonfinite(_value):
+    raise ValueError("invalid JSON number")
+
+
 def load_config() -> dict:
     with CONFIG_LOCK:
-        if os.path.exists(CONFIG_PATH):
-            try:
-                with open(CONFIG_PATH) as f:
-                    d = json.load(f)
-                cfg = dict(DEFAULT_CONFIG)
-                cfg.update(d)
-                # 兼容旧版：proxies 是纯字符串列表 → 迁移为代理对象
-                if cfg.get("proxies") and isinstance(cfg["proxies"][0], str):
-                    cfg["proxies"] = [
-                        {"url": s.strip(), "enabled": True, "name": "",
-                         "disabled_until": 0, "fail_reason": "",
-                         "last_check": 0, "last_result": ""}
-                        for s in cfg["proxies"] if s.strip()
-                    ]
-                return cfg
-            except Exception:
-                pass
-        return dict(DEFAULT_CONFIG)
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                data = json.load(f, parse_constant=_reject_nonfinite)
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError):
+            raise ConfigUnreadable() from None
+        if not isinstance(data, dict):
+            raise ConfigUnreadable()
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg.update(data)
+        validate_config(cfg)
+        cfg["proxies"] = [
+            {"url": item.strip(), "enabled": True, "name": "",
+             "disabled_until": 0, "fail_reason": "",
+             "last_check": 0, "last_result": ""}
+            if isinstance(item, str) else item
+            for item in cfg["proxies"]
+            if not isinstance(item, str) or item.strip()
+        ]
+        return ConfigSnapshot(cfg)
+
+
+def validate_config(cfg):
+    for key, default in DEFAULT_CONFIG.items():
+        value = cfg.get(key)
+        valid = (type(value) in (float, int) if key == "prod_next_at"
+                 else type(value) is type(default))
+        if not valid:
+            raise ConfigUnreadable()
+    if any(not isinstance(item, str) and
+           (not isinstance(item, dict) or not isinstance(item.get("url"), str))
+           for item in cfg["proxies"]):
+        raise ConfigUnreadable()
+    if any(type(enabled) is not bool for enabled in cfg["mail_sources_enabled"].values()):
+        raise ConfigUnreadable()
 
 
 def save_config(cfg: dict) -> None:
     with CONFIG_LOCK:
-        tmp = CONFIG_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, CONFIG_PATH)   # 原子替换，避免读半截
+        current = load_config()  # An unreadable file must never be silently overwritten.
+        if isinstance(cfg, ConfigSnapshot):
+            for key in cfg.original.keys() - cfg.keys():
+                current.pop(key, None)
+            for key, value in cfg.items():
+                if key not in cfg.original or value != cfg.original[key]:
+                    current[key] = value
+        else:
+            current.update(cfg)
+        validate_config(current)
+        directory = os.path.dirname(os.path.abspath(CONFIG_PATH))
+        fd, tmp = tempfile.mkstemp(prefix=".duck-config-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(current, f, ensure_ascii=False, indent=2, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, CONFIG_PATH)
+            if os.name == "posix":
+                dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            if isinstance(cfg, ConfigSnapshot):
+                cfg.update(current)
+                cfg.original = copy.deepcopy(dict(current))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def proxy_pool() -> list[dict]:
@@ -778,7 +916,12 @@ def index():
 
 @app.get("/api/config")
 def api_config():
-    return {"ok": True, "config": _redact_config(load_config())}
+    # The local address console does not need server secrets or provider details.
+    try:
+        load_config()
+    except (OSError, ValueError, RuntimeError):
+        return _guard_response(503, "Local configuration is invalid")
+    return {"ok": True, "mode": "local_admin", "config_writable": False}
 
 
 # 敏感配置键：GET 一律掩码回显，POST 空值/掩码时保留原值（防前端误覆盖）
@@ -802,39 +945,45 @@ class ConfigReq(BaseModel):
 
 @app.post("/api/config")
 def api_save_config(req: ConfigReq):
-    old_cfg = load_config()
-    cfg = dict(old_cfg)
-    cfg.update(req.config)
-    # 敏感键空值/掩码 → 保留原值（GET 掩码回显后前端保存不能覆盖真实 secret）
-    for k in _CONFIG_SECRET_KEYS:
-        if str(cfg.get(k, "")).strip() in ("", "***"):
-            cfg[k] = old_cfg.get(k, "")
-    # vision 节深度合并：只允许提交覆盖 base/model/api_key 的新值，
-    # 未提交的字段保留原值（防浅更新把 base/model 清空），api_key 空值/掩码保留原值
-    vis = cfg.get("vision")
-    old_vis = old_cfg.get("vision") or {}
-    if isinstance(vis, dict):
-        merged_vis = {**old_vis, **vis}
-        if str(merged_vis.get("api_key", "")).strip() in ("", "***"):
-            merged_vis["api_key"] = old_vis.get("api_key", "")
-        cfg["vision"] = merged_vis
-    # 归一化 mail_sources_enabled：强制新源键 bool，防非 dict/字符串 "false" 混入
-    ms = cfg.get("mail_sources_enabled")
-    if not isinstance(ms, dict):
-        ms = {}
-    cfg["mail_sources_enabled"] = {
-        k: bool(ms.get(k, True)) for k in SOURCE_KEYS
-    }
-    # 默认源若被禁用 → 自动回退到第一个启用源，避免「默认源名不副实」
-    cur = cfg.get("mail_source") or "cf"
-    if cur not in SOURCE_KEYS:
-        cur = "cf"
-    if not cfg["mail_sources_enabled"].get(cur, True):
-        cfg["mail_source"] = next(
-            (s for s in SOURCE_KEYS
-             if cfg["mail_sources_enabled"].get(s, True)),
-            cur)
-    save_config(cfg)
+    with CONFIG_LOCK:
+        cfg = load_config()
+        old_cfg = copy.deepcopy(dict(cfg))
+        cfg.update(req.config)
+        # 敏感键空值/掩码 → 保留原值（GET 掩码回显后前端保存不能覆盖真实 secret）
+        for k in _CONFIG_SECRET_KEYS:
+            if str(cfg.get(k, "")).strip() in ("", "***"):
+                cfg[k] = old_cfg.get(k, "")
+        # vision 节深度合并：只允许提交覆盖 base/model/api_key 的新值，
+        # 未提交的字段保留原值（防浅更新把 base/model 清空），api_key 空值/掩码保留原值
+        vis = cfg.get("vision")
+        old_vis = old_cfg.get("vision") or {}
+        if isinstance(vis, dict):
+            merged_vis = {**old_vis, **vis}
+            if str(merged_vis.get("api_key", "")).strip() in ("", "***"):
+                merged_vis["api_key"] = old_vis.get("api_key", "")
+            cfg["vision"] = merged_vis
+        try:
+            validate_config(cfg)
+        except ConfigUnreadable:
+            raise HTTPException(422, "配置字段类型无效") from None
+        # 归一化 mail_sources_enabled：强制新源键 bool，防非 dict/字符串 "false" 混入
+        ms = cfg.get("mail_sources_enabled")
+        if not isinstance(ms, dict):
+            ms = {}
+        cfg["mail_sources_enabled"] = {
+            k: bool(ms.get(k, True)) for k in SOURCE_KEYS
+        }
+        # 默认源若被禁用 → 自动回退到第一个启用源，避免「默认源名不副实」
+        cur = cfg.get("mail_source") or "cf"
+        if cur not in SOURCE_KEYS:
+            cur = "cf"
+        cfg["mail_source"] = cur
+        if not cfg["mail_sources_enabled"].get(cur, True):
+            cfg["mail_source"] = next(
+                (s for s in SOURCE_KEYS
+                 if cfg["mail_sources_enabled"].get(s, True)),
+                cur)
+        save_config(cfg)
     return {"ok": True, "config": _redact_config(cfg)}
 
 
@@ -845,14 +994,11 @@ def api_accounts(page: int = 1, page_size: int = 25):
     conn = _db()
     total = conn.execute("SELECT count(*) FROM accounts").fetchone()[0]
     rows = conn.execute(
-        "SELECT username, email, access_token, created_at, COALESCE(status,''), "
-        "COALESCE(fingerprint,'') FROM accounts "
-        "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        "SELECT username, email, created_at, COALESCE(status,'') FROM accounts "
+        "ORDER BY created_at DESC, username LIMIT ? OFFSET ?",
         (page_size, (page - 1) * page_size)).fetchall()
-    # conn 由线程本地管理，无需 close
-    items = [{"username": r[0], "bind_email": r[1],
-              "at_len": len(r[2] or ""), "created_at": r[3], "status": r[4],
-              "fingerprint": r[5] or ""} for r in rows]
+    items = [{"username": r[0], "bind_email": r[1], "created_at": r[2], "status": r[3]}
+             for r in rows]
     return {"ok": True, "total": total, "page": page,
             "page_size": page_size, "items": items}
 
@@ -1250,7 +1396,7 @@ def api_addresses(limit: int = 50, offset: int = 0, unused: bool = False,
         f"SELECT count(*) FROM addresses {wsql}", params).fetchone()[0]
     rows = conn.execute(
         f"SELECT address, username, created_at, used_for, tags, remark FROM addresses {wsql} "
-        f"ORDER BY created_at DESC LIMIT ? OFFSET ?", params + [limit, offset]).fetchall()
+        f"ORDER BY created_at DESC, address LIMIT ? OFFSET ?", params + [limit, offset]).fetchall()
     # conn 由线程本地管理，无需 close
     items = [{"address": r[0], "username": r[1], "created_at": r[2],
               "used_for": r[3] or "", "tags": r[4] or "", "note": r[5] or ""} for r in rows]
@@ -1344,84 +1490,18 @@ def api_alias_generate(req: AliasReq):
 
 @app.get("/api/addresses/{address}/inbox")
 def api_inbox(address: str):
-    """查地址绑定邮箱的收件箱（邮件列表 + OTP）。"""
-    try:
-        return _api_inbox_impl(address)
-    except HTTPException:
-        raise
-    except Exception as e:
-        duck_pool.logger.warning(f"[inbox] {address} 查询失败: {type(e).__name__}: {str(e)[:150]}")
-        return {"ok": False, "address": address, "detail": f"收件箱查询失败: {type(e).__name__}: {str(e)[:120]}"}
-
-
-def _api_inbox_impl(address: str):
-    conn = _db()
-    row = conn.execute(
-        "SELECT username, created_at FROM addresses WHERE address=?", (address,)).fetchone()
-    bind = conn.execute(
-        "SELECT email FROM accounts WHERE username=?", (row[0],)).fetchone() if row else None
-    # conn 由线程本地管理，无需 close
-    if not row or not bind:
-        raise HTTPException(404, f"地址不存在或未绑定账号: {address}")
-    bind_email = bind[0]
-    dom = bind_email.split("@")[-1].lower()
-    cfg = load_config()
-    meta = conn.execute("SELECT source, credential FROM bind_mailboxes WHERE email=?", (bind_email,)).fetchone()
-    # 老数据按 accounts/attempts 与域名回退判断；新注册一律有 bind_mailboxes 记录。
-    source = (meta[0] if meta else "") or ("cf" if dom in ("rs-hub.com", "101122.xyz") else "")
-    credential = meta[1] if meta else ""
-    if not source:
-        ar = conn.execute("SELECT mail_source FROM attempts WHERE username=? ORDER BY updated_at DESC LIMIT 1", (row[0],)).fetchone()
-        source = ar[0] if ar else ""
-    if source in ("fmail", "tempmail"):
-        raise HTTPException(410, f"绑定源 {source} 已下线（2026-09-27），仅存档不可收信")
-    if not source:
-        raise HTTPException(410, "绑定源未知/已下线，仅存档不可收信")
-    mails = []
-    if source == "cf":
-        import requests
-        s = requests.Session()
-        s.headers.update({"User-Agent": duck_pool.UA, "Content-Type": "application/json",
-                          "x-admin-auth": cfg.get("cf_admin_token", "cfadmin")})
-        s.proxies = {"http": cfg.get("cf_proxy"), "https": cfg.get("cf_proxy")}
-        r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
-                  params={"limit": 30, "offset": 0, "address": bind_email}, timeout=15)
-        if r.status_code == 200:
-            d = r.json()
-            for m in (d.get("results") or []) if isinstance(d, dict) else []:
-                if str(m.get("address", "")) != bind_email:
-                    continue
-                raw = duck_pool._decode_mail_raw(str(m.get("raw") or ""))
-                import re, html as _html
-                # 与 duck_pool.OTP_RE 同口径：兼容新格式 email/login?otp=...&amp;user=
-                mm = re.search(r"(?:verify\?|/email/login\?)otp=([a-z0-9-]+)",
-                               _html.unescape(raw))
-                otp = mm.group(1) if mm else ""
-                mails.append({"id": m.get("id"), "from": (m.get("source") or ""),
-                              "otp": otp, "raw_len": len(raw)})
-    elif source in ("outlook", "hotmail"):
-        # Outlook/Hotmail 绑定号：接入号池 Graph/IMAP XOAUTH2 收信链路（与注册收信一致）
-        orow = conn.execute("SELECT client_id, refresh_token FROM outlook_accounts WHERE email=?", (bind_email,)).fetchone()
-        if orow:
-            try:
-                otp = duck_pool.outlook_wait_confirm_mail(bind_email, "", orow[0], orow[1], timeout=18)
-                mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0})
-            except Exception as e:
-                duck_pool.logger.warning(f"[inbox] {source} 收信失败 {bind_email}: {e}")
-    elif source == "icloud":
-        # iCloud 隐藏邮箱：relay_url 取件（credential 存 relay_url，API 不回显）
-        if credential:
-            try:
-                otp = duck_pool.icloud_wait_confirm_mail(bind_email, credential, timeout=18)
-                mails.append({"id": "", "from": "support@duck.com", "otp": otp, "raw_len": 0})
-            except Exception as e:
-                duck_pool.logger.warning(f"[inbox] icloud 收信失败 {bind_email}: {e}")
-        else:
-            raise HTTPException(410, "iCloud relay 凭据缺失，无法恢复收件箱")
-    else:
-        raise HTTPException(400, f"未知绑定邮箱来源: {source}")
-    return {"ok": True, "address": address, "bind_email": bind_email,
-            "mails": mails}
+    """Keep a privacy-preserving tombstone for old admin UI clients."""
+    # Do not look up the address or call a provider. Identical results for
+    # all addresses prevent this route from revealing mailbox membership.
+    return JSONResponse(
+        status_code=410,
+        content={
+            "ok": False,
+            "error_code": "inbox_disabled",
+            "detail": "管理面板不再读取邮件。请直接通过您授权的邮箱客户端查看。",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ---------- Outlook 号池 API ----------
@@ -2182,48 +2262,9 @@ def api_outlook_aliases_delete(req: AliasDeleteReq):
 
 
 @app.get("/api/extract")
-def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
-    """提号 API：返回 count 个未提取的 @duck.com 地址，并标记为已提取。
-
-    给 GPT Outlook Register 面板或第三方用。已提取的地址不会重复返回。
-    token 校验防别人乱提。
-    底层使用事务 + 条件更新保证不超卖（并发安全）。
-    2026-10-05（与 5911 quackdeck 同步）：fail-closed——优先提 DDG 侧确认
-    active 且检查未过期的地址；缓存不足时锁外低并发补检查再提。
-    """
-    cfg = load_config()
-    if token != cfg.get("extract_token"):
-        raise HTTPException(401, "token 无效")
-    with EXTRACT_LOCK:   # 限流：避免瞬时大量并发压垮 DB
-        extracted = db_extract_addresses(count, used_for_prefix="extracted",
-                                         require_healthy=True)
-    missing = count - len(extracted)
-    if missing > 0:
-        try:
-            duck_pool.db_health_check_once(
-                limit=min(missing + 2, 6), max_workers=3, ttl=43200,
-                proxy=str(cfg.get("cf_proxy") or ""))
-        except Exception:
-            pass
-        with EXTRACT_LOCK:
-            more = db_extract_addresses(count - len(extracted),
-                                        used_for_prefix="extracted",
-                                        require_healthy=True)
-            extracted += more
-    items = [{"address": r[0], "username": r[1]} for r in extracted]
-    batch = time.strftime("%Y%m%d%H%M%S")
-    rem = _unused_count()
-    return {"ok": True, "extracted": items, "count": len(items), "batch": batch,
-            "remaining": rem}
-
-
 @app.get("/api/extract/link")
-def api_extract_link(count: int = Query(1, ge=1, le=200)):
-    """生成提号链接（后端拼真实 extract_token，前端不接触密钥——修复掩码后复制链接 401 回归）。"""
-    cfg = load_config()
-    token = cfg.get("extract_token", "")
-    link = f"/api/extract?count={count}&token={quote(token)}"
-    return {"ok": True, "link": link}
+def _legacy_extract_disabled():
+    raise HTTPException(410, "This action is disabled")
 
 
 @app.get("/api/extracted")
@@ -2533,29 +2574,39 @@ def api_proxies_disable(req: ProxyDisableReq):
 
 @app.get("/api/health")
 def api_health():
-    return {"ok": True, "ts": time.time()}
+    from contextlib import closing
+    from pathlib import Path
+
+    def not_ready():
+        return JSONResponse({"ok": False}, status_code=503, headers={"Cache-Control": "no-store"})
+
+    if len(os.environ.get("DDG_ADMIN_PASSWORD", "").strip()) < 24:
+        return not_ready()
+    try:
+        db_uri = Path(duck_pool.DB_PATH).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(db_uri, uri=True, timeout=0.25)) as conn:
+            tables = conn.execute(
+                "SELECT count(*) FROM sqlite_schema "
+                "WHERE type='table' AND name IN ('accounts', 'addresses')"
+            ).fetchone()[0]
+        if tables != 2:
+            return not_ready()
+    except (OSError, ValueError, sqlite3.Error):
+        return not_ready()
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
 def main():
     import argparse
-    import socket
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="::", help="监听地址（:: = 双栈 IPv4+IPv6）")
+    ap.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1",
+                    help="仅允许回环监听")
     ap.add_argument("--port", type=int, default=5910)
-    ap.add_argument("--no-browser", action="store_true",
-                    help="不自动打开浏览器（服务器部署用，默认即不打开）")
+    ap.add_argument("--no-browser", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    print(f"DDG 邮箱池 WebUI: http://127.0.0.1:{args.port}/  (双栈 {'::' if args.host == '::' else args.host})")
-    if args.host == "::":
-        # 双栈 socket：IPv4 + IPv6 同端口
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # 快速重启不 Address in use
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        sock.bind(("::", args.port))
-        sock.listen()
-        uvicorn.run(app, fd=sock.fileno(), log_level="warning")
-    else:
-        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # Do not record raw URLs: older integrations may still send query secrets.
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning",
+                proxy_headers=False, access_log=False)
 
 
 if __name__ == "__main__":
