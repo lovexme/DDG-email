@@ -1,3 +1,16 @@
+# DDG 本地地址管理
+
+当前 `main` 用于维护已有的本地地址档案，支持搜索、互斥状态筛选、分页、标签和备注编辑、手动用途标记与批量软删除。小屏设备使用卡片布局。网络自动化、任务、外部邮箱和导入导出入口已停用。
+
+**[安装、旧库准备、备份与回滚说明](ADMIN-ONLY.zh-CN.md)**
+
+- 首次使用请显式指定档案路径。网页不会自动建库，路径错误、缺少必要字段或配置损坏时健康检查返回 503。
+- 更新已有服务时请同步程序文件和新增的 `admin_storage.py`。旧库请先在副本上验证。停服后，`--prepare-db` 会创建并校验备份，补齐管理字段及列表索引。
+- `deploy.sh` 仅检查已运行的本机 systemd 服务。管理员口令不应写入代码、命令行或 URL。
+
+<details>
+<summary>历史版本资料（不适用于当前管理版，请勿照此部署）</summary>
+
 # DDG 邮箱池 (duck_pool)
 
 > 本地地址管理版请先读 [加固版范围与离线验证](ADMIN-ONLY.zh-CN.md)。下文保留的是原项目历史说明，不是当前管理版的部署指南。
@@ -163,3 +176,5 @@ curl "http://127.0.0.1:5910/api/extract?count=10&token=你的token"
 ## GPT 已用标记同步（sync_gpt_used.py）
 
 从 GPT Outlook Register 面板 DB 同步"已注册 GPT 的 duck 邮箱"到接码池标记（gpt_registered），脚本顶部 `PANEL_DB`/`DUCK_DB` 换成自己的路径，配 cron 每 30 分钟跑一次。
+
+</details>

@@ -20,12 +20,11 @@ class AdminIntegration(unittest.TestCase):
             patch.object(socket.socket, "connect", side_effect=AssertionError("Network disabled")),
         ):
             import duck_webui as web
-            import duck_pool as pool
 
             db = Path(directory, "test.sqlite")
             cfg = Path(directory, "test.json")
             cfg.write_text('{"proxies":["credential-like-test-value"],"custom_secret":"test-value"}')
-            with patch.object(pool, "DB_PATH", str(db)), patch.object(web, "CONFIG_PATH", str(cfg)):
+            with patch.object(web.admin_storage, "DB_PATH", str(db)), patch.object(web, "CONFIG_PATH", str(cfg)):
                 with TestClient(web.app, base_url=BASE) as client:
                     self.assertEqual(client.get("/api/health").status_code, 503)
                     self.assertFalse(db.exists(), "readiness must not create the database")
@@ -39,6 +38,9 @@ class AdminIntegration(unittest.TestCase):
                     self.assertEqual(page.headers["Cache-Control"], "no-store")
                     config = client.get("/api/config", auth=auth).json()
                     self.assertEqual(config, {"ok": True, "mode": "local_admin", "config_writable": False})
+                    self.assertEqual(client.get("/api/addresses", auth=auth).status_code, 503)
+                    self.assertFalse(db.exists(), "a list request must never create an empty archive")
+                    web.admin_storage.prepare(db, create=True)
                     self.assertEqual(client.get("/api/addresses", auth=auth).json()["items"], [])
                     self.assertEqual(client.get("/api/health").json(), {"ok": True})
                     for path in ("/api/addresses/demo@example.invalid/inbox", "/openapi.json"):

@@ -15,7 +15,7 @@ function fixture() {
     post: async (_url, body) => (writes.push(body), {ok:false}), pageBtns: () => '',
     toast: () => {}, refreshStats: () => {}
   })
-  vm.runInContext(html.slice(html.indexOf('let addrState ='), html.indexOf('async function editMeta(')), ctx)
+  vm.runInContext(html.slice(html.indexOf('let addrState ='), html.indexOf('let editing =')), ctx)
   return {ctx, els, reads, writes}
 }
 test('latest address query owns result and deletion is limited to visible selections', async () => {
@@ -53,4 +53,36 @@ test('address interface no longer calls the retired inbox endpoint', () => {
 test('only local address list and address mutations are referenced by the admin UI', () => {
   assert.doesNotMatch(html, /setInterval\s*\(/)
   for (const route of html.match(/\/api\/[a-z_]+/g)) assert.equal(route, '/api/addresses')
+})
+
+test('used rows cannot be selected and deleted rows are read only', async () => {
+  const {ctx, els, reads, writes} = fixture()
+  const load = ctx.loadAddr()
+  reads[0].resolve({ok:true, total:2, items:[
+    {address:'old',used_for:'deleted:time'}, {address:'busy',used_for:'work'}
+  ]})
+  await load
+  assert.equal(els['#addrAll'].disabled, true)
+  assert.doesNotMatch(els['#addrBody'].innerHTML, /data-addr="old"|标记已用/)
+  ctx.toggleAddrOne('busy', true)
+  await ctx.addrDeleteSel()
+  assert.equal(writes.length, 0)
+})
+
+test('editor prefills both fields and submits only the changed one with the original snapshot', async () => {
+  const {ctx, els, reads, writes} = fixture()
+  const load = ctx.loadAddr()
+  reads[0].resolve({ok:true, total:1, items:[{address:'a',tags:'x',note:'keep'}]})
+  await load
+  ctx.$('#editor').showModal = () => {}
+  vm.runInContext(html.slice(html.indexOf('let editing ='), html.indexOf("$('#metaForm').addEventListener")), ctx)
+  ctx.editMeta('a')
+  assert.equal(els['#editNote'].value, 'keep')
+  assert.equal(els['#editTags'].value, 'x')
+  els['#editTags'].value = 'changed'
+  await ctx.saveMeta({preventDefault(){}})
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
+    {tags:'changed',expected_tags:'x',expected_note:'keep'}
+  ])
+  assert.match(els['#editorError'].textContent, /失败/)
 })

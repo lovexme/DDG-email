@@ -212,6 +212,41 @@ table.tb{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
 @media (min-width:901px){.menu-btn{display:none}}
 
 main{margin-inline:auto} input,select,button{min-height:36px} :focus-visible{outline:2px solid var(--blu);outline-offset:2px}@media(max-width:640px){button{min-height:44px}}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+#addrPages{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+.pager .cur{color:white;background:var(--grn)}
+.pager button:disabled{opacity:.5;cursor:default}
+#addrNotice:not(:empty){margin:8px 0;color:var(--ink2)}
+#addrTable td{white-space:normal;overflow-wrap:anywhere}
+#addrTable .tag{white-space:normal;overflow-wrap:anywhere}
+#addrTable .memo{max-width:220px;white-space:pre-wrap}
+#addrTable input{width:18px;min-height:18px;accent-color:var(--grn)}
+#editor{margin:auto;width:min(92vw,460px);max-height:90dvh;padding:22px;border:1px solid var(--rule);background:var(--card);color:var(--ink)}
+#editor::backdrop{background:#26231c77}
+#editor form{display:grid;gap:14px}
+#editor label{display:grid;gap:4px;font-weight:600}
+#editor input,#editor textarea{width:100%;max-width:none;font:14px/1.5 var(--sans)}
+#editorAddress{overflow-wrap:anywhere;color:var(--grn)}
+#editorError{color:var(--red)}
+#editorError:empty{display:none}
+#editor .actions{justify-content:flex-end}
+@media(max-width:900px){
+  #addrTable,#addrTable tbody,#addrTable thead,#addrTable tr{display:block;min-width:0;width:100%}
+  #addrTable thead th:not(:first-child){display:none}
+  #addrTable th:first-child{display:flex;align-items:center;gap:10px}
+  #addrTable th:first-child::after{content:"选择本页未用地址"}
+  #addrTable tbody tr{margin:10px 0;padding:10px;border:1px solid var(--rule);border-radius:10px}
+  #addrTable td,#addrTable .memo{display:block;max-width:none;padding:4px;border:0}
+  #addrTable td[data-label]{display:grid;grid-template-columns:5em minmax(0,1fr);align-items:baseline}
+  #addrTable td[data-label]::before{content:attr(data-label);color:var(--ink2);font:12px var(--sans)}
+  #addrTable td:first-child:not([colspan]){float:right}
+  #addrTable td:nth-child(2){font-weight:600;font-size:15px;padding-right:34px}
+  #addrTable .actions{margin-top:8px}
+  #addrTable .actions button{flex:1}
+  .pager{justify-content:center}
+  #addrPages{order:1;width:100%;justify-content:center}
+  .toast{width:max-content;max-width:90vw;white-space:normal}
+}
 </style>
 </head>
 <body>
@@ -222,28 +257,45 @@ main{margin-inline:auto} input,select,button{min-height:36px} :focus-visible{out
     <div class="hd"><span class="idx">L-01</span><h2>地址列表</h2><span class="tip" id="addrTotal"></span></div>
     <div class="bd">
       <div class="frow" style="margin-bottom:12px">
-        <div class="field"><label for="addrSearch">搜索 <b>addrSearch</b></label><input type="text" id="addrSearch" oninput="addrFilterChanged()" class="input-m" placeholder="地址搜索"></div>
-        <div class="field"><label for="addrFilter">状态 <b>addrFilter</b></label>
+        <div class="field"><label for="addrSearch">搜索</label><input type="text" id="addrSearch" oninput="addrFilterChanged()" class="input-m" placeholder="地址、账号或备注"></div>
+        <div class="field"><label for="addrFilter">状态</label>
           <select id="addrFilter" class="input-m" onchange="addrFilterChanged()">
-            <option value="unused">只看未用</option><option value="all">全部</option><option value="extracted">已提取</option><option value="gpt">GPT已用</option><option value="used">其他已用</option>
+            <option value="unused">只看未用</option><option value="all">全部</option><option value="extracted">已提取</option><option value="gpt">GPT已用</option><option value="used">其他已用</option><option value="deleted">已删除</option>
           </select></div>
-        <div class="field"><label for="addrTag">标签 <b>addrTag</b></label>
-          <input type="text" id="addrTag" oninput="addrFilterChanged()" class="input-m" placeholder="如 clientA,vip"></div>
+        <div class="field"><label for="addrTag">标签</label>
+          <input type="text" id="addrTag" oninput="addrFilterChanged()" class="input-m" placeholder="中文或英文，逗号分隔"></div>
+        <div class="field"><label for="pageSize">每页条数</label>
+          <select id="pageSize" onchange="addrState.pageSize=Number(this.value);addrFilterChanged()">
+            <option>25</option><option>50</option><option>100</option><option>200</option>
+          </select></div>
         <button class="btn" onclick="loadAddr()">刷新</button>
         <button class="btn danger" id="addrDelete" disabled onclick="addrDeleteSel()">删除勾选</button>
-        <span class="muted">删除=软删除（仅未用地址；已提取/已消费保护，行保留）</span>
+        <span class="muted">仅可软删除本页未用地址，记录和备注会保留。</span>
       </div>
       <p id="addrNotice" class="muted" role="status"></p>
       <div class="tw">
         <table class="tb" id="addrTable" aria-label="地址列表">
-          <thead><tr><th><input type="checkbox" id="addrAll" aria-label="选择本页全部地址" class="chk" onclick="toggleAddrAll(this)"></th><th>@duck.com 地址</th><th>账号</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
+          <thead><tr><th><input type="checkbox" id="addrAll" aria-label="选择本页未用地址" class="chk" onclick="toggleAddrAll(this)"></th><th>@duck.com 地址</th><th>账号</th><th>生成时间</th><th>用途</th><th>标签</th><th>备注</th><th>操作</th></tr></thead>
           <tbody id="addrBody"></tbody>
         </table>
       </div>
-      <div class="pager"><button aria-label="地址列表上一页" onclick="addrPage(-1)">‹</button><span id="addrPages"></span><button aria-label="地址列表下一页" onclick="addrPage(1)">›</button><span class="mut" id="addrPg"></span><span class="mut">跳转</span><input type="number" id="addrJump" aria-label="地址列表跳转页码" min="1" style="width:60px" onkeydown="if(event.key==='Enter')addrJumpGo()"><button onclick="addrJumpGo()">GO</button></div>
+      <div class="pager"><button id="prevPage" aria-label="地址列表上一页" onclick="addrPage(-1)">‹</button><span id="addrPages"></span><button id="nextPage" aria-label="地址列表下一页" onclick="addrPage(1)">›</button><span class="mut" id="addrPg"></span><span class="mut">跳转</span><input type="number" id="addrJump" aria-label="地址列表跳转页码" min="1" style="width:60px" onkeydown="if(event.key==='Enter')addrJumpGo()"><button onclick="addrJumpGo()">跳转</button></div>
     </div>
   </div>
 </main>
+<dialog id="editor" aria-labelledby="editorTitle">
+  <form id="metaForm">
+    <h2 id="editorTitle">编辑标签和备注</h2>
+    <p id="editorAddress"></p>
+    <label>标签<input id="editTags" placeholder="多个标签请用逗号分隔"></label>
+    <label>备注<textarea id="editNote" rows="5"></textarea></label>
+    <p id="editorError" role="alert"></p>
+    <div class="actions">
+      <button class="btn" type="button" id="cancelEdit" onclick="$('#editor').close()">取消</button>
+      <button class="btn grn" id="saveEdit" type="submit">保存</button>
+    </div>
+  </form>
+</dialog>
 <script>
 function toast(m){
   let t=document.getElementById('toastEl');
@@ -281,7 +333,7 @@ function pageBtns(cur, total, goFn){
     ? '<span class="gap">…</span>'
     : `<button class="${n === cur ? 'cur' : ''}" onclick="${goFn}(${n})">${n}</button>`).join('');
 }
-let addrState = { page: 1, pageSize: 25, total: 0, checked: new Set(), visible: new Set(), seq: 0, timer: null, deleting: false };
+let addrState = { rows:new Map(), page: 1, pageSize: 25, total: 0, checked: new Set(), visible: new Set(), seq: 0, timer: null, deleting: false };
 function syncAddrSelection(){
   const count = addrState.checked.size;
   const cb = $('#addrAll');
@@ -291,7 +343,10 @@ function syncAddrSelection(){
   $('#addrDelete').disabled = count === 0 || addrState.deleting;
 }
 function resetAddrPage(){
+  addrState.rows.clear();
   addrState.checked.clear();
+  $('#addrTotal').textContent = $('#addrPg').textContent = $('#addrPages').textContent = '';
+  $('#prevPage').disabled = $('#nextPage').disabled = true;
   addrState.visible.clear();
   $('#addrBody').textContent = '';
   syncAddrSelection();
@@ -322,18 +377,21 @@ async function loadAddr(){
   }
   if (seq !== addrState.seq) return;
   if (!d?.ok) {
-    $('#addrNotice').textContent = '地址加载失败，请刷新后重试。';
+    $('#addrNotice').textContent = '地址加载失败。' + (d?.detail || '请刷新后重试。');
     return;
   }
   $('#addrNotice').textContent = '';
   addrState.total = d.total;
   const pages = Math.max(1, Math.ceil(d.total / addrState.pageSize));
   if (page > pages) { addrState.page = pages; return loadAddr(); }
+  $('#prevPage').disabled = page <= 1;
+  $('#nextPage').disabled = page >= pages;
   $('#addrTotal').textContent = `共 ${d.total} 条`;
   $('#addrPg').textContent = `${addrState.page}/${pages}`;
   $('#addrPages').innerHTML = pageBtns(addrState.page, pages, 'addrGoTo');
   const items = d.items || [];
-  addrState.visible = new Set(items.map(item => item.address));
+  addrState.rows = new Map(items.map(a => [a.address, a]));
+  addrState.visible = new Set(items.filter(a => !a.used_for).map(item => item.address));
   $('#addrBody').innerHTML = items.map(a => {
     const ext = (a.used_for || '').startsWith('extracted:');
     const gpt = (a.used_for || '').startsWith('gpt_registered:');
@@ -344,26 +402,28 @@ async function loadAddr(){
          : del ? '<span class="tag err">已删除</span>'
          : `<span class="tag used">${esc(a.used_for)}</span>`)
       : '<span class="muted">未用</span>';
-    const tags = (a.tags || '').split(',').filter(Boolean).map(t => `<span class="tag ok" style="font-size:11px">${esc(t)}</span>`).join(' ') || '<span class="muted">-</span>';
+    const tags = (a.tags || '').split(/[,，]/).map(t => t.trim()).filter(Boolean).map(t => `<span class="tag ok" style="font-size:11px">${esc(t)}</span>`).join(' ') || '<span class="muted">-</span>';
     const checked = addrState.checked.has(a.address) ? 'checked' : '';
     return `<tr class="${ext ? 'used-row' : ''}">
-    <td><input type="checkbox" data-a="${esc(a.address)}" aria-label="选择地址 ${esc(a.address)}" ${checked} onchange="toggleAddrOne(this.dataset.a, this.checked)"></td>
+    <td><input type="checkbox" data-a="${esc(a.address)}" ${a.used_for ? "disabled" : ""} aria-label="选择地址 ${esc(a.address)}" ${checked} onchange="toggleAddrOne(this.dataset.a, this.checked)"></td>
     <td class="mono">${esc(a.address)}</td>
-    <td class="mono">${esc(a.username)}</td>
-    <td>${esc(a.created_at)}</td>
-    <td>${tag}</td>
-    <td>${tags}</td>
-    <td class="muted" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.note || '-')}</td>
-    <td><button class="ok" data-addr="${esc(a.address)}" onclick="markUsed(this.dataset.addr)">标记已用</button>
-        <button data-addr="${esc(a.address)}" onclick="editMeta(this.dataset.addr)">标签</button></td></tr>`;
+    <td data-label="账号">${esc(a.username || '-')}</td>
+    <td data-label="生成时间">${esc(a.created_at || '-')}</td>
+    <td data-label="用途"><span>${tag}</span></td>
+    <td data-label="标签"><span>${tags}</span></td>
+    <td data-label="备注" class="memo"><span>${esc(a.note || '-')}</span></td>
+    <td><div class="actions">
+      ${!a.used_for ? `<button class="btn sm grn" data-addr="${esc(a.address)}" onclick="markUsed(this.dataset.addr)">标记已用</button>` : ''}
+      ${!del ? `<button class="btn sm" data-addr="${esc(a.address)}" onclick="editMeta(this.dataset.addr)">编辑</button>` : '<span class="muted">只读</span>'}
+    </div></td></tr>`;
   }).join('') || '<tr><td colspan="8" class="muted">暂无地址</td></tr>';
   syncAddrSelection();
 }
 function addrPage(delta){ addrState.page = Math.max(1, addrState.page + delta); loadAddr(); }
-function addrGoTo(n){ addrState.page = Math.max(1, n); loadAddr(); }
+function addrGoTo(n){ addrState.page = Math.max(1, Math.min(n, Math.ceil(addrState.total / addrState.pageSize))); loadAddr(); }
 function addrJumpGo(){ const n = parseInt($('#addrJump').value); if (n && n >= 1) addrGoTo(n); }
 function addrPageTo(p){ addrState.page = p; loadAddr(); }
-function toggleAddrAll(cb){ const target = cb.checked; document.querySelectorAll('#addrBody input[type=checkbox][data-a]').forEach(x => { x.checked = target; toggleAddrOne(x.dataset.a, target); }); }
+function toggleAddrAll(cb){ const target = cb.checked; document.querySelectorAll('#addrBody input[type=checkbox][data-a]:not(:disabled)').forEach(x => { x.checked = target; toggleAddrOne(x.dataset.a, target); }); }
 function toggleAddrOne(addr, on){ if (on && addrState.visible.has(addr)) addrState.checked.add(addr); else addrState.checked.delete(addr); syncAddrSelection(); }
 async function addrDeleteSel(){
   if (addrState.deleting) return;
@@ -375,7 +435,7 @@ async function addrDeleteSel(){
   try {
     const d = await post('/api/addresses/delete', { addresses: sel });
     if (!d?.ok){ toast('删除失败，未能确认结果，请刷新核对。'); return; }
-    toast(`已软删除 ${d.deleted||0} 个（保护 ${d.skipped||0} 个已用）`);
+    toast(`已软删除 ${d.deleted||0} 个（跳过 ${d.skipped||0} 个）`);
     loadAddr();
   } catch {
     toast('删除结果未确认，请刷新核对后再试。');
@@ -384,24 +444,54 @@ async function addrDeleteSel(){
     syncAddrSelection();
   }
 }
-async function editMeta(addr){
-  const tags = prompt(`为 ${addr} 设置标签（逗号分隔，如 clientA,vip）`, '');
-  if (tags === null) return;
-  const note = prompt('备注（可选）', '');
-  if (note === null) return;
+let editing = null;
+function editMeta(addr){
+  const row = addrState.rows.get(addr);
+  if (!row || row.used_for?.startsWith('deleted:')) return;
+  editing = {address:addr, tags:row.tags || '', note:row.note || ''};
+  $('#editorAddress').textContent = addr;
+  $('#editTags').value = editing.tags;
+  $('#editNote').value = editing.note;
+  $('#editorError').textContent = '';
+  $('#editor').showModal();
+}
+async function saveMeta(event){
+  event.preventDefault();
+  if (!editing || $('#saveEdit').disabled) return;
+  const {address,tags,note} = editing;
+  const changes = {};
+  if ($('#editTags').value !== tags) changes.tags = $('#editTags').value;
+  if ($('#editNote').value !== note) changes.note = $('#editNote').value;
+  if (!Object.keys(changes).length){ $('#editor').close(); return; }
+  $('#saveEdit').disabled = $('#cancelEdit').disabled = true;
   try {
-    const d = await post(`/api/addresses/${encodeURIComponent(addr)}/meta`, { tags, note });
-    if (d?.ok) loadAddr(); else toast('保存失败，请刷新核对后再试。');
+    const result = await post(`/api/addresses/${encodeURIComponent(address)}/meta`,
+      {...changes, expected_tags:tags, expected_note:note});
+    if (!result?.ok) {
+      $('#editorError').textContent = result?.detail || '保存失败，请刷新后核对。';
+      return;
+    }
+    $('#editor').close();
+    toast('已保存');
+    loadAddr();
   } catch {
-    toast('保存结果未确认，请刷新核对后再试。');
+    $('#editorError').textContent = '保存结果未确认，请刷新核对后再试。';
+  } finally {
+    $('#saveEdit').disabled = $('#cancelEdit').disabled = false;
   }
 }
+$('#metaForm').addEventListener('submit', saveMeta);
+$('#editor').addEventListener('cancel', event => {
+  if ($('#saveEdit').disabled) event.preventDefault();
+});
 async function markUsed(addr){
-  const use = prompt('用途(留空=未用):', '');
+  if (!addrState.visible.has(addr)) return;
+  const use = prompt('请填写用途，标记后将无法再次标记或删除。', '');
   if (use === null) return;
+  if (!use.trim()) { toast("请填写用途"); return; }
   try {
     const d = await post(`/api/addresses/${encodeURIComponent(addr)}/mark`, { used_for:use });
-    if (!d?.ok) { toast('标记失败，请刷新核对后再试。'); return; }
+    if (!d?.ok) { toast(d?.detail || '标记失败，请刷新核对后再试。'); return; }
     loadAddr();
   } catch {
     toast('标记结果未确认，请刷新核对后再试。');
