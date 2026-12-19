@@ -14,7 +14,7 @@
 日志: plus_register_batch.log（同目录）
 """
 import sys, os, time, json, random, string, sqlite3, logging, argparse, re, threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 import urllib.parse
 import urllib.error
@@ -22,11 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, "/root/ms_alias_manager")   # flock_utils 跨进程锁
 import flock_utils
 import duck_pool
-duck_pool.setup_logging(logging.INFO)
-
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plus_register_batch.log")
 logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
                     format="%(asctime)s [%(levelname)s] %(message)s")
+duck_pool.setup_logging(logging.INFO)
 # duck_pool.setup_logging() 已加 stdout handler，勿重复 addHandler（否则每条日志打两遍）
 logger = logging.getLogger("plus_batch")
 
@@ -36,15 +35,15 @@ DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db")
 def _reserve_alias_pending(base: str, prefix: str) -> tuple[bool, str]:
     """Reserve an alias before Microsoft creation under the same quota transaction."""
     alias = f"{prefix}@outlook.com"
-    now = datetime.now()
+    now = datetime.now()   # 与 duck_webui/_db 全库本地时间一致（勿用 UTC——避免配额统计时区分裂）
     created_at = now.strftime("%Y-%m-%d %H:%M:%S")
-    week_ago = (now.timestamp() - 7 * 86400)
+    week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     conn = duck_pool._db()
     try:
         conn.execute("BEGIN IMMEDIATE")
         total = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=?", (base,)).fetchone()[0]
         weekly = conn.execute("SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? "
-                              "AND strftime('%s', created_at)>=?", (base, week_ago)).fetchone()[0]
+                              "AND created_at>=?", (base, week_ago)).fetchone()[0]
         if total >= 10:
             conn.rollback()
             return False, "累计别名额度已满(10/10)"
@@ -62,6 +61,8 @@ def _reserve_alias_pending(base: str, prefix: str) -> tuple[bool, str]:
         try: conn.rollback()
         except Exception: pass
         raise
+    finally:
+        conn.close()
 
 
 def _set_alias_creation_state(base: str, alias: str, state: str) -> None:
@@ -232,7 +233,7 @@ def _wait_plus_otp_locked(base_email, password, client_id, refresh_token,
     # ── IMAP 通道（XOAUTH2 优先 + 密码兜底） ──
     import imaplib
     import email as _email
-    cached_token, cached_refresh, cached_at = "", refresh_token, 0.0
+    cached_token, cached_refresh, cached_at = "", g_refresh, 0.0
     use_xoauth2 = bool(client_id and refresh_token)
     # 密码是占位符（x 或空/超短）时不要尝试密码登录：占位密码必失败，白等 300s
     use_password = bool(password) and len(password) > 1
@@ -304,7 +305,7 @@ def _wait_plus_otp_locked(base_email, password, client_id, refresh_token,
                     typ, _ = M.select(sel, readonly=True)
                     if typ != "OK":
                         continue
-                    typ, data = M.search(None, "ALL")
+                    typ, data = M.uid("SEARCH", None, "ALL")
                     ids = data[0].split() if data and data[0] else []
                 except Exception:
                     continue
@@ -312,13 +313,13 @@ def _wait_plus_otp_locked(base_email, password, client_id, refresh_token,
                     key = (folder, uid)
                     if key in seen:
                         continue
-                    seen.add(key)
                     try:
-                        typ, raw = M.fetch(uid, "(BODY.PEEK[])")
+                        typ, raw = M.uid("FETCH", uid, "(BODY.PEEK[])")
                         msg = _email.message_from_bytes(raw[0][1])
                         raw_str = raw[0][1].decode("utf-8", "ignore")
                     except Exception:
                         continue
+                    seen.add(key)
                     try:
                         msg_ts = parsedate_to_datetime(msg.get("Date", "")).timestamp()
                     except Exception:
@@ -361,7 +362,7 @@ def register_one_plus(base, tag, proxy):
     plus_email = f"{base.split('@')[0]}+{tag}@{base.split('@')[1]}"
 
     http = duck_pool._HTTP(proxy)
-    user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+    user = duck_pool.gen_username()
     # dry_run 网络层错误（1099 动态代理偶发断连）→ 重建 session 重试最多 3 次
     # 另外 signup 撞 IP 配额（quota_reached_daily）→ 换新 IP 整体重来（动态代理每次连接换 IP）
     last_err = ""
@@ -409,6 +410,7 @@ def register_one_plus(base, tag, proxy):
             elif code == 401 and d.get("error") == "rc":
                 cp = d.get("c", {}).get("cp", "")
                 ar = int(d.get("c", {}).get("ar") or 3)
+                captcha_quota = False
                 for attempt in range(min(ar + 1, 4)):
                     ca = duck_pool.solve_captcha(http, cp)
                     if not ca:
@@ -417,6 +419,7 @@ def register_one_plus(base, tag, proxy):
                     code, d = duck_pool.api_signup(http, user, plus_email, ca=ca, cp=cp)
                     if "quota" in str(d.get("error", "")).lower() and code == 400:
                         last_err = f"signup captcha quota {code}: {str(d)[:100]}"
+                        captcha_quota = True
                         try: http.close()
                         except Exception: pass
                         http = duck_pool._HTTP(proxy)
@@ -434,7 +437,7 @@ def register_one_plus(base, tag, proxy):
                             raise RuntimeError(f"挑战次数耗尽 ar={new_ar}")
                         continue
                     raise RuntimeError(f"挑战提交失败 {code}: {str(d)[:120]}")
-                if "quota" in last_err:
+                if captcha_quota:
                     continue   # 换 IP 重试
                 if not ok:
                     raise RuntimeError("挑战失败(重试耗尽)")
@@ -466,23 +469,22 @@ def register_one_plus(base, tag, proxy):
             _reg_fp = getattr(http, "_imp", "") if getattr(http, "_cc", None) is not None else ""
             duck_pool.db_add_account(user, plus_email, at, _reg_fp)
             duck_pool.attempt_record(user, plus_email, "done", proxy, "outlook")
-            return True, f"{user}@duck.com 绑定 {plus_email}"
-        except TimeoutError:
-            # 确认信超时：DDG 已创建账号但邮件未到（可能是该基底+别名被投递延迟/拦截）
-            # 换 IP 用新 user 重新注册整个流程，最多 _ip_try 次
-            last_err = f"mail_timeout"
             try: http.close()
             except Exception: pass
-            http = duck_pool._HTTP(proxy)
-            user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
-            time.sleep(3)
-            continue
+            return True, f"{user}@duck.com 绑定 {plus_email}"
+        except TimeoutError:
+            # 确认信超时：DDG 已创建账号但邮件未到，保留 user 待恢复，避免丢失账号。
+            last_err = "mail_timeout"
+            duck_pool.attempt_record(user, plus_email, "wait_mail", proxy, "outlook")
+            try: http.close()
+            except Exception: pass
+            return False, f"mail_timeout(user={user} 保留待恢复)"
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:200]}"
             try: http.close()
             except Exception: pass
             http = duck_pool._HTTP(proxy)
-            user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+            user = duck_pool.gen_username()
             time.sleep(4)
             continue
     return False, last_err
@@ -511,12 +513,12 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
     _conn_probe0 = sqlite3.connect(DB, timeout=30)
     try:
         _done_row = _conn_probe0.execute(
-            "SELECT a.alias_email FROM outlook_aliases a "
-            "WHERE a.base_email=? AND a.status='used' LIMIT 1", (base,)).fetchone()
+            "SELECT a.alias_email FROM outlook_aliases a JOIN accounts ac ON ac.email=a.alias_email "
+            "WHERE a.base_email=? LIMIT 1", (base,)).fetchone()
         if _done_row and _done_row[0]:
             _marked = _conn_probe0.execute(
-                "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
-                (_done_row[0],))
+                "UPDATE outlook_aliases SET status='used' WHERE base_email=? AND alias_email=? AND status IN ('ready','in_use')",
+                (base, _done_row[0]))
             _conn_probe0.commit()
             logger.info(f"[{base}] 已有 used 别名 {_done_row[0]}（rowcount={_marked.rowcount}），跳过重复注册")
             return True, f"repeat-guard: {base} 已注册过（{_done_row[0]}）"
@@ -526,7 +528,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
     # ── 1. 创建别名（Playwright，复用 ms_alias_manager）──
     created_here = False
     if not alias_email:
-        lease_id = duck_pool.acquire_lease("alias_create", base, f"batch:{os.getpid()}:{time.time_ns()}", ttl=900)
+        lease_id = duck_pool.acquire_lease("alias_create", base, f"batch:{os.getpid()}:{time.time_ns()}", ttl=1800)
         if not lease_id:
             return False, "创建别名租约被其他进程占用"
         reserved_alias = ""
@@ -541,6 +543,8 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             ok, alias, msg = create_alias(base, password, prefix=prefix)
             if not ok or alias != reserved_alias:
                 _set_alias_creation_state(base, reserved_alias, "failed")
+                if alias and alias != reserved_alias:
+                    return False, f"创建别名与预留不一致: {alias}"
                 return False, f"创建别名失败: {msg}"
             _set_alias_creation_state(base, reserved_alias, "ready")
             alias_email = alias
@@ -566,8 +570,8 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             "SELECT 1 FROM accounts WHERE email=? LIMIT 1", (reg_email,)).fetchone()
         if _existing:
             _conn_mark = _conn_probe.execute(
-                "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
-                (reg_email,))
+                "UPDATE outlook_aliases SET status='used' WHERE base_email=? AND alias_email=? AND status IN ('ready','in_use')",
+                (base, reg_email))
             _conn_probe.commit()
             logger.info(f"[{base}] 别名 {reg_email} 已存在注册记录，补标 used（rowcount={_conn_mark.rowcount}），跳过重复注册")
             return True, f"repeat-guard: {reg_email} 已注册（补标 used）"
@@ -575,7 +579,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
         _conn_probe.close()
 
     http = duck_pool._HTTP(proxy)
-    user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+    user = duck_pool.gen_username()
     last_err = ""
     for _ip_try in range(4):
         try:
@@ -619,6 +623,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             elif code == 401 and d.get("error") == "rc":
                 cp = d.get("c", {}).get("cp", "")
                 ar = int(d.get("c", {}).get("ar") or 3)
+                captcha_quota = False
                 for attempt in range(min(ar + 1, 4)):
                     ca = duck_pool.solve_captcha(http, cp)
                     if not ca:
@@ -627,6 +632,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                     code, d = duck_pool.api_signup(http, user, reg_email, ca=ca, cp=cp)
                     if "quota" in str(d.get("error", "")).lower() and code == 400:
                         last_err = f"signup captcha quota {code}: {str(d)[:100]}"
+                        captcha_quota = True
                         try: http.close()
                         except Exception: pass
                         http = duck_pool._HTTP(proxy)
@@ -644,7 +650,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                             raise RuntimeError(f"挑战次数耗尽 ar={new_ar}")
                         continue
                     raise RuntimeError(f"挑战提交失败 {code}: {str(d)[:120]}")
-                if "quota" in last_err:
+                if captcha_quota:
                     continue
                 if not ok:
                     raise RuntimeError("挑战失败(重试耗尽)")
@@ -666,7 +672,7 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                 try:
                     otp, _ = wait_plus_otp(base, password, client_id, refresh, user,
                                            timeout=max(60, min(wait_s, 120)),
-                                           issued_after=signup_issued_at)
+                                           issued_after=time.time())
                 except TimeoutError:
                     logger.info(f"[{base}] 二次收信超时，走网页收信（仍保留 user={user}）")
                     try:
@@ -676,7 +682,11 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
                                                             wait_s=120, started_at=signup_issued_at)
                         if not ok_w or not otp:
                             raise TimeoutError(f"网页收信也失败: {detail_w}")
+                    except TimeoutError as e:
+                        duck_pool.attempt_record(user, reg_email, "wait_mail", proxy, "outlook")
+                        return False, f"mail_timeout(user={user} 保留待恢复: {str(e)[:100]})"
                     except Exception as e:
+                        duck_pool.attempt_record(user, reg_email, "wait_mail", proxy, "outlook")
                         return False, (f"mail_timeout(user={user} 保留待恢复: "
                                        f"{type(e).__name__}: {str(e)[:100]})")
             if not otp:
@@ -694,43 +704,47 @@ def register_one_alias(base, proxy, alias_email=None, wait_s=300):
             if not at:
                 last_err = f"access_token 空: {str(d)[:120]}"
                 break
-            duck_pool.bind_mailbox_upsert(reg_email, "outlook", password)
             # 2026-09-27b：母号指纹绑定——保存实际注册会话指纹（http 可能被重建，取当前实例）
             _reg_fp = getattr(http, "_imp", "") if getattr(http, "_cc", None) is not None else ""
-            duck_pool.db_add_account(user, reg_email, at, _reg_fp)
-            duck_pool.attempt_record(user, reg_email, "done", proxy, "outlook")
-            # 标记别名为 used，防止重复使用（在 outlook_aliases 里）。
-            # 条件含 in_use：面板消费端已先原子认领（ready→in_use），否则内部标记必然 rowcount=0
-            conn_mark = None
+            conn_mark = duck_pool._db()
             try:
-                conn_mark = sqlite3.connect(DB, timeout=30)
+                conn_mark.execute("BEGIN IMMEDIATE")
+                conn_mark.execute(
+                    "INSERT INTO bind_mailboxes(email,source,credential,created_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(email) DO UPDATE SET source=excluded.source, "
+                    "credential=CASE WHEN excluded.credential!='' THEN excluded.credential ELSE bind_mailboxes.credential END",
+                    (reg_email.lower(), "outlook", password, time.strftime("%Y-%m-%d %H:%M:%S")))
+                duck_pool.db_add_account(user, reg_email, at, _reg_fp, commit=False)
+                duck_pool.attempt_record(user, reg_email, "done", proxy, "outlook", commit=False)
                 cur = conn_mark.execute(
-                    "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status IN ('ready','in_use')",
+                    "UPDATE outlook_aliases SET status='used' WHERE alias_email=? AND status='ready'",
                     (reg_email,))
                 if cur.rowcount != 1:
                     raise RuntimeError("别名状态不是 ready，拒绝标记为 used")
                 conn_mark.commit()
             except Exception as e:
-                logger.warning(f"[{base}] 注册已入库，但标记别名 used 失败，待恢复: {type(e).__name__}: {e}")
+                try: conn_mark.rollback()
+                except Exception: pass
+                logger.warning(f"[{base}] 注册落库失败，保留别名待恢复: {type(e).__name__}: {e}")
+                try: http.close()
+                except Exception: pass
                 return False, f"account_saved_alias_mark_pending: {type(e).__name__}"
-            finally:
-                if conn_mark:
-                    conn_mark.close()
-            return True, f"{user}@duck.com 绑定 {reg_email}（别名）"
-        except TimeoutError:
-            last_err = "mail_timeout"
             try: http.close()
             except Exception: pass
-            http = duck_pool._HTTP(proxy)
-            user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
-            time.sleep(3)
-            continue
+            return True, f"{user}@duck.com 绑定 {reg_email}（别名）"
+        except TimeoutError:
+            # 确认信超时：保留已创建的 DDG user，避免同一别名重复注册。
+            last_err = "mail_timeout"
+            duck_pool.attempt_record(user, reg_email, "wait_mail", proxy, "outlook")
+            try: http.close()
+            except Exception: pass
+            return False, f"mail_timeout(user={user} 保留待恢复)"
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:200]}"
             try: http.close()
             except Exception: pass
             http = duck_pool._HTTP(proxy)
-            user = "duck" + "".join(random.choices(string.ascii_lowercase + string.digits, k=9))
+            user = duck_pool.gen_username()
             time.sleep(4)
             continue
     return False, last_err

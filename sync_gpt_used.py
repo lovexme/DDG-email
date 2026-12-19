@@ -5,12 +5,11 @@
 本脚本把这些地址在 duck_pool.addresses 里标记 used_for='gpt_registered:<时间>'，
 前端显示"GPT已用"，与"已提取"(extracted) 区分。
 """
-import os
 import sqlite3
 import time
 
-PANEL_DB = os.getenv("GPT_PANEL_DB", "REPLACE_WITH_PATH_TO_GPT_WEBUI_DB")
-DUCK_DB = os.getenv("DUCK_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db"))
+PANEL_DB = "/root/.openclaw/workspace/gpt-outlook-register/webui/webui.db"
+DUCK_DB = "/root/duck_pool/duck_pool.db"
 
 def main():
     g = sqlite3.connect(PANEL_DB)

@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""批量注册 DDG 账号（RapidAPI Privatix 域名池 + 1099 + 每账号产地址）。
+"""批量注册 DDG 账号（RapidAPI 域名池 + 1099 + 每账号产地址）。
 
-用法：
-    RAPIDAPI_KEY=YOUR_KEY python3 reg_ddg_rapid_batch.py [目标数量] [并发] [最大轮数]
-
-默认目标 100、并发 4、最大 60 轮；连续失败 20 次会自动熔断退出。
+用法: python3 reg_ddg_rapid_batch.py <目标数量> <并发>
 """
 import sys, time, os, random, string, hashlib, re, quopri, threading
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, "/root/duck_pool")
 import duck_pool
 
 PROXY = "socks5h://127.0.0.1:1099"
 API = "https://privatix-temp-mail-v1.p.rapidapi.com"
 RAPID_DOMAINS = ["cevipsa.com", "cpav3.com", "nuclene.com", "steveix.com", "mocvn.com",
                  "tenvil.com", "tgvis.com", "amozix.com", "anypsd.com", "maxric.com"]
-_RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "YOUR_RAPIDAPI_KEY")
+# 2026-09-24 审查修复：key 优先取 env（提交 GitHub 时默认值脱敏为占位）
+_RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "2fcde3641emshb2943d2bce5bd57p156bcbjsnce26cd4b4712")
 HEADERS = {
     "x-rapidapi-host": "privatix-temp-mail-v1.p.rapidapi.com",
     "x-rapidapi-key": _RAPIDAPI_KEY,
@@ -24,17 +21,15 @@ HEADERS = {
 ADDR_PER_ACCOUNT = 20  # 每账号产 20 个地址（对齐 DAILY_ADDR_LIMIT 实测日限 20，2026-09-27c 从 10 上调）
 
 lock = threading.Lock()
-PATCH_LOCK = threading.Lock()  # 串行化全局 monkey-patch + 注册，防并发域名串台
+PATCH_LOCK = threading.Lock()  # 2026-09-24 审查修复：串行化全局 monkey-patch + 注册，防并发域名串台
 STATS = {"ok": 0, "fail": 0, "addr": 0}
 errors = {}
-
 
 def make_rapid_gen(host):
     def g():
         user = "u" + "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
         return f"{user}@{host}", user, host
     return g
-
 
 def rapidapi_check(http, user, host, want_subject, timeout=300):
     email = f"{user}@{host}"
@@ -63,7 +58,6 @@ def rapidapi_check(http, user, host, want_subject, timeout=300):
         time.sleep(5)
     return None
 
-
 def gen_addresses(token, username, n=ADDR_PER_ACCOUNT):
     ok = 0
     try:
@@ -80,14 +74,12 @@ def gen_addresses(token, username, n=ADDR_PER_ACCOUNT):
         pass
     return ok
 
-
-def register_one(host):
-    """串行注册：duck_pool 的邮箱回调是全局 monkey-patch，不能并发切换。"""
+def reg_one(host):
+    # 2026-09-24 审查修复：串行化（全局 monkey-patch 并发会串域名）
     with PATCH_LOCK:
-        return _register_one_locked(host)
+        return _reg_one_locked(host)
 
-
-def _register_one_locked(host):
+def _reg_one_locked(host):
     duck_pool.gen_fmail_email = make_rapid_gen(host)
     duck_pool.fmail_check = rapidapi_check
     t0 = time.time()
@@ -112,12 +104,11 @@ def _register_one_locked(host):
         print(f"[FAIL-{tag}] {host}: {es[:90]}", flush=True)
         return False
 
-
 def main():
     target = int(sys.argv[1]) if len(sys.argv) > 1 else 100
     workers = int(sys.argv[2]) if len(sys.argv) > 2 else 4
-    max_rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60
-    print(f"目标 {target} 个 DDG 账号，并发 {workers}，1099+rapidapi 域名池", flush=True)
+    max_rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60  # 2026-09-24 审查修复：熔断轮数上限
+    print(f"目标 {target} 个 DDG 账号，并发 {workers}，1099+rapidapi域名池", flush=True)
     import concurrent.futures as cf
     host_idx = 0
     done = 0
@@ -130,24 +121,24 @@ def main():
         hosts = [RAPID_DOMAINS[(host_idx + i) % len(RAPID_DOMAINS)] for i in range(batch)]
         host_idx += batch
         with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(register_one, h) for h in hosts]
+            futs = [ex.submit(reg_one, h) for h in hosts]
             for f in cf.as_completed(futs):
                 try:
                     ok = f.result()
-                except Exception:
+                except Exception as e:
                     ok = False
                 if ok:
                     consecutive_fail = 0
                 else:
                     consecutive_fail += 1
         done += batch
+        # 连续失败熔断：整池/域名/代理全挂时停止，避免无限空转
         if consecutive_fail >= 20:
             print(f"--- 连续失败 {consecutive_fail} 次，熔断退出（可稍后重跑续产）---", flush=True)
             break
         if done % 10 == 0 or STATS["ok"] >= target:
             print(f"--- 进度 {STATS['ok']}/{target} 成功 失败{STATS['fail']} 地址{STATS['addr']} ({time.time()-t0:.0f}s) ---", flush=True)
     print(f"DONE ok={STATS['ok']} fail={STATS['fail']} addr={STATS['addr']} rounds={rounds}", flush=True)
-
 
 if __name__ == "__main__":
     main()

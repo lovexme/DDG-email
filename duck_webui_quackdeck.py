@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import os
+import secrets
 import sqlite3
 import sys
 import threading
@@ -303,6 +304,10 @@ def _reserve_alias_pending(base: str, prefix: str) -> tuple[bool, str]:
     today = now.strftime("%Y-%m-%d")
     conn = _db()
     try:
+        # 2026-10-08（v3 复审修复）：BEGIN IMMEDIATE 前清残留事务（防 DDL/读写残留
+        # 导致 "cannot start a transaction within a transaction"）；不 close 共享连接
+        if conn.in_transaction:
+            conn.rollback()
         conn.execute("BEGIN IMMEDIATE")
         total = conn.execute(
             "SELECT COUNT(*) FROM outlook_aliases WHERE base_email=? AND status IN ('used','ready')",
@@ -386,10 +391,18 @@ def _mark_addr_cooldown(username: str) -> None:
     now = _dt.datetime.now()
     nxt = now.replace(hour=0, minute=0, second=0, microsecond=0) + _dt.timedelta(days=1)
     conn = _db()
-    conn.execute(
-        "UPDATE accounts SET addr_cooldown_until=? WHERE username=?",
-        (nxt.timestamp(), username))
-    conn.commit()
+    try:
+        conn.execute(
+            "UPDATE accounts SET addr_cooldown_until=? WHERE username=?",
+            (nxt.timestamp(), username))
+        conn.commit()
+    except Exception:
+        # 2026-10-08（v3 复审修复）：异常时回滚，避免写事务残留/写锁长期持有
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
 
 
 ADDR_BATCH_PER_ACCT = max(1, int(os.environ.get("ADDR_BATCH_PER_ACCT", "5") or "5"))
@@ -505,10 +518,15 @@ def _gen_addresses_wrapper(task: Task, count: int):
                     break
                 code, d = api_generate_address(http, at)
                 if code not in (200, 201) or not d.get("address"):
-                    # 403/额度 = access_token 级限制（每账号每日）→ 写冷却到次日，产号直接跳过
-                    if code in (400, 403) or "quota" in str(d).lower() or "max_number" in str(d).lower():
+                    # 2026-10-08（v3 复审修复）：403/400 与 quota 区分——
+                    # quota/max_number 明确=额度满才冷却；403 无 quota 字样=疑似 token 失效/风控不冷却；
+                    # 400=参数错误不冷却（参照 accounts/check 的 403 区分模式）
+                    if (code == 403 and ("quota" in str(d).lower() or "max_number" in str(d).lower())
+                            or "quota" in str(d).lower() or "max_number" in str(d).lower()):
                         _mark_addr_cooldown(u)
                         fail_reason = "额度满"
+                    elif code == 403:
+                        fail_reason = "疑似 token 失效/风控"
                     elif code == 0:
                         # 仅连接类失败（code==0 网络/代理不可达）才禁用代理
                         disable_proxy(px, "代理不可达", 1.0)
@@ -567,6 +585,21 @@ def _gen_addresses_wrapper(task: Task, count: int):
             _task_db_write(task, time.time())
         ok_n, fail_n, _ = task.snapshot()
         task.add_log(f"📊 完成: 新增 {ok_n} 地址 / 跳过 {fail_n}")
+    except Exception as e:
+        # 2026-10-09（组2 补充）：产号包装器无 except 保护——异常会传播到
+        # _do_supply/_do_produce（它们也无保护），Task 状态永久 running → DB 幽灵任务。
+        # 这里兜底：记日志 + 落 error 终态，保证 DB 不残留 running。
+        try:
+            task.add_log(f"[!] 产号任务异常: {type(e).__name__}: {str(e)[:150]}")
+        except Exception:
+            pass
+        try:
+            with task._lock:
+                if task.status not in ("done", "cancelled"):
+                    task.status = "error"
+            _task_db_write(task, time.time())
+        except Exception as we:
+            print(f"[!] _task_db_write 失败(task={task.id}): {type(we).__name__}: {str(we)[:150]}", flush=True)
     finally:
         _GEN_LOCK.release()
 
@@ -588,11 +621,17 @@ def _start_task(task: Task, fn, *args):
             # 防 worker 未捕获异常导致任务永久 running、阻塞该 kind 的 single-flight
             try:
                 task.add_log(f"[!] 任务异常: {type(e).__name__}: {str(e)[:150]}")
-                with task._lock:
-                    task.status = "error"
-                _task_db_write(task, time.time())
             except Exception:
                 pass
+            # 2026-10-08（v3 复审修复）：done/cancelled 不被覆盖成 error（晚到异常不污染终态）
+            with task._lock:
+                if task.status not in ("done", "cancelled"):
+                    task.status = "error"
+            try:
+                _task_db_write(task, time.time())
+            except Exception as we:
+                # 不再静默吞：落 stdout 便于排查状态未持久化
+                print(f"[!] _task_db_write 失败(task={task.id}): {type(we).__name__}: {str(we)[:150]}", flush=True)
 
     t = threading.Thread(target=_runner, daemon=True)
     t.start()
@@ -616,7 +655,7 @@ def _do_supply() -> dict:
     log: list[str] = []
     free0 = _unused_count()
     healthy0 = duck_pool.db_healthy_unused_count()
-    log.append(f"当前未用 {free0}（healthy 可提 {healthy0}），目标 {cfg.get('supply_target')}")
+    log.append(f"当前未用 {free0}（healthy 可提 {healthy0 if healthy0 is not None else '?'}），目标 {cfg.get('supply_target')}")
     # 1) 现有账号生成
     need = cfg.get("supply_target", 50) - free0
     if need > 0:
@@ -625,9 +664,10 @@ def _do_supply() -> dict:
         log += [l for l in t.log if not l.startswith("[") or True][-6:]
     free1 = _unused_count()
     healthy1 = duck_pool.db_healthy_unused_count()
-    log.append(f"生成后未用 {free1}（healthy 可提 {healthy1}）")
+    log.append(f"生成后未用 {free1}（healthy 可提 {healthy1 if healthy1 is not None else '?'}）")
     # 2) 水位（healthy 口径，2026-10-06：raw 高但 healthy=0 也要触发补货）仍低 → 注册新账号
-    if healthy1 < cfg.get("supply_min", 20):
+    #    2026-10-08：查询失败(healthy1=None)=未知，本轮不补货（不当作 0 误触发）
+    if healthy1 is not None and healthy1 < cfg.get("supply_min", 20):
         proxies = available_proxies()   # dict 迁移后必须用可用代理 URL 列表
         if not proxies:
             log.append("无可用代理，跳过注册补货（代理池全禁用/为空）")
@@ -651,13 +691,19 @@ def _do_supply() -> dict:
                 _run_register_batch(t2, n_reg, proxies, src)
                 log.append(f"注册结果 成功{t2.ok}/失败{t2.fail}")
                 # 2026-10-06：注册结果进熔断窗口（连续失败自动冷却 30 分钟）
-                duck_pool.source_circuit_record(src, t2.fail == 0, "supply-reg")
+                # 2026-10-08（v3 复审修复）：以「至少成功 1 个」判成功；
+                # ok+fail==0（未实际执行）不记，避免取消/跳过误计
+                if t2.ok + t2.fail > 0:
+                    duck_pool.source_circuit_record(src, t2.ok > 0, "supply-reg")
             # 注册完再生成一轮
             free2 = _unused_count()
             need2 = cfg.get("supply_target", 50) - free2
             if need2 > 0:
                 t3 = Task("supply", f"注册后补生成 {need2} 个", need2)
                 _gen_addresses_wrapper(t3, need2)
+                # 2026-10-08（v3 复审修复）：t3 结果落日志（被 _GEN_LOCK 跳过时也能看到原因）
+                log.append(f"注册后补生成 新增{t3.ok}/跳过{t3.fail}")
+                log += t3.log[-3:]
             log.append(f"最终未用 {_unused_count()}")
     return {"log": log, "ok": True}
 
@@ -679,15 +725,17 @@ def _supply_loop():
                 SUPPLY_STATE["running"] = True
             try:
                 free = _unused_count()
-                if free < cfg.get("supply_min", 20):
+                healthy = duck_pool.db_healthy_unused_count()
+                if healthy is not None and healthy < cfg.get("supply_min", 20):
                     res = _do_supply()
                     with SUPPLY_LOCK:
                         SUPPLY_STATE["last_at"] = time.time()
-                        SUPPLY_STATE["last_result"] = f"补货完成，未用 {_unused_count()}"
+                        h2 = duck_pool.db_healthy_unused_count()
+                        SUPPLY_STATE["last_result"] = f"补货完成，未用 {_unused_count()}（healthy 可提 {h2 if h2 is not None else '?'}）"
                         SUPPLY_STATE["last_log"] = res["log"][-12:]
                 else:
                     with SUPPLY_LOCK:
-                        SUPPLY_STATE["last_result"] = f"水位正常 ({free})"
+                        SUPPLY_STATE["last_result"] = f"水位正常 (raw={free} healthy={healthy if healthy is not None else '?'})"
             finally:
                 with SUPPLY_LOCK:
                     SUPPLY_STATE["running"] = False
@@ -741,22 +789,25 @@ def _prod_loop():
                     continue
                 PROD_STATE["running"] = True
             try:
-                cnt = max(1, int(cfg.get("prod_count", 30) or 30))
+                cnt = max(1, min(int(cfg.get("prod_count", 30) or 30), 1000))
                 res = _do_produce(cnt)
-                PROD_STATE["last_at"] = now
-                PROD_STATE["last_result"] = f"产号 {res['ok']} 个，未用 {_unused_count()}"
+                with PROD_LOCK:   # 2026-10-09（组2 qd-5）：状态位写统一进锁
+                    PROD_STATE["last_at"] = now
+                    PROD_STATE["last_result"] = f"产号 {res['ok']} 个，未用 {_unused_count()}"
                 # 推进下次产号
                 iv = max(0.1, float(cfg.get("prod_interval", 1) or 1))
                 cfg["prod_next_at"] = now + iv * 3600
                 save_config(cfg)
             finally:
-                PROD_STATE["running"] = False
+                with PROD_LOCK:
+                    PROD_STATE["running"] = False
         except Exception as e:
-            PROD_STATE["last_result"] = f"产号异常: {str(e)[:120]}"
-            try:
-                PROD_STATE["running"] = False
-            except Exception:
-                pass
+            with PROD_LOCK:
+                PROD_STATE["last_result"] = f"产号异常: {str(e)[:120]}"
+                try:
+                    PROD_STATE["running"] = False
+                except Exception:
+                    pass
 
 
 _PROD_THREAD = threading.Thread(target=_prod_loop, daemon=True)
@@ -892,39 +943,43 @@ class ConfigReq(BaseModel):
 
 @app.post("/api/config")
 def api_save_config(req: ConfigReq):
-    old_cfg = load_config()
-    cfg = dict(old_cfg)
-    cfg.update(req.config)
-    # 敏感键空值/掩码 → 保留原值（GET 掩码回显后前端保存不能覆盖真实 secret）
-    for k in _CONFIG_SECRET_KEYS:
-        if str(cfg.get(k, "")).strip() in ("", "***"):
-            cfg[k] = old_cfg.get(k, "")
-    # vision 节深度合并：只允许提交覆盖 base/model/api_key 的新值，
-    # 未提交的字段保留原值（防浅更新把 base/model 清空），api_key 空值/掩码保留原值
-    vis = cfg.get("vision")
-    old_vis = old_cfg.get("vision") or {}
-    if isinstance(vis, dict):
-        merged_vis = {**old_vis, **vis}
-        if str(merged_vis.get("api_key", "")).strip() in ("", "***"):
-            merged_vis["api_key"] = old_vis.get("api_key", "")
-        cfg["vision"] = merged_vis
-    # 归一化 mail_sources_enabled：强制新源键 bool，防非 dict/字符串 "false" 混入
-    ms = cfg.get("mail_sources_enabled")
-    if not isinstance(ms, dict):
-        ms = {}
-    cfg["mail_sources_enabled"] = {
-        k: bool(ms.get(k, True)) for k in SOURCE_KEYS
-    }
-    # 默认源若被禁用 → 自动回退到第一个启用源，避免「默认源名不副实」
-    cur = cfg.get("mail_source") or "cf"
-    if cur not in SOURCE_KEYS:
-        cur = "cf"
-    if not cfg["mail_sources_enabled"].get(cur, True):
-        cfg["mail_source"] = next(
-            (s for s in SOURCE_KEYS
-             if cfg["mail_sources_enabled"].get(s, True)),
-            cur)
-    save_config(cfg)
+    CONFIG_LOCK.acquire()  # 2026-10-08（v3 复审修复）：复合读改写整体加锁，防 _prod_loop 旧快照覆盖
+    try:
+        old_cfg = load_config()
+        cfg = dict(old_cfg)
+        cfg.update(req.config)
+        # 敏感键空值/掩码 → 保留原值（GET 掩码回显后前端保存不能覆盖真实 secret）
+        for k in _CONFIG_SECRET_KEYS:
+            if str(cfg.get(k, "")).strip() in ("", "***"):
+                cfg[k] = old_cfg.get(k, "")
+        # vision 节深度合并：只允许提交覆盖 base/model/api_key 的新值，
+        # 未提交的字段保留原值（防浅更新把 base/model 清空），api_key 空值/掩码保留原值
+        vis = cfg.get("vision")
+        old_vis = old_cfg.get("vision") or {}
+        if isinstance(vis, dict):
+            merged_vis = {**old_vis, **vis}
+            if str(merged_vis.get("api_key", "")).strip() in ("", "***"):
+                merged_vis["api_key"] = old_vis.get("api_key", "")
+            cfg["vision"] = merged_vis
+        # 归一化 mail_sources_enabled：强制新源键 bool，防非 dict/字符串 "false" 混入
+        ms = cfg.get("mail_sources_enabled")
+        if not isinstance(ms, dict):
+            ms = {}
+        cfg["mail_sources_enabled"] = {
+            k: bool(ms.get(k, True)) for k in SOURCE_KEYS
+        }
+        # 默认源若被禁用 → 自动回退到第一个启用源，避免「默认源名不副实」
+        cur = cfg.get("mail_source") or "cf"
+        if cur not in SOURCE_KEYS:
+            cur = "cf"
+        if not cfg["mail_sources_enabled"].get(cur, True):
+            cfg["mail_source"] = next(
+                (s for s in SOURCE_KEYS
+                 if cfg["mail_sources_enabled"].get(s, True)),
+                cur)
+        save_config(cfg)
+    finally:
+        CONFIG_LOCK.release()
     return {"ok": True, "config": _redact_config(cfg)}
 
 
@@ -953,12 +1008,13 @@ class ClearAllReq(BaseModel):
 
 def _require_clear_key(x_clear_key: str) -> None:
     """破坏性端点独立密钥校验（X-Clear-Key 头）。未配置 clear_key -> 503 fail-closed。
-    2026-10-06（6 模型交叉结论）：面板整体无鉴权是主人既有决定，破坏性端点单独加密钥。"""
+    2026-10-06（6 模型交叉结论）：面板整体无鉴权是主人既有决定，破坏性端点单独加密钥。
+    2026-10-08（v3 复审修复）：常数时间比较防时序攻击。"""
     cfg = load_config()
     k = str(cfg.get("clear_key") or "")
     if not k:
         raise HTTPException(503, "未配置 clear_key（duck_webui.json），拒绝破坏性操作")
-    if x_clear_key != k:
+    if not secrets.compare_digest((x_clear_key or "").encode("utf-8"), k.encode("utf-8")):
         raise HTTPException(403, "clear_key 无效")
 
 
@@ -998,7 +1054,9 @@ def api_accounts_delete(req: AcctDeleteReq):
     ph = ", ".join("?" * len(us))
     cur = conn.execute(
         f"UPDATE accounts SET status='deleted' WHERE username IN ({ph}) "
-        f"AND (status IS NULL OR status='' OR status='deleted')", us)
+        # 2026-10-08（v3 复审修复）：原条件 status IS NULL/''/deleted 排除了所有有状态号，
+        # 软删语义应为「非 deleted 都可删」——改为排除已删过的
+        f"AND COALESCE(status,'') != 'deleted'", us)
     conn.commit()
     return {"ok": True, "deleted": cur.rowcount}
 
@@ -1146,12 +1204,16 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
     # 导致 count 名额被旧半成品消耗、outlook 号残留 available）
     # 时间窗：只清本任务开始前遗留的（updated_at < 任务开始），不清并发任务正在跑的
     task_start_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(task.started_at))
+    # 2026-10-08（v3 复审修复）：清理写操作用「15 分钟前」阈值——
+    # 仅早于任务开始就标 failed 会误杀并发任务里 updated_at 较早（但仍在等信）的账号
+    _stale_cut = time.strftime("%Y-%m-%d %H:%M:%S",
+                               time.localtime(task.started_at - 15 * 60))
     try:
         conn = _db()
         cur = conn.execute(
             "UPDATE attempts SET stage='failed' WHERE stage IN "
             "('signup_created','recovering','wait_mail','verified') AND updated_at < ?",
-            (task_start_s,))
+            (_stale_cut,))
         conn.commit()
         if cur.rowcount:
             task.add_log(f"[清理] 过期半成品 {cur.rowcount} 条 → failed（防恢复路径吃名额）")
@@ -1237,20 +1299,25 @@ def _run_register_batch(task: Task, count: int, proxies: list[str], mail_source:
         task.bump(fail=1, done=1)
 
     # 并发钳制到 1-20（请求级 concurrency 优先，否则配置值）；显式日志不静默
+    cfg_conc = concurrency if concurrency else load_config().get("concurrency", 6)
     if concurrency:
         conc = max(1, min(int(concurrency), 20))
     else:
         try:
-            conc_raw = load_config().get("concurrency", 6)
-            conc = int(conc_raw) if conc_raw is not None else 6
+            conc = int(cfg_conc) if cfg_conc is not None else 6
         except (TypeError, ValueError):
             conc = 6
         conc = max(1, min(conc, 20))
-    task.add_log(f"注册并发 {conc}（配置值 {load_config().get('concurrency', 6)!r}，钳制范围 1-20）")
-    with ThreadPoolExecutor(max_workers=min(count, conc)) as ex:
+    task.add_log(f"注册并发 {conc}（配置值 {cfg_conc!r}，钳制范围 1-20）")
+    with ThreadPoolExecutor(max_workers=max(1, min(count, conc))) as ex:
         futs = [ex.submit(_try_one, i) for i in range(count)]
         for f in futs:
-            f.result()
+            # 2026-10-09（组2 qd-3）：单名额未捕获异常不中断主循环——
+            # 保证收尾清理与 status=done 照常执行（否则任务永久卡 running）
+            try:
+                f.result()
+            except Exception as e:
+                task.add_log(f"[!] 名额执行异常: {type(e).__name__}: {str(e)[:150]}")
     # Release mailboxes recorded by unfinished attempts older than this task;
     # never update the whole pool or touch concurrent tasks' in-flight accounts.
     # 2026-09-27 四源：outlook/hotmail 释放 outlook_accounts（hotmail 限定域），icloud 释放 icloud_accounts。
@@ -1370,10 +1437,12 @@ def api_task_stop(task_id: str):
         t = TASKS.get(task_id)
         if not t:
             raise HTTPException(404, "任务不存在")
-        if t.status == "running":
-            t.request_stop()
-            return {"ok": True, "id": t.id, "status": "cancelled"}
-        return {"ok": True, "id": t.id, "status": t.status}
+    # 2026-10-09（组2 qd-3）：request_stop 内含 DB 写（最长等 30s 锁），
+    # 移出 TASKS_LOCK 防全局任务锁被长占用阻塞 /api/tasks
+    if t.status == "running":
+        t.request_stop()
+        return {"ok": True, "id": t.id, "status": "cancelled"}
+    return {"ok": True, "id": t.id, "status": t.status}
 
 
 @app.get("/api/addresses")
@@ -1396,8 +1465,11 @@ def api_addresses(limit: int = 50, offset: int = 0, unused: bool = False,
     if search_terms:
         search_where = []
         for term in search_terms:
-            search_where.append("(address LIKE ? OR username LIKE ? OR remark LIKE ?)")
-            params.extend([f"%{term}%"] * 3)
+            # 2026-10-09（组2 qd-3）：转义 LIKE 通配符，防用户输入 %/_ 做模糊枚举
+            esc = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            search_where.append(
+                "(address LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\' OR remark LIKE ? ESCAPE '\\')")
+            params.extend([f"%{esc}%"] * 3)
         where.append("(" + " OR ".join(search_where) + ")")
     tag_terms = [term.strip() for term in tag.split(',') if term.strip()]
     if tag_terms:
@@ -1449,14 +1521,24 @@ def api_addresses_delete(req: AddrDeleteReq):
 def api_addresses_clear_all(req: ClearAllReq, x_clear_key: str = Header(default="")):
     """真删除全部地址；必须显式确认 + X-Clear-Key 头。"""
     _require_clear_key(x_clear_key)
-    """真删除全部子号；必须显式确认。"""
     if req.confirm is not True:
         raise HTTPException(422, "confirm 必须为 true")
+    # 2026-10-09（组2 qd-3）：运行中的产号/注册任务互斥——清空期间写库会产生孤儿/半成品。
+    # 内存 TASKS + PROD/SUPPLY 状态都查：prod/supply 任务直接调 _gen_addresses_wrapper，不进内存 TASKS
+    with TASKS_LOCK:
+        running = [t for t in TASKS.values()
+                   if t.kind in ("gen", "register", "supply", "supply-reg", "prod")
+                   and t.status == "running"]
+    if running:
+        raise HTTPException(409, f"有任务运行中（task={running[0].id}），请先停止再清空")
+    if PROD_STATE["running"] or SUPPLY_STATE["running"]:
+        raise HTTPException(409, "产号/补货正在运行，请稍后重试")
     conn = _db()
     try:
         n = conn.execute("SELECT count(*) FROM addresses").fetchone()[0]
         conn.execute("DELETE FROM addresses")
         conn.commit()
+        duck_pool.logger.info(f"[clear_all] 已真删除全部 {n} 条地址")
         return {"ok": True, "cleared": n}
     except Exception:
         conn.rollback()
@@ -1586,9 +1668,11 @@ def _clean_html_body(s: str, limit: int = 500) -> str:
 def _safe_otp(text: str) -> str:
     """extract_otp 找不到会抛 RuntimeError，吞掉返回空串。
 
-    收件箱场景补充纯文本验证码兜底（ChatGPT/OpenAI 邮件常见「verification code
-    to continue: 123456」正文格式），只影响收件箱展示，不动 duck_pool.extract_otp
-    （注册链路仍用原提取器，避免误提）。
+    收件箱场景补充纯文本验证码兜底。2026-12-11 实测：Meta 邮件主题是
+    「Use code 975409 to log in」「Confirm your email for your new Meta account」，
+    原兜底只认 "verification code / Verifizierungscode / Bestätigungscode"，
+    对 Meta 全系列邮件一律返回空 → 收件箱展示有 subject 无 otp。
+    现改为：extract_otp → 多语种关键词 → 主题里的 code → 正文首个独立 6 位数字。
     """
     try:
         v = duck_pool.extract_otp(text) or ""
@@ -1596,9 +1680,20 @@ def _safe_otp(text: str) -> str:
             return v
     except Exception:
         pass
-    # 纯文本兜底：verification code / Verifizierungscode / Bestätigungscode + 6 位码
-    m = _re.search(r"(?:verification code|verifizierungscode|best[aä]tigungscode)[^0-9]{0,30}([0-9]{6})", text, _re.I)
-    return m.group(1) if m else ""
+    # 多语种关键词兜底
+    m = _re.search(
+        r"(?:verification code|verifizierungscode|best[aä]tigungscode|"
+        r"c[oó]digo de (?:verificaci[oó]n|confirmaci[oó]n)|code de v[eé]rification|"
+        r"codice di (?:verifica|conferma)|use code|login code|your code|confirm your email|"
+        r"entering the following code|code\.\s*login)"
+        r"[^0-9]{0,200}([0-9]{6})", text, _re.I)
+    if m:
+        return m.group(1)
+    # 主题行直接带 6 位码
+    m = _re.search(r"Subject:[^\r\n]*?\b([0-9]{6})\b", text, _re.I)
+    if m:
+        return m.group(1)
+    return ""
 
 
 def _outlook_graph_list(bind_email: str, cid: str, rt: str, top: int = 15):
@@ -1693,6 +1788,16 @@ def _outlook_graph_list(bind_email: str, cid: str, rt: str, top: int = 15):
     return mails, detail
 
 
+def _cf_mail_to(raw: str) -> str:
+    """从原始邮件头里取 To: 地址（共享母箱下用于精确区分收件人）。"""
+    if not raw:
+        return ""
+    m = _re.search(r"^To:\s*(.+)$", raw, _re.I | _re.M)
+    if not m:
+        return ""
+    return _parseaddr(m.group(1))[1].strip().lower()
+
+
 def _parse_cf_mail(m: dict) -> dict:
     """解析单封 cf 邮件：真实 From、RFC2047 主题、去 CSS 正文、extract_otp"""
     raw = m.get("raw") or ""
@@ -1729,6 +1834,7 @@ def _parse_cf_mail(m: dict) -> dict:
     otp_text = (plain + "\n" + htm) if (plain.strip() or htm.strip()) else raw_str
     return {
         "id": m.get("id", ""),
+        "_raw": raw_str,
         "from": sender,
         "otp": _safe_otp(otp_text),
         "raw_len": len(raw_str.encode("utf-8", "replace")),
@@ -1738,7 +1844,43 @@ def _parse_cf_mail(m: dict) -> dict:
     }
 
 
-def _api_inbox_impl(address: str):
+def _cf_exits(cfg):
+    """构造 CF Worker 读信出口列表。
+
+    2026-12-12 实测：cf_proxy 写 'socks5h://127.0.0.1:1099'、proxies 池里写
+    'socks5://127.0.0.1:1099'，是同一个出口的两种写法。原实现按字符串去重，
+    等于同一出口翻两遍（8 页 × 20s 超时 = 单次读信可挂 90s+），并发一上来
+    整条住宅链被打爆，5911 线程池全堵死，Muse 取 OTP 12 次全超时。
+    这里按 (scheme去掉h, host, port) 归一化去重。
+    """
+    raw = [cfg.get("cf_proxy")] + [x.get("url") for x in (cfg.get("proxies") or [])
+                                   if isinstance(x, dict) and x.get("enabled", True)]
+
+    def _key(p):
+        m = __import__("re").match(r"^(socks5h?|socks4a?|https?)://([^:/]+):(\d+)", str(p))
+        if not m:
+            return str(p)
+        return "%s://%s:%s" % ("socks5" if m.group(1).startswith("socks") else m.group(1),
+                               m.group(2), m.group(3))
+
+    seen, out = set(), []
+    for p in raw:
+        if not p:
+            continue
+        k = _key(p)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(p)
+    return out or [None]
+
+
+# 2026-12-12：读信并发闸门。住宅链是单点，20 个 worker 同时翻页会把出口打死，
+# 表现为所有人一起超时。全局只放 4 个读信请求在飞。
+_INBOX_SEM = __import__("threading").Semaphore(4)
+
+
+def _api_inbox_impl_raw(address: str):
     conn = _db()
     row = conn.execute(
         "SELECT username, created_at FROM addresses WHERE address=?", (address,)).fetchone()
@@ -1764,33 +1906,98 @@ def _api_inbox_impl(address: str):
     mails = []
     if source == "cf":
         import requests
-        s = requests.Session()
-        s.headers.update({"User-Agent": duck_pool.UA, "Content-Type": "application/json",
-                          "x-admin-auth": cfg.get("cf_admin_token", "cfadmin")})
-        s.proxies = {"http": cfg.get("cf_proxy"), "https": cfg.get("cf_proxy")}
+        # 2026-12-11 实测：读 CF Worker 直连完全不通，必须走住宅链；而住宅链会整体抖动
+        # （ConnectionError/ReadTimeout/IncompleteRead）。把 cf_proxy 与 proxies 池合并成
+        # 候选出口轮换，任一出口成功即返回，避免单点出口抖动导致整批 OTP 读不到。
+        _exits = _cf_exits(cfg)
         d = None
-        try:
-            r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
-                      params={"limit": 30, "offset": 0, "address": bind_email}, timeout=15)
-            if r.status_code == 200:
-                try:
-                    d = r.json()
-                except Exception as je:
-                    _inbox_log.warning("[inbox] cf worker 响应非法 JSON %s: %s", bind_email, je)
-            else:
-                _inbox_log.warning("[inbox] cf worker 非 200 %s: %s", bind_email, r.status_code)
-        except Exception:
-            raise
-        finally:
-            s.close()  # 多模型审查 must-fix：r.json() 异常路径也保证关闭会话
+        # 2026-12-11：共享母箱里别人的邮件会挤满第一页（limit 30 常常一封本地址的都没有），
+        # 改为按 offset 翻页，直到本地址匹配够 15 封或翻到 2 小时以前的旧邮件为止。
+        # 每个出口独立建 Session + 翻页；某出口中途抖动就换下一个出口重来，
+        # 全部出口都失败时用最后一个异常抛出去（上层判定为"读不到"而非"空箱"）。
+        import time as _t
+        import datetime as _dt
+        _now = _t.time()
+        _last_exc = None
+        for _exit in _exits:
+            s = requests.Session()
+            s.headers.update({"User-Agent": duck_pool.UA, "Content-Type": "application/json"})
+            if _exit:
+                s.proxies = {"http": _exit, "https": _exit}
+            pages, _ok = [], False
+            try:
+                for _page in range(8):           # 最多 8 页 = 400 封
+                    r = s.get(f"{cfg.get('cf_api_url')}/admin/mails",
+                              params={"limit": 50, "offset": _page * 50, "address": bind_email},
+                              headers={"x-admin-auth": str(cfg.get("cf_admin_token") or "")},
+                              timeout=10)
+                    if r.status_code != 200:
+                        _inbox_log.warning("[inbox] cf worker 非 200 %s: %s via %s",
+                                           bind_email, r.status_code, _exit)
+                        break
+                    try:
+                        pd = r.json()
+                    except Exception as je:
+                        _inbox_log.warning("[inbox] cf worker 响应非法 JSON %s: %s", bind_email, je)
+                        break
+                    _ok = True                        # 至少拿到一页合法响应
+                    res = (pd.get("results") or []) if isinstance(pd, dict) else []
+                    if not res:
+                        break
+                    pages.append(res)
+                    # 2026-12-12：address= 已在服务端精确过滤，第一页就够用。
+                    # 原逻辑还要看 2 小时门槛继续翻页，白白多打 7 次请求 × 20s 超时。
+                    _hit = 0
+                    for m in res:
+                        if str(m.get("address", "")).lower() == bind_email.lower():
+                            _hit += 1
+                    if _hit >= 15 or len(res) < 50:
+                        break
+                    _old = False
+                    for m in res:
+                        ca = str(m.get("created_at") or "")
+                        try:
+                            ts = _dt.datetime.strptime(ca[:19], "%Y-%m-%d %H:%M:%S").replace(
+                                tzinfo=_dt.timezone.utc).timestamp()
+                            if _now - ts > 7200:
+                                _old = True
+                                break
+                        except Exception:
+                            pass
+                    if _old or len(res) < 50:
+                        break
+                if _ok:
+                    d = {"pages": pages}
+                    break                              # 该出口成功，不再换
+            except Exception as e:
+                _last_exc = e
+                _inbox_log.warning("[inbox] 出口 %s 读信失败(%s)，换下一个出口",
+                                   _exit, type(e).__name__)
+            finally:
+                s.close()
+        if d is None and _last_exc is not None:
+            raise _last_exc
         if d:
-            for m in (d.get("results") or []) if isinstance(d, dict) else []:
+            _allres = []
+            for _pg in (d.get("pages") or []):
+                _allres.extend(_pg)
+            for m in _allres:
                 if str(m.get("address", "")) != bind_email:
                     continue
                 try:
-                    mails.append(_parse_cf_mail(m))
+                    pm = _parse_cf_mail(m)
                 except Exception as e:
                     _inbox_log.warning("解析 cf 邮件失败 %s: %s", m.get("id"), e)
+                    continue
+                # 2026-12-11 关键修复（多地址串号）：
+                # 部分域是共享母箱——一个母箱承载几十上百个 @duck 地址，
+                # /admin/mails?address=母箱 会把「发给所有 duck 地址」的邮件全返回。
+                # 只按母箱过滤会让 A 地址读到 B 地址的 OTP（同一批码被多号抢）。
+                # 这里用邮件头 To: 精确匹配当前欲读的子地址，不匹配就丢掉。
+                pm["to"] = _cf_mail_to(pm.get("_raw") or "")
+                if pm["to"] and address.lower() not in pm["to"].lower():
+                    continue
+                mails.append(pm)
             mails = mails[:15]  # 与 outlook top=15 对齐（多模型审查建议）
     elif source in ("outlook", "hotmail"):
         # 【修复 2026-10-10】不再调 outlook_wait_confirm_mail（等新确认信 OTP，18s 超时空）：
@@ -1819,6 +2026,37 @@ def _api_inbox_impl(address: str):
     return {"ok": True, "address": address, "bind_email": bind_email,
             "mails": mails}
 
+
+def _api_inbox_impl(address: str):
+    """带并发闸门 + 硬超时的读信入口。
+
+    2026-12-12 实测：住宅链是单点，20 个 worker 同时翻页会把出口打死，所有人一起
+    超时（Muse 取 OTP 12 次全挂）。这里全局只放 4 个读信在飞，并给整次读信设
+    45s 硬上限——宁可这轮判 'unknown'（地址还回池，下轮再试），也不占着线程不放。
+    """
+    import threading as _th
+    if not _INBOX_SEM.acquire(timeout=20):
+        raise HTTPException(503, "读信排队超时，稍后重试")
+    try:
+        box = {}
+        err = []
+
+        def _run():
+            try:
+                box["v"] = _api_inbox_impl_raw(address)
+            except BaseException as e:      # noqa: BLE001 —— 要原样带回上层分类
+                err.append(e)
+
+        t = _th.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(45)
+        if t.is_alive():
+            raise HTTPException(504, "读信超时(45s)，上游中转箱无响应")
+        if err:
+            raise err[0]
+        return box.get("v") or {"ok": True, "address": address, "mails": []}
+    finally:
+        _INBOX_SEM.release()
 
 
 # ---------- Outlook 号池 API ----------
@@ -2444,7 +2682,11 @@ def _alias_register_worker(task: Task, count: int, workers: int, proxy: str):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_do_one, r) for r in rows]
         for fut in as_completed(futs):
-            fut.result()
+            # 2026-10-09（组2 qd-5）：单线程异常不中断 as_completed，保证剩余状态更新
+            try:
+                fut.result()
+            except Exception as e:
+                task.add_log(f"[!] 别名注册线程异常: {type(e).__name__}: {str(e)[:150]}")
     if task.status != "cancelled":
         task.status = "done"
     ok_n, fail_n, _ = task.snapshot()
@@ -2534,6 +2776,7 @@ def api_outlook_alias_stats():
 @app.get("/api/outlook/aliases")
 def api_outlook_aliases(limit: int = 100, base: str = ""):
     """已生成的正式别名列表。"""
+    limit = max(1, min(200, limit))   # 2026-10-09（组2 qd-5）：负数/超大 limit 钳制
     conn = _db()
     if base:
         rows = conn.execute("SELECT id, base_email, alias_email, status, created_at FROM outlook_aliases WHERE base_email=? ORDER BY id DESC LIMIT ?",
@@ -2560,9 +2803,12 @@ def api_outlook_aliases_delete(req: AliasDeleteReq):
     deleted = 0
     try:
         if req.ids:
-            ph = ",".join("?" * len(req.ids))
-            cur = conn.execute(f"DELETE FROM outlook_aliases WHERE id IN ({ph})", req.ids)
-            deleted += cur.rowcount
+            # 2026-10-09（组2 qd-5）：分块删除，防 ids 超 SQLite 变量上限
+            for i in range(0, len(req.ids), 500):
+                chunk = req.ids[i:i + 500]
+                ph = ",".join("?" * len(chunk))
+                cur = conn.execute(f"DELETE FROM outlook_aliases WHERE id IN ({ph})", chunk)
+                deleted += cur.rowcount
         if req.emails:
             for em in req.emails:
                 cur = conn.execute(
@@ -2571,7 +2817,8 @@ def api_outlook_aliases_delete(req: AliasDeleteReq):
         conn.commit()
     except Exception as e:
         conn.rollback()
-        raise HTTPException(500, str(e))
+        duck_pool.logger.warning(f"[alias_delete] 失败: {type(e).__name__}: {str(e)[:150]}")
+        raise HTTPException(500, "删除失败，请稍后重试")
     return {"ok": True, "deleted": deleted}
 
 
@@ -2584,6 +2831,10 @@ _RECHECK_COOLDOWN = 5.0
 
 @app.get("/api/extract")
 def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
+    # 2026-10-08（v3 复审修复）：_RECHECK_LAST_AT 在函数内赋值需 global，
+    # 否则首次执行 UnboundLocalError → 补查路径必崩 500
+    global _RECHECK_LAST_AT
+    global _RECHECK_COOLDOWN
     """提号 API：返回 count 个未提取的 @duck.com 地址，并标记为已提取。
 
     给 GPT Outlook Register 面板或第三方用。已提取的地址不会重复返回。
@@ -2595,7 +2846,9 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
     2026-10-06（3 模型交叉）：raw 池空立即快速失败（不补查）；补查全局去抖 5s。
     """
     cfg = load_config()
-    if token != cfg.get("extract_token"):
+    # 2026-10-09（组2 qd-5）：常数时间比较 + 未配置 token 时 fail-closed（防空串直放行）
+    exp = cfg.get("extract_token") or ""
+    if not exp or not secrets.compare_digest(token, exp):
         raise HTTPException(401, "token 无效")
     if _unused_count() == 0:
         # 池空快速失败：不发起补查，防 448 并发各自补查拖垮 5911
@@ -2618,8 +2871,9 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
                 duck_pool.db_health_check_once(
                     limit=min(missing + 2, 6), max_workers=3, ttl=43200,
                     proxy=str(cfg.get("cf_proxy") or ""), timeout=8)
-            except Exception:
-                pass
+            except Exception as e:
+                # 2026-10-09（组2 qd-5）：补查失败不再静默吞，留日志便于排障
+                duck_pool.logger.warning(f"[extract] 补查健康检查失败: {type(e).__name__}: {str(e)[:120]}")
         with EXTRACT_LOCK:
             more = db_extract_addresses(count - len(extracted),
                                         used_for_prefix="extracted",
@@ -2632,6 +2886,36 @@ def api_extract(count: int = Query(1, ge=1, le=200), token: str = ""):
             "remaining": rem}
 
 
+@app.post("/api/muse/release")
+def api_muse_release(payload: dict):
+    """把校验后"没用上"的地址还回池子（读不到/环境抖动时用，绝不能当坏地址烧掉）。
+
+    body: {"addresses": [...], "permanent": false}
+    permanent=false → used_for 清空，重新参与提取（extracted:* 才可释放）；
+    permanent=true  → 标记 extract_bad:*，永久不再提取（确认坏母箱/收件箱脏）。
+    背景：extract 会先把地址标成 extracted 再交付，若下游因"读不到信"放弃，
+    地址就永久丢了 —— 地址池 2026-11-03 被烧空的正是这条路径。
+    """
+    cfg = load_config()
+    exp = cfg.get("extract_token") or ""
+    if not exp or not secrets.compare_digest(str(payload.get("token") or ""), exp):
+        raise HTTPException(401, "token 无效")
+    addrs = [a.strip() for a in (payload.get("addresses") or []) if a and a.strip()][:500]
+    permanent = bool(payload.get("permanent"))
+    released = excluded = 0
+    for a in addrs:
+        try:
+            if permanent:
+                ok = duck_pool.db_mark_used_ex(a, "extract_bad:%s" % time.strftime("%Y%m%d"))
+                excluded += 1 if ok == "ok" else 0
+            else:
+                released += 1 if duck_pool.db_release_address(a) else 0
+        except Exception as e:
+            duck_pool.logger.warning(f"[muse/release] {a}: {type(e).__name__}: {e}")
+    return {"ok": True, "released": released, "excluded": excluded,
+            "total": len(addrs), "permanent": permanent}
+
+
 @app.get("/api/extract/link")
 def api_extract_link(count: int = Query(1, ge=1, le=200)):
     """生成提号链接（后端拼真实 extract_token，前端不接触密钥——修复掩码后复制链接 401 回归）。"""
@@ -2639,6 +2923,229 @@ def api_extract_link(count: int = Query(1, ge=1, le=200)):
     token = cfg.get("extract_token", "")
     link = f"/api/extract?count={count}&token={quote(token)}"
     return {"ok": True, "link": link}
+
+
+@app.post("/api/muse/fail")
+def api_muse_fail(payload: dict):
+    """上报地址失败（wait-otp 超时/已存在 Muse 账号），让提取环节不再反复抢它。
+
+    body: {"addresses": [...], "reason": "...", "hard": false, "cooldown": 3600}
+    2026-12-12 主人指令（ddg 设计有问题就改）：原来失败只是释放回池，下一轮又被
+    ORDER BY created_at 抢到 —— 多 worker 反复撞同一个收不到信的别名。现在：
+      - hard=false：记一次失败 + 冷却（默认 1h），失败 3 次后提取 SQL 永久跳过；
+      - hard=true：终态（该邮箱已有 Muse 账号），直接锁死 muse_exists，终身不再提取。
+    """
+    cfg = load_config()
+    exp = cfg.get("extract_token") or ""
+    if not exp or not secrets.compare_digest(str(payload.get("token") or ""), exp):
+        raise HTTPException(401, "token 无效")
+    addrs = payload.get("addresses") or []
+    if isinstance(addrs, str):
+        addrs = [addrs]
+    addrs = [a.strip() for a in addrs if a and str(a).strip()][:500]
+    reason = str(payload.get("reason") or "")[:200]
+    hard = bool(payload.get("hard"))
+    cd = float(payload.get("cooldown") or 3600)
+    n = 0
+    for a in addrs:
+        try:
+            if duck_pool.db_fail_address(a, reason=reason, cooldown=cd, hard=hard):
+                n += 1
+        except Exception as e:
+            duck_pool.logger.warning(f"[muse/fail] {a}: {type(e).__name__}: {e}")
+    return {"ok": True, "failed": n, "total": len(addrs), "hard": hard}
+
+
+@app.post("/api/muse/mark")
+def api_muse_mark(payload: dict):
+    """把地址标记为 Muse 已注册，终身不再提取。
+
+    body: {"addresses": ["a@duck.com", ...], "account_id": 可选}
+    返回 {ok, marked, skipped, not_found, total}
+    用途：注册成品后回写，避免重置地址池后旧地址被重复提取注册。
+    """
+    cfg = load_config()
+    token = payload.get("token", "") or ""
+    exp = cfg.get("extract_token") or ""
+    if not exp or not secrets.compare_digest(token, exp):
+        raise HTTPException(401, "token 无效")
+    addrs = payload.get("addresses") or []
+    if isinstance(addrs, str):
+        addrs = [addrs]
+    acct = str(payload.get("account_id") or "").strip()
+    marked = skipped = nf = 0
+    for a in addrs:
+        a = (a or "").strip()
+        if not a:
+            continue
+        st = duck_pool.db_mark_muse_registered(a, extra=acct)
+        if st == "ok":
+            marked += 1
+        elif st == "already":
+            skipped += 1
+        else:
+            nf += 1
+    return {"ok": True, "marked": marked, "skipped": skipped,
+            "not_found": nf, "total": len(addrs)}
+
+
+@app.get("/api/muse/registered")
+def api_muse_registered_count():
+    """Muse 已注册地址统计（防重复提取的自检口）。"""
+    conn = _db()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM addresses WHERE used_for LIKE 'muse_registered%'").fetchone()
+    unused = conn.execute(
+        "SELECT COUNT(*) FROM addresses a JOIN accounts ac ON ac.username=a.username "
+        "WHERE (a.used_for IS NULL OR a.used_for='') "
+        "AND COALESCE(ac.status,'') NOT IN ('deleted','bind_lost') "
+        "AND COALESCE(ac.forwarding_enabled,0)=1").fetchone()
+    return {"ok": True, "muse_registered": row[0] if row else 0,
+            "unused": unused[0] if unused else 0}
+
+
+@app.get("/api/addresses/{address}/usable")
+def api_address_usable(address: str):
+    """判断地址此刻能否当注册账号用：母箱活着 + 该地址收件箱为空 + 未被注册过。
+
+    2026-12-11 实测：共享母箱会被上游停转发（最新邮件停在几天前），挂在其下的
+    所有 duck 地址收件箱永远为空 —— 单看"空箱"会误判成可用，注册时必然 wait-otp
+    超时。所以可用性必须同时校验母箱最近有活信。读信失败时 usable=None（未知），
+    调用方应保留地址而不是判死。
+    """
+    conn = _db()
+    row = conn.execute(
+        "SELECT a.used_for, ac.email, COALESCE(ac.forwarding_enabled,0), COALESCE(ac.status,'') "
+        "FROM addresses a LEFT JOIN accounts ac ON ac.username=a.username "
+        "WHERE a.address=?", (address,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"地址不存在: {address}")
+    used_for, bind_email, fwd, acct_status = row[0] or "", row[1] or "", row[2], row[3] or ""
+    out = {"ok": True, "address": address, "bind_email": bind_email,
+           "used_for": used_for, "forwarding_enabled": bool(fwd), "acct_status": acct_status}
+    if used_for.startswith("muse_registered"):
+        out.update(usable=False, reason="already_registered")
+        return out
+    if not bind_email or not fwd or acct_status in ("deleted", "bind_lost"):
+        out.update(usable=False, reason="mailbox_dead")
+        return out
+    # 2026-12-12 主人指令（ddg 设计有问题就改）：别名自身也有寿命。
+    # 实测 4107 个真实收到过信的别名，创建→最后一封的中位寿命约 11 天，
+    # p99 13 天、max 18.6 天；11 月批次在 11-19 之后全线静默（DDG 仍报 active:true）。
+    # 母箱活着不代表这个别名的转发还活着——晚了就必 wait-otp 超时。
+    _created = conn.execute(
+        "SELECT created_at FROM addresses WHERE address=?", (address,)).fetchone()
+    if _created and _created[0]:
+        try:
+            import datetime as _dtc
+            _ca = _dtc.datetime.strptime(str(_created[0])[:19], "%Y-%m-%d %H:%M:%S")
+            _age_d = (_dtc.datetime.utcnow() - _ca).total_seconds() / 86400.0
+            out["address_age_d"] = round(_age_d, 1)
+            if _age_d > 11.0:
+                out.update(usable=False, reason="address_expired")
+                return out
+        except Exception:
+            pass
+    # 失败冷却：反复 wait-otp 超时的别名先歇一会，别让 worker 抢同一个
+    try:
+        _fc = conn.execute(
+            "SELECT COALESCE(fail_count,0), COALESCE(cooldown_until,0) "
+            "FROM addresses WHERE address=?", (address,)).fetchone()
+        if _fc:
+            out["fail_count"] = _fc[0]
+            if _fc[0] >= 3:
+                out.update(usable=False, reason="too_many_fails")
+                return out
+            if _fc[1] and _fc[1] > time.time():
+                out.update(usable=False, reason="cooling_down",
+                           cooldown_left_s=round(_fc[1] - time.time()))
+                return out
+    except Exception:
+        pass
+    # 母箱近期活信（按母箱缓存，避免同一箱下几十个地址各自翻页探测）
+    global _BOX_HEALTH, _BOX_HEALTH_LOCK
+    try:
+        with _BOX_HEALTH_LOCK:
+            cached = _BOX_HEALTH.get(bind_email)
+        if cached and time.time() - cached[0] < 1800:      # 30 分钟内复用
+            got, latest_ts, cached_hit = True, cached[1], True
+        else:
+            got, latest_ts = _probe_box_latest(bind_email)
+            cached_hit = False
+            if got:
+                with _BOX_HEALTH_LOCK:
+                    _BOX_HEALTH[bind_email] = (time.time(), latest_ts)
+        out["box_cache"] = cached_hit
+        if not got:
+            out.update(usable=None, reason="mailbox_unreadable")
+            return out
+        if latest_ts is None:
+            out.update(usable=False, reason="mailbox_stale")
+            return out
+        age = time.time() - latest_ts
+        out["mailbox_last_mail_age_h"] = round(age / 3600.0, 1)
+        if age > 24 * 3600:      # 24h 内没有新信 → 判定该母箱停止转发
+            out.update(usable=False, reason="mailbox_stale")
+            return out
+        ib = _api_inbox_impl(address)
+        n = len((ib or {}).get("mails") or [])
+        out["inbox_mails"] = n
+        if n:
+            out.update(usable=False, reason="inbox_not_clean")
+            return out
+        out.update(usable=True, reason="ok")
+        return out
+    except HTTPException:
+        raise
+    except Exception as e:
+        out.update(usable=None, reason="probe_error:%s" % type(e).__name__)
+        return out
+
+
+_BOX_HEALTH = {}
+_BOX_HEALTH_LOCK = __import__("threading").Lock()
+
+
+def _probe_box_latest(bind_email):
+    """查母箱最新一封邮件的时间戳，返回 (got, latest_ts)。
+
+    got=False 表示所有出口都失败（读不到，不能判死）；
+    got=True 且 latest_ts=None 表示母箱确实一封邮件都没有。
+    """
+    import requests as _rq
+    cfg2 = load_config()
+    url2 = str(cfg2.get("cf_api_url") or "").rstrip("/")
+    tok2 = str(cfg2.get("cf_admin_token") or "")
+    exits = _cf_exits(cfg2)
+    for ex in exits:
+        s2 = _rq.Session()
+        if ex:
+            s2.proxies = {"http": ex, "https": ex}
+        try:
+            rr = s2.get(url2 + "/admin/mails",
+                        params={"limit": 5, "offset": 0, "address": bind_email},
+                        headers={"x-admin-auth": tok2}, timeout=20)
+            if rr.status_code != 200:
+                continue
+            res2 = (rr.json() or {}).get("results") or []
+            if not res2:
+                return True, None
+            best = None
+            for m2 in res2:
+                ca = str(m2.get("created_at") or "")[:19]
+                try:
+                    import datetime as _d2
+                    ts2 = _d2.datetime.strptime(ca, "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=_d2.timezone.utc).timestamp()
+                    best = ts2 if best is None else max(best, ts2)
+                except Exception:
+                    pass
+            return True, best
+        except Exception:
+            continue
+        finally:
+            s2.close()
+    return False, None
 
 
 @app.get("/api/extracted")
@@ -2729,17 +3236,19 @@ class ProdReq(BaseModel):
 
 @app.post("/api/prod")
 def api_prod_set(req: ProdReq):
-    cfg = load_config()
-    if req.prod_enabled is not None:
-        cfg["prod_enabled"] = req.prod_enabled
-    if req.prod_interval is not None:
-        cfg["prod_interval"] = max(0.1, req.prod_interval)
-    if req.prod_count is not None:
-        cfg["prod_count"] = max(1, req.prod_count)
-    # 开启时：1 分钟后产出第一批，之后按间隔周期产
-    if cfg.get("prod_enabled") and (not cfg.get("prod_next_at") or req.prod_enabled):
-        cfg["prod_next_at"] = time.time() + 60
-    save_config(cfg)
+    # 2026-10-09（组2 qd-5）：读-改-写整体加 CONFIG_LOCK，防并发请求丢更新
+    with CONFIG_LOCK:
+        cfg = load_config()
+        if req.prod_enabled is not None:
+            cfg["prod_enabled"] = req.prod_enabled
+        if req.prod_interval is not None:
+            cfg["prod_interval"] = max(0.1, min(float(req.prod_interval), 168))   # 小时，上限 7 天
+        if req.prod_count is not None:
+            cfg["prod_count"] = max(1, min(int(req.prod_count), 1000))
+        # 开启时：1 分钟后产出第一批，之后按间隔周期产
+        if cfg.get("prod_enabled") and (not cfg.get("prod_next_at") or req.prod_enabled):
+            cfg["prod_next_at"] = time.time() + 60
+        save_config(cfg)
     return {"ok": True, "config": _redact_config(cfg)}
 
 
@@ -2751,14 +3260,17 @@ def api_prod_run():
         if PROD_STATE["running"]:
             return {"ok": False, "msg": "产号进行中"}
         PROD_STATE["running"] = True
-    cnt = max(1, int(cfg.get("prod_count", 30) or 30))
+    cnt = max(1, min(int(cfg.get("prod_count", 30) or 30), 1000))
     try:
         res = _do_produce(cnt)
-        PROD_STATE["last_at"] = time.time()
-        PROD_STATE["last_result"] = f"产号 {res['ok']} 个，未用 {_unused_count()}"
+        # 2026-10-09（组2 qd-5）：状态位写统一进 PROD_LOCK
+        with PROD_LOCK:
+            PROD_STATE["last_at"] = time.time()
+            PROD_STATE["last_result"] = f"产号 {res['ok']} 个，未用 {_unused_count()}"
         return {"ok": True, "log": res["log"]}
     finally:
-        PROD_STATE["running"] = False
+        with PROD_LOCK:
+            PROD_STATE["running"] = False
 
 
 @app.get("/api/supply")
@@ -2782,14 +3294,23 @@ class SupplyReq(BaseModel):
 
 @app.post("/api/supply")
 def api_supply_set(req: SupplyReq):
-    cfg = load_config()
-    for k in ("auto_supply", "supply_min", "supply_target", "supply_interval"):
-        v = getattr(req, k, None)
-        if v is not None:
-            if k == "supply_interval":
-                v = max(0.1, float(v))  # 防 0/负值导致 _supply_loop 忙转
-            cfg[k] = v
-    save_config(cfg)
+    # 2026-10-09（组2 qd-5）：读-改-写整体加 CONFIG_LOCK，防并发丢更新
+    with CONFIG_LOCK:
+        cfg = load_config()
+        for k in ("auto_supply", "supply_min", "supply_target", "supply_interval"):
+            v = getattr(req, k, None)
+            if v is not None:
+                if k == "supply_interval":
+                    v = max(0.1, float(v))   # 防 0/负值导致 _supply_loop 忙转
+                elif k == "supply_min":
+                    v = max(0, int(v))
+                elif k == "supply_target":
+                    v = max(0, int(v))
+                cfg[k] = v
+        # 2026-10-09（组2 qd-5）：min<=target 一致性兜底（防负值/倒挂导致无限补货）
+        if int(cfg.get("supply_min", 0) or 0) > int(cfg.get("supply_target", 0) or 0):
+            cfg["supply_target"] = cfg["supply_min"]
+        save_config(cfg)
     return {"ok": True, "config": _redact_config(cfg)}
 
 
@@ -2839,14 +3360,15 @@ def api_proxies_add(req: ProxiesAddReq):
 @app.delete("/api/proxies")
 def api_proxies_delete(url: str):
     # 2026-09-27: 不存在返回 404（避免前端假成功）
-    cfg = load_config()
-    before = len([p for p in cfg.get("proxies") or []
-                  if isinstance(p, dict) and p.get("url") == url])
-    if before == 0:
-        raise HTTPException(404, f"代理不存在: {url}")
-    cfg["proxies"] = [p for p in cfg.get("proxies") or []
-                      if isinstance(p, str) or p.get("url") != url]
-    save_config(cfg)
+    with CONFIG_LOCK:   # 2026-10-09（组2 qd-5）：读-改-写整体加锁，防并发丢更新
+        cfg = load_config()
+        before = len([p for p in cfg.get("proxies") or []
+                      if isinstance(p, dict) and p.get("url") == url])
+        if before == 0:
+            raise HTTPException(404, f"代理不存在: {url}")
+        cfg["proxies"] = [p for p in cfg.get("proxies") or []
+                          if isinstance(p, str) or p.get("url") != url]
+        save_config(cfg)
     return {"ok": True, "deleted": before}
 
 

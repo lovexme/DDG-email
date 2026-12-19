@@ -11,40 +11,53 @@
     python3 verify_forwarding.py --all               # 验证所有未打标母号
     python3 verify_forwarding.py --all --workers 4   # 并发批量
 
-环境变量: SMTP163_AUTH 必填（163 授权码），SMTP163_FROM 可选(默认 13486580032@163.com)
+环境变量: SMTP163_AUTH 必填（163 授权码），SMTP163_FROM 可选(默认 your-163-account@163.com，需替换为实际发信账号)
 """
 import os
 import re
 import sys
 import time
+import json
 import imaplib
 import smtplib
 import sqlite3
 import ssl
 import threading
+from datetime import datetime
 from email.utils import parsedate_to_datetime, parseaddr
 import email as _email
 
-sys.path.insert(0, '/root/duck_pool')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import duck_pool
 
-DB = '/root/duck_pool/duck_pool.db'
-PROXIES = [f"socks5h://127.0.0.1:{p}" for p in range(1080, 1090)]
+DB = os.environ.get("DUCK_DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_pool.db"))
+# DDG 需走低风险出口；数据中心 IP 会被 DDG 限号
+PROXIES = [x.strip() for x in os.environ.get("DUCK_PROXIES", "socks5h://127.0.0.1:1081").split(",") if x.strip()]
 KEYWORD = "[ddg-fwd-verify]"
-WAIT = 45          # 发信后等转发到达的秒数
-TIMEOUT = 60       # 读信超时
+WAIT = 120         # 发信后等转发到达的秒数（163 投递延迟实测约 2 分钟 + DDG 转发）
+TIMEOUT = 240      # 读信超时（总预算：等待 + 轮询）
 
-SMTP_FROM = os.environ.get("SMTP163_FROM", "13486580032@163.com")
+SMTP_FROM = os.environ.get("SMTP163_FROM", "sender@example.com")
 SMTP_AUTH = os.environ.get("SMTP163_AUTH", "").strip()
-if not SMTP_AUTH:
-    # 面板任务运行时无 env：从 duck_webui.json 读（与 CF/代理配置同源）
+
+
+def _load_smtp_config():
+    """面板任务运行时无 env：从 duck_webui.json 读（与 CF/代理配置同源）。"""
+    global SMTP_FROM, SMTP_AUTH
+    env_auth = os.environ.get("SMTP163_AUTH", "").strip()
+    env_from = os.environ.get("SMTP163_FROM", "").strip()
     try:
-        import json as _json
-        _cfg = _json.load(open("/root/duck_pool/duck_webui.json"))
-        SMTP_AUTH = str(_cfg.get("smtp163_auth", "") or "").strip()
-        SMTP_FROM = str(_cfg.get("smtp163_from") or SMTP_FROM).strip()
-    except Exception:
-        pass
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "duck_webui.json")) as f:
+            cfg = json.load(f)
+        SMTP_AUTH = env_auth or str(cfg.get("smtp163_auth", "") or "").strip()
+        SMTP_FROM = env_from or str(cfg.get("smtp163_from") or "sender@example.com").strip()
+    except (OSError, json.JSONDecodeError) as e:
+        SMTP_AUTH = env_auth
+        SMTP_FROM = env_from or "sender@example.com"
+        print(f"读取 SMTP 配置失败: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+_load_smtp_config()
 
 
 def _load_account(username: str):
@@ -62,11 +75,10 @@ def _outlook_creds(bind_email: str) -> tuple:
     base_local = local.split("+")[0]
     base = f"{base_local}@{bind_email.split('@')[-1]}"
     conn = sqlite3.connect(DB)
-    if base_local == local:
-        r2 = conn.execute(
-            "SELECT base_email FROM outlook_aliases WHERE alias_email=?", (bind_email,)).fetchone()
-        if r2 and r2[0]:
-            base = r2[0]
+    r2 = conn.execute(
+        "SELECT base_email FROM outlook_aliases WHERE alias_email=?", (bind_email,)).fetchone()
+    if r2 and r2[0]:
+        base = r2[0]
     row = conn.execute(
         "SELECT client_id, refresh_token FROM outlook_accounts WHERE email=?", (base,)).fetchone()
     conn.close()
@@ -74,17 +86,67 @@ def _outlook_creds(bind_email: str) -> tuple:
 
 
 def _outlook_find_keyword(bind_email: str, creds: tuple, keyword: str,
-                          after_ts: float, timeout: int = 60) -> bool:
-    """IMAP XOAUTH2 读绑定箱 INBOX+Junk，找主题含 keyword 且 Date>=after_ts 的新信。"""
+                          after_ts: float, timeout: int = 120):
+    """Graph 优先读绑定箱（inbox+junkemail，hotmail consumer 的 IMAP XOAUTH2 会被拒），失败回退 IMAP。"""
     if not creds:
-        return False
+        return None
     client_id, refresh = creds
     if not client_id or not refresh:
-        return False
+        return None
     deadline = time.time() + timeout
+    had_error = False
+    # 1) Graph 通道（实测 hotmail consumer 可用，能扫 junkemail）
+    # 2026-10-09（组2 模型验证）：Graph 段错误不污染三态判定（graph_failed 只控制
+    # 是否提前回退 IMAP）；只有 IMAP 最终通道错误才返回 None（未知），
+    # 否则 IMAP 正常读完无结果 = 确定性「未启用」
+    try:
+        import urllib.request, urllib.parse
+        gdata = duck_pool._outlook_refresh_access_token(refresh, client_id, duck_pool.OUTLOOK_GRAPH_SCOPE)
+        gat = gdata.get("access_token") if isinstance(gdata, dict) else None
+        rot = gdata.get("refresh_token") if isinstance(gdata, dict) else None
+        if rot and rot != refresh:
+            conn = sqlite3.connect(DB)
+            try:
+                conn.execute("UPDATE outlook_accounts SET refresh_token=? WHERE refresh_token=?", (rot, refresh))
+                conn.commit()
+            finally:
+                conn.close()
+            refresh = rot
+        while gat and time.time() < deadline:
+            graph_failed = False
+            for folder in ("inbox", "junkemail"):
+                try:
+                    params = urllib.parse.urlencode({
+                        "$top": "15", "$orderby": "receivedDateTime DESC",
+                        "$select": "id,subject,from,receivedDateTime"})
+                    req = urllib.request.Request(
+                        f"https://graph.microsoft.com/v1.0/me/mailFolders/{folder}/messages?{params}",
+                        headers={"Authorization": f"Bearer {gat}"})
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        msgs = json.loads(r.read().decode()).get("value") or []
+                    for m in msgs:
+                        subj = str(m.get("subject") or "")
+                        if keyword not in subj:
+                            continue
+                        try:
+                            ts = datetime.fromisoformat(
+                                (m.get("receivedDateTime") or "").replace("Z", "+00:00")).timestamp()
+                        except Exception:
+                            continue
+                        if ts >= after_ts - 5:
+                            return True
+                except Exception:
+                    graph_failed = True
+                    continue
+            if graph_failed:
+                break
+            time.sleep(5)
+    except Exception:
+        pass
+    # 2) IMAP 回退（原逻辑）
     cached_token, cached_at, cached_refresh = "", 0.0, refresh
-    M = None
     while time.time() < deadline:
+        M = None
         try:
             if not cached_token or time.time() - cached_at > 2900:
                 data = duck_pool._outlook_refresh_access_token(
@@ -92,6 +154,12 @@ def _outlook_find_keyword(bind_email: str, creds: tuple, keyword: str,
                 cached_token, cached_at = data["access_token"], time.time()
                 rot = data.get("refresh_token") or cached_refresh
                 if rot != cached_refresh:
+                    conn = sqlite3.connect(DB)
+                    try:
+                        conn.execute("UPDATE outlook_accounts SET refresh_token=? WHERE refresh_token=?", (rot, cached_refresh))
+                        conn.commit()
+                    finally:
+                        conn.close()
                     cached_refresh = rot
             for host in duck_pool.OUTLOOK_IMAP_SERVERS:
                 try:
@@ -100,10 +168,12 @@ def _outlook_find_keyword(bind_email: str, creds: tuple, keyword: str,
                     M.authenticate("XOAUTH2", lambda _: auth.encode())
                     break
                 except Exception:
-                    try:
-                        M.logout()
-                    except Exception:
-                        pass
+                    had_error = True
+                    if M:
+                        try:
+                            M.logout()
+                        except Exception:
+                            pass
                     M = None
             if not M:
                 time.sleep(5)
@@ -114,6 +184,7 @@ def _outlook_find_keyword(bind_email: str, creds: tuple, keyword: str,
                         continue
                     ids = M.search(None, "ALL")[1][0].split()
                 except Exception:
+                    had_error = True
                     continue
                 for mid in reversed(ids[-15:]):
                     try:
@@ -129,17 +200,23 @@ def _outlook_find_keyword(bind_email: str, creds: tuple, keyword: str,
                         if ts >= after_ts - 5:
                             return True
                     except Exception:
+                        had_error = True
                         continue
-            M.logout()
-            M = None
         except Exception:
-            pass
+            had_error = True
+        finally:
+            if M:
+                try:
+                    M.logout()
+                except Exception:
+                    pass
         time.sleep(4)
-    return False
+    return None if had_error else False
 
 
 def verify_one(username: str, verbose: bool = True) -> dict:
     """验证单个母号转发是否启用。返回 {username, enabled, detail}。"""
+    _load_smtp_config()
     row = _load_account(username)
     if not row:
         return {"username": username, "enabled": False, "detail": "账号不存在"}
@@ -150,14 +227,34 @@ def verify_one(username: str, verbose: bool = True) -> dict:
         return {"username": username, "enabled": False, "detail": "缺 SMTP163_AUTH"}
     if not at:
         return {"username": username, "enabled": False, "detail": "无 access_token"}
+    if not PROXIES:
+        return {"username": username, "enabled": False, "detail": "无 DUCK_PROXIES"}
+    creds = _outlook_creds(bind_email)
+    if not creds or not creds[0] or not creds[1]:
+        return {"username": username, "enabled": False, "detail": "无绑定邮箱凭据"}
 
     # 1) 产测试子号
     http = duck_pool._HTTP(PROXIES[threading.get_ident() % len(PROXIES)], imp=(fp or None))
-    code, d = duck_pool.api_generate_address(http, at)
-    http.close()
-    if code != 201 or not d.get("address"):
+    try:
+        code, d = duck_pool.api_generate_address(http, at)
+    finally:
+        http.close()
+    if code != 201 or not isinstance(d, dict) or not d.get("address"):
         return {"username": username, "enabled": False, "detail": f"产号失败 {code} {str(d)[:80]}"}
     test_addr = d["address"] + "@duck.com"
+    conn = sqlite3.connect(DB, timeout=30)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        cur = conn.execute(
+            "UPDATE addresses SET used_for='verify-fwd', remark=? "
+            "WHERE (address=? OR address=?) AND (used_for IS NULL OR used_for='')",
+            (username, test_addr, d["address"]))
+        conn.commit()
+        if not cur.rowcount:
+            return {"username": username, "enabled": False, "detail": "测试子号打标失败", "test_addr": test_addr}
+    finally:
+        conn.close()
 
     # 2) 163 发测试信
     msg_id = time.strftime("%Y%m%d%H%M%S%f")
@@ -180,35 +277,64 @@ def verify_one(username: str, verbose: bool = True) -> dict:
     # 3) 等转发 + 读绑定箱
     sent_ts = time.time()
     time.sleep(WAIT)
-    creds = _outlook_creds(bind_email)
-    ok = _outlook_find_keyword(bind_email, creds, KEYWORD, sent_ts, timeout=TIMEOUT - WAIT)
+    ok = _outlook_find_keyword(bind_email, creds, subject, sent_ts, timeout=TIMEOUT - WAIT)
 
     # 4) 打标
-    conn = sqlite3.connect(DB)
     if ok:
-        conn.execute("UPDATE accounts SET forwarding_enabled=1 WHERE username=?", (username,))
-    conn.commit()
-    conn.close()
-    # 测试子号标记（防重复测试/防误提）
-    conn = sqlite3.connect(DB)
-    conn.execute(
-        "UPDATE addresses SET used_for='verify-fwd', remark=? WHERE address=? AND (used_for IS NULL OR used_for='')",
-        (username, test_addr))
-    conn.commit()
-    conn.close()
-    detail = "✅ 转发已启用（测试信到达绑定箱）" if ok else "❌ 未启用（45s 内绑定箱无转发信）"
+        conn = sqlite3.connect(DB, timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("UPDATE accounts SET forwarding_enabled=1 WHERE username=?", (username,))
+            conn.commit()
+        finally:
+            conn.close()
+    if ok is True:
+        detail = "✅ 转发已启用（测试信到达绑定箱）"
+    elif ok is False:
+        detail = "❌ 未启用（绑定箱无转发信）"
+    else:
+        detail = "⚠️ 未知（绑定箱读取失败）"
     if verbose:
         print(f"[{username}] {test_addr} -> {detail}")
-    return {"username": username, "enabled": ok, "detail": detail, "test_addr": test_addr}
+    return {"username": username, "enabled": ok is True, "detail": detail, "test_addr": test_addr}
 
 
 def main():
     args = sys.argv[1:]
     if "--all" in args:
-        conn = sqlite3.connect(DB)
+        conn = sqlite3.connect(DB, timeout=30)
+        conn.execute("PRAGMA busy_timeout=30000")
+        # 2026-10-09（组2 模型验证）：回收超时 1h 的旧 verifying claim（进程崩溃残留，
+        # 否则该母号被永久跳过）；claim 尾部是 time_ns，据此判龄
+        try:
+            for u, st in conn.execute(
+                    "SELECT username, status FROM accounts WHERE status LIKE 'verifying:%'").fetchall():
+                try:
+                    ns = int(st.rsplit(':', 1)[1])
+                    if time.time() - ns / 1e9 > 3600:
+                        conn.execute("UPDATE accounts SET status='' WHERE username=? AND status=?", (u, st))
+                except (ValueError, IndexError):
+                    continue
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            print(f"[--all] 回收旧 claim 失败: {e}", file=sys.stderr)
+        # 原子抢占：以本次运行专属状态标记领取，避免并发任务互相取到对方的 verifying 账号。
+        claim = f"verifying:{os.getpid()}:{time.time_ns()}"
+        try:
+            conn.execute(
+                "UPDATE accounts SET status=? "
+                "WHERE COALESCE(forwarding_enabled,0)=0 "
+                "AND access_token IS NOT NULL AND access_token!='' "
+                "AND COALESCE(status,'') NOT LIKE 'verifying%' "
+                "AND COALESCE(status,'') NOT IN ('deleted','bind_lost')", (claim,))
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            print(f"[--all] claim 失败: {e}", file=sys.stderr)
         rows = conn.execute(
-            "SELECT username FROM accounts WHERE COALESCE(forwarding_enabled,0)=0 "
-            "AND access_token IS NOT NULL AND access_token!=''").fetchall()
+            "SELECT username FROM accounts WHERE status=?", (claim,)).fetchall()
         conn.close()
         targets = [r[0] for r in rows]
         workers = 1
@@ -220,13 +346,32 @@ def main():
         results = []
         lock = threading.Lock()
 
+        def _restore(u):
+            c2 = None
+            try:
+                c2 = sqlite3.connect(DB)
+                c2.execute("UPDATE accounts SET status='' WHERE username=? AND status=?", (u, claim))
+                c2.commit()
+            except Exception:
+                pass
+            finally:
+                if c2:
+                    c2.close()
+
         def _work():
             while True:
                 with lock:
                     if not pool:
                         return
                     u = pool.pop(0)
-                results.append(verify_one(u))
+                try:
+                    r = verify_one(u)
+                except Exception as e:
+                    r = {"username": u, "enabled": False, "detail": f"验证异常 {type(e).__name__}: {e}"}
+                finally:
+                    _restore(u)
+                with lock:
+                    results.append(r)
 
         ths = [threading.Thread(target=_work) for _ in range(workers)]
         for t in ths:

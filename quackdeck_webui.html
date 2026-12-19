@@ -481,6 +481,34 @@ table.tb{font-size:12.5px}
   .kpis{grid-template-columns:repeat(2,1fr)}
 }
 
+/* ═══ QuackDeck v4.1 · gemini 优化（2026-10-08，暗色适配）═══ */
+/* 状态标签：复古印戳（等宽大写+边框+墨压感） */
+.tag{font:700 11px var(--mono);letter-spacing:.5px;text-transform:uppercase;background:transparent;border:1px solid var(--line2);color:var(--dim);padding:1px 7px;border-radius:2px;box-shadow:1px 1px 0 var(--line2)}
+.tag.ok{color:var(--ok);border-color:rgba(124,201,111,.55);box-shadow:1px 1px 0 rgba(124,201,111,.3)}
+.tag.err{color:var(--bad);border-color:rgba(224,106,95,.55);box-shadow:1px 1px 0 rgba(224,106,95,.3)}
+.tag.warn{color:var(--warn);border-color:rgba(245,181,68,.55);box-shadow:1px 1px 0 rgba(245,181,68,.3)}
+.tag.run{color:var(--sky);border-color:rgba(110,194,245,.55);box-shadow:1px 1px 0 rgba(110,194,245,.3)}
+.tag.free{color:var(--ok);border-color:rgba(124,201,111,.55)}
+.tag.used{color:var(--faint);border-color:var(--line2)}
+/* 统计卡：刻度盘数字 */
+.tstats{border:1px solid var(--line2)}
+.tstat b{font-family:var(--mono);font-size:26px;font-weight:700;letter-spacing:.5px}
+.tstat span{font:10px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+/* 表格：账本密度 */
+.page table{font-size:12.5px;border-collapse:collapse}
+.page table th{font:700 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);border-bottom:1px solid var(--line2);padding:6px 8px;text-align:left}
+.page table td{border-bottom:1px dashed var(--line);padding:5px 8px;vertical-align:middle}
+.page table tr:hover td{background:var(--bg3)}
+/* 终端回显/命令块 */
+.qk-term{background:var(--bg3);border:1px solid var(--line2);border-left:3px solid var(--lime);font:12px/1.6 var(--mono);color:var(--dim);padding:8px 12px;max-height:130px;overflow-y:auto}
+.qk-term .cmd-prefix{color:var(--lime);font-weight:700;user-select:none}
+/* 抽屉：硬边缘切分 */
+.drawer{box-shadow:-6px 0 0 rgba(0,0,0,.25)}
+/* SYNC 心跳指示 */
+.qk-sync{display:inline-flex;align-items:center;gap:6px;font:11px var(--mono);color:var(--faint);margin-left:auto;cursor:default}
+.qk-sync-dot{width:7px;height:7px;border-radius:50%;background:var(--lime);opacity:.25;transition:opacity .2s}
+.qk-sync-dot.on{opacity:1;box-shadow:0 0 6px var(--lime)}
+
 </style>
 </head>
 <body>
@@ -1859,9 +1887,8 @@ setTimeout(olkAliasRefresh, 1500);
   const qkClearAddr = async () => {
     const n = (typeof addrState !== 'undefined' && addrState.total) || document.querySelectorAll('#addrBody tr').length || 0;
     if (!confirm(`危险操作：不可恢复，将删除全部 ${n} 个子号。确认继续？`)) return;
-    const ck = prompt('输入清空密钥 (X-Clear-Key)：') || '';
-    if (!ck) { toast('未输入密钥，已取消'); return; }
-    const d = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json','X-Clear-Key':ck}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    const resp = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})});
+    const d = await resp.json().catch(()=>({ok:false, detail:'HTTP ' + resp.status}));
     if (!d.ok) { toast('清空子号失败: ' + (d.detail || d.text || '')); return; }
     toast(`已清空全部 ${d.cleared || 0} 个子号`);
     if (typeof loadAddr === 'function') loadAddr();
@@ -1870,9 +1897,8 @@ setTimeout(olkAliasRefresh, 1500);
   const qkClearAcct = async () => {
     const n = (typeof acctState !== 'undefined' && acctState.total) || document.querySelectorAll('#acctBody tr').length || 0;
     if (!confirm(`将删除全部 ${n} 个母号及其全部子号，不可恢复。确认继续？`)) return;
-    const ck = prompt('输入清空密钥 (X-Clear-Key)：') || '';
-    if (!ck) { toast('未输入密钥，已取消'); return; }
-    const d = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json','X-Clear-Key':ck}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    const resp2 = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})});
+    const d = await resp2.json().catch(()=>({ok:false, detail:'HTTP ' + resp2.status}));
     if (!d.ok) { toast('清空母号失败: ' + (d.detail || d.text || '')); return; }
     toast(`已清空 ${d.accounts || 0} 个母号及 ${d.addresses || 0} 个子号`);
     if (typeof loadAccts === 'function') loadAccts();
@@ -1913,11 +1939,18 @@ setTimeout(olkAliasRefresh, 1500);
     if (usedFor.startsWith('gpt')) return '<span class="ov-st used">GPT</span>';
     return '<span class="ov-st used">已用</span>';
   };
+  /* 2026-10-09（组2 merge）：带超时的 fetch——挂起时 AbortController 兜底，
+     防 fetch 永不返回导致 __ovLoading 永久 true、概览停止刷新 */
+  const qkFetch = (url, ms) => {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms || 8000);
+    return fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(t));
+  };
   const loadOverview = () => {
     if (!$('ovTodayExt')) return;
     if (window.__ovLoading) return;   // inFlight 防重叠请求
     window.__ovLoading = true;
-    fetch('/api/overview').then(r => {
+    qkFetch('/api/overview', 8000).then(r => {
       if (!r.ok) throw new Error('overview ' + r.status);
       return r.json();
     }).then(d => {
@@ -1946,7 +1979,7 @@ setTimeout(olkAliasRefresh, 1500);
         }));
       }
     }).catch(()=>{}).then(() => { window.__ovLoading = false; }, () => { window.__ovLoading = false; });
-    fetch('/api/tasks').then(r => {
+    qkFetch('/api/tasks', 8000).then(r => {
       if (!r.ok) throw new Error('tasks ' + r.status);
       return r.json();
     }).then(d => {
@@ -2077,7 +2110,7 @@ setTimeout(olkAliasRefresh, 1500);
             <span class="qk-date">${_esc(date)}</span>
           </div>
           <div class="qk-subj">${otp ? `<span class="qk-otptag">${_esc(otp)}</span>` : ''}${_esc(subject)}</div>
-          <div class="qk-prev">${_esc(body).slice(0, 160)}</div>
+          <div class="qk-prev">${_esc(body.slice(0, 160))}</div>
         </div>
       </div>`;
     }).join('');
@@ -2138,7 +2171,7 @@ setTimeout(olkAliasRefresh, 1500);
             navigator.clipboard.writeText(b.dataset.copy).then(() => {
               const lbl = b.dataset.lbl;
               b.innerHTML = `<span class="qk-copylbl">${lbl}</span>已复制 ✓`;
-              setTimeout(() => { b.innerHTML = `<span class="qk-copylbl">${lbl}</span>${b.dataset.copy} ⧉`; }, 1200);
+              setTimeout(() => { b.innerHTML = `<span class="qk-copylbl">${lbl}</span>${_esc(b.dataset.copy)} ⧉`; }, 1200);
             });
           }));
           dm.appendChild(row);
@@ -2279,6 +2312,22 @@ setTimeout(olkAliasRefresh, 1500);
   window.addEventListener('load', () => { sync(); bindTotal(); injectClearButtons(); });
   document.addEventListener('DOMContentLoaded', injectClearButtons);
   setInterval(injectClearButtons, 2000);
+})();
+
+/* ── SYNC 心跳指示（gemini 优化，v4.1）── */
+(function(){
+  try {
+    const tb = document.querySelector('.topbar');
+    if (!tb) return;
+    const el = document.createElement('span');
+    el.className = 'qk-sync';
+    el.innerHTML = '<span class="qk-sync-dot"></span><span class="qk-sync-t">SYNC 5s</span>';
+    tb.appendChild(el);
+    setInterval(() => {
+      const d = el.querySelector('.qk-sync-dot');
+      if (d) { d.classList.remove('on'); void d.offsetWidth; d.classList.add('on'); }
+    }, 5000);
+  } catch (e) { /* 心跳失败不影响主流程 */ }
 })();
 </script>
 </body>

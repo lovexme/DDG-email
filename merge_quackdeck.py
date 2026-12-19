@@ -8,19 +8,29 @@ QuackDeck 合体版 v4：A 方案视觉外壳 + 生产全功能
 - script 末尾追加 quackKpi 增强 JS（独立命名空间，不碰生产函数）
 产出：quackdeck_webui.html
 """
+import os
 import re
 
 SRC = 'duck_webui.html'
 OUT = 'quackdeck_webui.html'
 
-src = open(SRC).read()
-body = re.search(r'<body>(.*)</body>', src, re.S).group(1)
-prod_css = re.search(r'<style>(.*?)</style>', src, re.S).group(1)
+# 2026-10-09（组2 merge）：with + utf-8 显式编码（防 GBK locale 乱码/句柄泄漏）+
+# 结构锚点保护（找不到 <body>/<style> 直接报错退出，不抛晦涩 AttributeError）
+with open(SRC, encoding='utf-8') as f:
+    src = f.read()
+body_m = re.search(r'<body>(.*)</body>', src, re.S)
+style_m = re.search(r'<style>(.*?)</style>', src, re.S)
+if not body_m or not style_m:
+    raise SystemExit('merge: 源 HTML 缺少 <body> 或 <style>，结构异常，中止生成')
+body = body_m.group(1)
+prod_css = style_m.group(1)
 
 # ── 1. 侧栏替换：A 方案完整分组导航（概览/母号池/子号池/绑定邮箱/提号出口 + TOOLS + SYSTEM）
 #    全部用 .tab data-p 映射到生产页面（pool/accounts/mailbox/tasks/config），不破坏生产 JS 切换机制
 old_side_start = body.find('<aside class="side"')
 old_side_end = body.find('</aside>') + len('</aside>')
+if old_side_start < 0 or old_side_end <= old_side_start:
+    raise SystemExit('merge: 源 HTML 未找到 <aside class="side">，侧栏替换中止')
 new_side = '''<aside class="side" ondblclick="closeSidebar()">
   <div class="sgroup">MAIN</div>
   <ul class="nav">
@@ -48,6 +58,8 @@ body = body[:old_side_start] + new_side + body[old_side_end:]
 # ── 1b. 顶栏横幅 topnav（A 方案：概览/母号/子号/绑定邮箱/提号/收件箱/任务）──
 old_topbar_start = body.find('<header class="topbar">')
 old_topbar_end = body.find('</header>') + len('</header>')
+if old_topbar_start < 0 or old_topbar_end <= old_topbar_start:
+    raise SystemExit('merge: 源 HTML 未找到 <header class="topbar">，顶栏替换中止')
 new_topbar = '''<header class="topbar">
   <button class="btn sm menu-btn" onclick="toggleSidebar()" aria-label="菜单">☰</button>
   <div class="brand"><span class="dot"></span>QuackDeck<small>DUCK MAIL OPS</small></div>
@@ -399,6 +411,34 @@ table.tb{font-size:12.5px}
   .frow input[type=text],.frow input[type=number],.frow input[type=password],.frow select,.frow textarea{max-width:100%}
   .kpis{grid-template-columns:repeat(2,1fr)}
 }
+
+/* ═══ QuackDeck v4.1 · gemini 优化（2026-10-08，暗色适配）═══ */
+/* 状态标签：复古印戳（等宽大写+边框+墨压感） */
+.tag{font:700 11px var(--mono);letter-spacing:.5px;text-transform:uppercase;background:transparent;border:1px solid var(--line2);color:var(--dim);padding:1px 7px;border-radius:2px;box-shadow:1px 1px 0 var(--line2)}
+.tag.ok{color:var(--ok);border-color:rgba(124,201,111,.55);box-shadow:1px 1px 0 rgba(124,201,111,.3)}
+.tag.err{color:var(--bad);border-color:rgba(224,106,95,.55);box-shadow:1px 1px 0 rgba(224,106,95,.3)}
+.tag.warn{color:var(--warn);border-color:rgba(245,181,68,.55);box-shadow:1px 1px 0 rgba(245,181,68,.3)}
+.tag.run{color:var(--sky);border-color:rgba(110,194,245,.55);box-shadow:1px 1px 0 rgba(110,194,245,.3)}
+.tag.free{color:var(--ok);border-color:rgba(124,201,111,.55)}
+.tag.used{color:var(--faint);border-color:var(--line2)}
+/* 统计卡：刻度盘数字 */
+.tstats{border:1px solid var(--line2)}
+.tstat b{font-family:var(--mono);font-size:26px;font-weight:700;letter-spacing:.5px}
+.tstat span{font:10px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+/* 表格：账本密度 */
+.page table{font-size:12.5px;border-collapse:collapse}
+.page table th{font:700 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--dim);border-bottom:1px solid var(--line2);padding:6px 8px;text-align:left}
+.page table td{border-bottom:1px dashed var(--line);padding:5px 8px;vertical-align:middle}
+.page table tr:hover td{background:var(--bg3)}
+/* 终端回显/命令块 */
+.qk-term{background:var(--bg3);border:1px solid var(--line2);border-left:3px solid var(--lime);font:12px/1.6 var(--mono);color:var(--dim);padding:8px 12px;max-height:130px;overflow-y:auto}
+.qk-term .cmd-prefix{color:var(--lime);font-weight:700;user-select:none}
+/* 抽屉：硬边缘切分 */
+.drawer{box-shadow:-6px 0 0 rgba(0,0,0,.25)}
+/* SYNC 心跳指示 */
+.qk-sync{display:inline-flex;align-items:center;gap:6px;font:11px var(--mono);color:var(--faint);margin-left:auto;cursor:default}
+.qk-sync-dot{width:7px;height:7px;border-radius:50%;background:var(--lime);opacity:.25;transition:opacity .2s}
+.qk-sync-dot.on{opacity:1;box-shadow:0 0 6px var(--lime)}
 '''
 new_css = prod_css + quack_theme
 
@@ -407,7 +447,8 @@ html = src
 # 把修改后的 body 写回（body 变量已完成侧栏/KPI 替换）
 html = html.replace(re.search(r'<body>(.*)</body>', src, re.S).group(1), body, 1)
 html = html.replace('<title>DDG 邮箱池 · 档案工作台</title>', '<title>QuackDeck · DDG 邮箱池控制台</title>', 1)
-html = re.sub(r'<style>.*?</style>', f'<style>{new_css}\n</style>', html, count=1, flags=re.S)
+# 2026-10-09（组2 merge）：用 lambda 做替换，防 CSS 内反斜杠被 re 当转义/组引用改写
+html = re.sub(r'<style>.*?</style>', lambda m: f'<style>{new_css}\n</style>', html, count=1, flags=re.S)
 
 # 在 `</script>` 前追加增强 JS（独立命名空间 quack*，不碰生产函数）
 enhance = '''
@@ -423,7 +464,8 @@ enhance = '''
   const qkClearAddr = async () => {
     const n = (typeof addrState !== 'undefined' && addrState.total) || document.querySelectorAll('#addrBody tr').length || 0;
     if (!confirm(`危险操作：不可恢复，将删除全部 ${n} 个子号。确认继续？`)) return;
-    const d = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    const resp = await fetch('/api/addresses/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).catch(()=>null);
+    const d = resp ? await resp.json().catch(()=>({ok:false, detail:'HTTP ' + resp.status})) : {ok:false, detail:'网络错误'};
     if (!d.ok) { toast('清空子号失败: ' + (d.detail || d.text || '')); return; }
     toast(`已清空全部 ${d.cleared || 0} 个子号`);
     if (typeof loadAddr === 'function') loadAddr();
@@ -432,7 +474,8 @@ enhance = '''
   const qkClearAcct = async () => {
     const n = (typeof acctState !== 'undefined' && acctState.total) || document.querySelectorAll('#acctBody tr').length || 0;
     if (!confirm(`将删除全部 ${n} 个母号及其全部子号，不可恢复。确认继续？`)) return;
-    const d = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).then(r=>r.json());
+    const resp2 = await fetch('/api/accounts/clear_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({confirm:true})}).catch(()=>null);
+    const d = resp2 ? await resp2.json().catch(()=>({ok:false, detail:'HTTP ' + resp2.status})) : {ok:false, detail:'网络错误'};
     if (!d.ok) { toast('清空母号失败: ' + (d.detail || d.text || '')); return; }
     toast(`已清空 ${d.accounts || 0} 个母号及 ${d.addresses || 0} 个子号`);
     if (typeof loadAccts === 'function') loadAccts();
@@ -473,11 +516,19 @@ enhance = '''
     if (usedFor.startsWith('gpt')) return '<span class="ov-st used">GPT</span>';
     return '<span class="ov-st used">已用</span>';
   };
+  /* 2026-10-09（组2 merge）：带超时的 fetch——挂起时 AbortController 兜底，
+     防 fetch 永不返回导致 __ovLoading 永久 true、概览停止刷新 */
+  const qkFetch = (url, ms) => {
+    if (typeof AbortController === 'undefined') return fetch(url);
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms || 8000);
+    return fetch(url, { signal: ctl.signal }).finally(() => clearTimeout(t));
+  };
   const loadOverview = () => {
     if (!$('ovTodayExt')) return;
     if (window.__ovLoading) return;   // inFlight 防重叠请求
     window.__ovLoading = true;
-    fetch('/api/overview').then(r => {
+    qkFetch('/api/overview', 8000).then(r => {
       if (!r.ok) throw new Error('overview ' + r.status);
       return r.json();
     }).then(d => {
@@ -506,7 +557,7 @@ enhance = '''
         }));
       }
     }).catch(()=>{}).then(() => { window.__ovLoading = false; }, () => { window.__ovLoading = false; });
-    fetch('/api/tasks').then(r => {
+    qkFetch('/api/tasks', 8000).then(r => {
       if (!r.ok) throw new Error('tasks ' + r.status);
       return r.json();
     }).then(d => {
@@ -616,11 +667,11 @@ enhance = '''
       const otpEl = mail ? mail.querySelector('.otp') : null;
       const mutedEl = mail ? mail.querySelector('.muted') : null;
       const txt = mutedEl ? mutedEl.textContent : '';
-      const m = txt.match(/id=(\S+)\s*·\s*from=(\S+)\s*·\s*len=(\d+)/);
+      const m = txt.match(/id=(\\S+)\\s*·\\s*from=(\\S+)\\s*·\\s*len=(\\d+)/);
       let from = dataArr ? (it.from || '') : (m ? m[2] : '');
       let otp = '';
       if (dataArr) otp = (it.otp || '');
-      else if (otpEl) otp = (otpEl.textContent || '').replace(/^OTP:\s*/i, '').trim();
+      else if (otpEl) otp = (otpEl.textContent || '').replace(/^OTP:\\s*/i, '').trim();
       const subject = dataArr ? (it.subject || '(无主题)') : '(未加载主题)';
       const date = dataArr ? _timeStr(it.date) : '';
       const body = dataArr ? (it.body || '') : '';
@@ -637,7 +688,7 @@ enhance = '''
             <span class="qk-date">${_esc(date)}</span>
           </div>
           <div class="qk-subj">${otp ? `<span class="qk-otptag">${_esc(otp)}</span>` : ''}${_esc(subject)}</div>
-          <div class="qk-prev">${_esc(body).slice(0, 160)}</div>
+          <div class="qk-prev">${_esc(body.slice(0, 160))}</div>
         </div>
       </div>`;
     }).join('');
@@ -698,7 +749,7 @@ enhance = '''
             navigator.clipboard.writeText(b.dataset.copy).then(() => {
               const lbl = b.dataset.lbl;
               b.innerHTML = `<span class="qk-copylbl">${lbl}</span>已复制 ✓`;
-              setTimeout(() => { b.innerHTML = `<span class="qk-copylbl">${lbl}</span>${b.dataset.copy} ⧉`; }, 1200);
+              setTimeout(() => { b.innerHTML = `<span class="qk-copylbl">${lbl}</span>${_esc(b.dataset.copy)} ⧉`; }, 1200);
             });
           }));
           dm.appendChild(row);
@@ -840,14 +891,40 @@ enhance = '''
   document.addEventListener('DOMContentLoaded', injectClearButtons);
   setInterval(injectClearButtons, 2000);
 })();
+
+/* ── SYNC 心跳指示（gemini 优化，v4.1）── */
+(function(){
+  try {
+    const tb = document.querySelector('.topbar');
+    if (!tb) return;
+    const el = document.createElement('span');
+    el.className = 'qk-sync';
+    el.innerHTML = '<span class="qk-sync-dot"></span><span class="qk-sync-t">SYNC 5s</span>';
+    tb.appendChild(el);
+    setInterval(() => {
+      const d = el.querySelector('.qk-sync-dot');
+      if (d) { d.classList.remove('on'); void d.offsetWidth; d.classList.add('on'); }
+    }, 5000);
+  } catch (e) { /* 心跳失败不影响主流程 */ }
+})();
 '''
 html = html.replace('</script>\n</body>', enhance + '</script>\n</body>', 1)
+if 'QuackDeck 增强' not in html or 'qkClearAddr' not in html:
+    raise SystemExit('merge: 增强 JS 注入失败（未找到 </script></body> 锚点）')
 
-open(OUT, 'w').write(html)
+# 2026-10-09（组2 merge）：原子写 + utf-8（防半截 HTML / 非 UTF-8 locale 乱码）；
+# 临时文件名带 PID 防并发构建互相覆盖
+tmp_out = f'{OUT}.{os.getpid()}.tmp'
+with open(tmp_out, 'w', encoding='utf-8') as f:
+    f.write(html)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp_out, OUT)
 print(f'生成 {OUT}: {len(html)} chars')
 
 # ── 5. 验证 ──
-new = open(OUT).read()
+with open(OUT, encoding='utf-8') as f:
+    new = f.read()
 ja = re.search(r'<script>(.*?)</script>', src, re.S).group(1)
 jb = re.search(r'<script>(.*?)</script>', new, re.S).group(1)
 print(f'生产 script 完整保留: {ja in new}')
